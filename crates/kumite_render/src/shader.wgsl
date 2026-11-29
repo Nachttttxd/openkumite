@@ -589,11 +589,9 @@ fn fs_lit_add(i: VsOut) -> @location(0) vec4<f32> { return added(i, false); }
 fn fs_lit_add_z(i: VsOut) -> @location(0) vec4<f32> { return added(i, true); }
 
 // A character's texel; an environment map's repeating over its part of the texture.
+// (one sample, outside any branch: browsers reject textureSample in non-uniform control flow)
 fn fighter_texel(i: VsOut) -> vec4<f32> {
-    if (i.env.z > 0.0) {
-        return texel(i.uv + fract(i.env.xy) * i.env.zw);
-    }
-    return texel(i.uv);
+    return texel(i.uv + select(vec2(0.0), fract(i.env.xy) * i.env.zw, i.env.z > 0.0));
 }
 
 fn lit(i: VsOut, t: vec3<f32>) -> vec3<f32> {
