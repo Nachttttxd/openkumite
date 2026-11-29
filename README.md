@@ -346,6 +346,22 @@ fuzzing needs nightly and `cargo-fuzz`.
 Code rules (workspace lints): no `unsafe` (except the macOS haptics FFI), and no `unwrap` / `expect` / `panic!` on
 anything that comes from outside: the game must never crash on bad files or network packets.
 
+## Support the project
+
+OpenKumite is free and open source. If you'd like to support its development, donations are welcome at these
+addresses:
+
+| Coin | Address |
+|---|---|
+| Bitcoin (BTC) | `bc1puxjzrjz0yfw5xznkmv0yhe6wud28scph2y0cwtk6z6urlhuegrlqcvqrll` |
+| Ethereum (ETH) | `0xC82E94EA70f60e63B6986A607d8A7B64E98Eb22A` |
+| Litecoin (LTC) | `ltc1qxppr2tj7nhln2crjky9zv4v6ulrydwgqvgvr0w` |
+| Monero (XMR) | `84fk4XZUEDUEMf361cRLPYWpb9rYboE3PhpVtfWBeYv9hjDVC7aRG9masitA4a7a53Vpj2FuCvRuuMAwqkmbnDEzK46kqiN` |
+| Toncoin (TON) | `UQA7qAm9un_CIUXyF-MmTVjxrD-_xD6rIqg66ipBvunKWhEw` |
+| TRON (TRX) | `TUUjouWAvzsbdpD6xBqNJgGAaoKb2BmG2K` |
+
+Send only the coin named on each row to its address; a coin sent to another coin's address is lost.
+
 ## License
 
 OpenKumite's code is licensed under the [MIT licence](LICENSE-MIT).

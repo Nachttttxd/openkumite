@@ -3,15 +3,14 @@
 # The tests on Windows and macOS run at a release (release.yml calls this before it publishes) or by hand (Actions,
 # ci, Run workflow); the Android APK and the packages are built by release.yml alone (by hand too). The tests that
 # read the converted game data skip themselves here (there is none: it is copyrighted).
-# A change of only Markdown and LICENSE* files runs no CI at all; such a PR is merged with the admin bypass.
+# A change of only docs (Markdown, LICENSE*, docs/) still runs `linux`, but it skips the build and passes at once,
+# so the required check is green without building anything.
 name: ci
 
 on:
   pull_request:
-    paths-ignore: ["**.md", "**/LICENSE*", "LICENSE*"]
   push:
     branches: [main]
-    paths-ignore: ["**.md", "**/LICENSE*", "LICENSE*"]
   workflow_call:
   workflow_dispatch:
 
@@ -30,20 +29,40 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: docs only?
+        id: docs
+        shell: bash
+        run: |
+          base="${{ github.event.pull_request.base.sha || github.event.before }}"
+          if [ -n "$base" ] && git cat-file -e "$base^{commit}" 2>/dev/null \
+             && ! git diff --name-only "$base" HEAD | grep -qvE '(\.md$|(^|/)LICENSE[^/]*$|^docs/)'; then
+            echo "only=true" >> "$GITHUB_OUTPUT"
+            echo "Only docs changed: build skipped."
+          fi
       - uses: dtolnay/rust-toolchain@stable
+        if: steps.docs.outputs.only != 'true'
         with:
           targets: wasm32-unknown-unknown
           components: rustfmt, clippy
       - run: sudo apt-get update && sudo apt-get install -y libasound2-dev libudev-dev
+        if: steps.docs.outputs.only != 'true'
       - uses: taiki-e/install-action@v2
+        if: steps.docs.outputs.only != 'true'
         with:
           tool: cargo-deny
       - run: cargo fmt --all --check
+        if: steps.docs.outputs.only != 'true'
       - name: clippy (browser build)
+        if: steps.docs.outputs.only != 'true'
         run: cargo clippy --release --target wasm32-unknown-unknown -p openkumite -- -D warnings
       - run: cargo deny --log-level error check
+        if: steps.docs.outputs.only != 'true'
       - run: cargo clippy --workspace --all-targets --release -- -D warnings
+        if: steps.docs.outputs.only != 'true'
       - run: cargo test --workspace --release
+        if: steps.docs.outputs.only != 'true'
 
   test:
     # (a release's tag, or by hand; in a call from release.yml, github is the caller's)
