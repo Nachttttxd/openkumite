@@ -2648,6 +2648,47 @@ fn draw_game_options(painter: &egui::Painter, v: &View, art: &Art, d: &Data, cur
     }
 }
 
+/// OpenKumite's GRAPHICS ([`crate::menu::GraphicsMenu`]) in GAME OPTIONS' look: the dimmed logo, the title, "LABEL:"
+/// and the value (in `default`'s colour while as `defaults`' row, else `value`'s) between the arrows on the cursor's row
+/// (gold over its bar), the actions (no value) in DEFAULT's colour, EXIT in the labels'.
+pub fn draw_graphics(painter: &egui::Painter, v: &View, art: &Art, d: &Data, rows: &[(&str, Option<String>)], defaults: &[(&str, Option<String>)], cursor: usize) {
+    options_backdrop(painter, v, art, d, num(&d.raw["menu"]["dim"]));
+    let (m, g) = (&d.raw["options_menu"], &d.raw["options_menu"]["game"]);
+    let ts = num(&m["title_size"]);
+    let w = chrome(&painter.with_clip_rect(Rect::NOTHING), v, art, d, "GRAPHICS", 0.0, 0.0, None, ts);
+    chrome(painter, v, art, d, "GRAPHICS", (W - w) / 2.0, num(&g["title_xy"][1]), Some(int(&m["title_colour"])), ts);
+    let size = num(&m["size"]);
+    let (x, y0, dy) = (num(&g["row_xy"][0]), num(&g["row_xy"][1]), num(&g["row_dy"]));
+    let colour = |k: &str| Some(int(&g["colours"][k]));
+    let measure = |text: &str| chrome(&painter.with_clip_rect(Rect::NOTHING), v, art, d, text, 0.0, 0.0, None, size);
+    let pics = [0, 1].map(|i| d.raw["menu"]["arrows"]["pictures"][i].as_str().unwrap_or_default());
+    let arrow_w = art.pic(pics[0]).map_or(0.0, |p| p.1[0] as f32);
+    for (k, (label, value)) in rows.iter().enumerate() {
+        let (y, on) = (y0 + dy * k as f32, k == cursor);
+        let head = if value.is_some() { format!("{label}:") } else { label.to_string() };
+        let end = measure(&head);
+        if on {
+            bar(painter, v, d, [0.0, x, x + end + num(&g["bar_past"])], y);
+        }
+        let c = match (on, value) {
+            (true, _) => colour("cursor"),
+            (false, None) if k + 1 < rows.len() => colour("default"),
+            _ => colour("label"),
+        };
+        let end = chrome(painter, v, art, d, &head, x, y, c, size);
+        let Some(value) = value else { continue };
+        let vx = end + arrow_w + 4.0;
+        let changed = defaults.get(k).is_none_or(|r| r.1.as_ref() != Some(value));
+        let value_end = chrome(painter, v, art, d, value, vx, y, colour(if changed { "value" } else { "default" }), size);
+        if on {
+            for (pic, ax) in pics.iter().zip([end + 2.0, value_end + 2.0]) {
+                let h = art.pic(pic).map_or(0.0, |p| p.1[1] as f32);
+                sprite(painter, v, art, pic, ax, y - h, Color32::WHITE);
+            }
+        }
+    }
+}
+
 /// Tekken Tag's 640 x 448 rectangle in the 368 x 480 one the screens draw on.
 fn sv([x, y, w, h]: [f32; 4]) -> [f32; 4] {
     [x * SCREEN_W / W, y * SCREEN_H / H, w * SCREEN_W / W, h * SCREEN_H / H]

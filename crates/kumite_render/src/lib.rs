@@ -501,6 +501,15 @@ pub struct StaticMesh {
     /// A sky mesh drawn after the stage's strips, as the PS2 draws an arena's objects after the arena (0x3D10D0
     /// after 0x3DE6C0): its painted shadows do not darken them.
     late: bool,
+    /// Level (its height under a hundredth of its width): an added one is light cast on a floor, not a lamp, and
+    /// does not glow.
+    flat: bool,
+}
+
+/// Whether the points lie level ([`StaticMesh::flat`]).
+fn level(vertices: &[StaticVertex]) -> bool {
+    let (lo, hi) = vertices.iter().fold((Vec3::splat(f32::MAX), Vec3::splat(f32::MIN)), |(lo, hi), v| (lo.min(Vec3::from(v.pos)), hi.max(Vec3::from(v.pos))));
+    hi.y - lo.y <= 0.01 * (hi.x - lo.x).max(hi.z - lo.z)
 }
 
 impl StaticMesh {
@@ -1542,6 +1551,7 @@ impl Renderer {
             sorted: None,
             blend: 0,
             late: false,
+            flat: level(vertices),
         }
     }
 
@@ -1558,6 +1568,7 @@ impl Renderer {
             sorted: Some((positions, tris)),
             blend: 0,
             late: false,
+            flat: level(vertices),
         }
     }
 
@@ -1733,7 +1744,7 @@ impl Renderer {
         // the glow's pipelines and targets, wanted with something added to glow
         let glows = self.settings.glow
             && (particles.is_some_and(|p| !p.additive.is_empty() || !p.soft_add.is_empty() || !p.flat_add.is_empty() || p.sheets.iter().any(|s| !s.2.is_empty()))
-                || statics.iter().chain(sky).any(|m| m.blend == 1));
+                || statics.iter().chain(sky).any(|m| m.blend == 1 && !m.flat));
         if glows {
             let size = scene.as_ref().map_or([self.config.width, self.config.height], |s| s.3).map(|d| (d / 2).max(1));
             self.glow_target(size);
@@ -2109,7 +2120,7 @@ impl Renderer {
             {
                 let mut pass = target(&mut enc, "glow", &gl.views[0], Some(wgpu::LoadOp::Load), black);
                 pass.set_bind_group(0, &self.globals_group, &[]);
-                for (base, m) in statics.iter().map(|m| (0, *m)).chain(sky.iter().map(|m| (3, *m))).filter(|(_, m)| m.blend == 1) {
+                for (base, m) in statics.iter().map(|m| (0, *m)).chain(sky.iter().map(|m| (3, *m))).filter(|(_, m)| m.blend == 1 && !m.flat) {
                     let Some(pipeline) = gp.stage_blends.get(base) else { continue };
                     pass.set_pipeline(pipeline);
                     pass.set_bind_group(1, m.texture.group(smooth), &[]);
@@ -2316,6 +2327,14 @@ fn make_depth(device: &wgpu::Device, config: &wgpu::SurfaceConfiguration) -> wgp
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Law-A's floor light (an added plane 360 m wide) is level, its lanterns' glow (51 m high) not: only those glow.
+    #[test]
+    fn a_floors_added_light_is_level() {
+        let v = |pos: [f32; 3]| StaticVertex { pos, uv: [0.0; 2], color: [1.0; 4], cell: [0.0; 4], normal: [0.0; 4] };
+        assert!(level(&[v([-151.7, -1.0, -211.4]), v([211.4, -1.0, 59.7]), v([0.0, -1.0, 0.0])]));
+        assert!(!level(&[v([28.8, -0.26, -124.8]), v([142.7, 51.0, -14.3])]));
+    }
 
     /// A mip level keeps a cut-out's colour at its edge (the transparent texels' black does not bleed in).
     #[test]

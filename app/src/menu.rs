@@ -1828,9 +1828,13 @@ impl Screen {
                 let ball = art.screens["menu"]["ball"].as_str().unwrap_or_default();
                 draw_list(&painter, &v, art, ball, &["1 ON 1".to_string(), "2 ON 2".to_string()], *frame, *cursor);
             }
-            Screen::Graphics(g) => g.draw(&painter, &v, art),
-            Screen::KeyConfig(k) => k.draw(&painter, &v, art),
-            Screen::Keyboard(k) => k.draw(&painter, &v, art),
+            // (Tekken Tag: in its GAME OPTIONS' look; the key pages Tekken 3's from its extras)
+            Screen::Graphics(g) => match roster.ttt.as_deref() {
+                Some(d) => crate::ttt::draw_graphics(&painter, &v, art, d, &g.rows(), &GraphicsMenu::new(g.display.defaults(), g.display.clone(), 0).rows(), g.cursor),
+                None => g.draw(&painter, &v, art),
+            },
+            Screen::KeyConfig(k) => k.draw(&painter, &v, roster.ttt.as_ref().and(art.t3.as_deref()).unwrap_or(art)),
+            Screen::Keyboard(k) => k.draw(&painter, &v, roster.ttt.as_ref().and(art.t3.as_deref()).unwrap_or(art)),
             Screen::Ttt(f) => f.draw(&painter, &v, art, roster),
             // "CONTINUE? n" (0x8004FFF0, printf 0x80050168) and GAME OVER (0x80050BDC, of 0x80050428) in the big font
             Screen::Continue { countdown, .. } => {
@@ -2050,7 +2054,7 @@ impl GraphicsMenu {
         Self { frame: 0, cursor: 0, settings, display, difficulty, done: false }
     }
 
-    fn rows(&self) -> [(&'static str, Option<String>); GRAPHICS_ROWS] {
+    pub fn rows(&self) -> [(&'static str, Option<String>); GRAPHICS_ROWS] {
         use crate::graphics::DisplayMode;
         let g = &self.settings;
         let res = match (g.display, self.display.screen) {
@@ -2883,6 +2887,34 @@ fn draw_versus(painter: &egui::Painter, v: &View, art: &Art, roster: &Roster, se
 
 #[cfg(test)]
 mod tests {
+    /// OPTION > GRAPHICS: each setting's row changes it (the renderer's settings with it, where they draw it), the
+    /// save keeps it; a LOOK row's change makes it CUSTOM.
+    #[test]
+    fn every_graphics_row_changes_and_is_saved() {
+        use crate::graphics::{Display, Gpu, Look};
+        let display = Display { screen: Some([1920, 1080]), room: Some([1920, 984]), scale_factor: 1.0, modes: vec![[1280, 720], [1920, 1080]], max_texture: 16384, gpu: Gpu::Discrete };
+        for row in 0..13 {
+            let mut m = GraphicsMenu::new(display.defaults(), display.clone(), 1);
+            m.cursor = row;
+            let Some(Outcome::Graphics(g)) = m.key(Key::Right) else { panic!("row {row}: unchanged") };
+            let before = display.defaults();
+            assert_ne!(g, before, "row {row}");
+            // (DISPLAY, RESOLUTION: the window's; STAGES, STATS, HUD: not the renderer's)
+            if !matches!(row, 0 | 1 | 4 | 5 | 12) {
+                assert_ne!(g.render(), before.render(), "row {row}");
+            }
+            let saved = serde_json::to_string(&crate::save::Records { graphics: g.clone(), ..Default::default() }).unwrap();
+            assert_eq!(serde_json::from_str::<crate::save::Records>(&saved).unwrap().graphics, g, "row {row}");
+        }
+        let mut m = GraphicsMenu::new(display.defaults(), display.clone(), 1);
+        m.cursor = 6;
+        m.key(Key::Right);
+        assert_eq!(m.settings.enhance.look(Gpu::Discrete.enhanced()), Look::Enhanced);
+        m.cursor = 7;
+        m.key(Key::Right);
+        assert_eq!(m.settings.enhance.look(Gpu::Discrete.enhanced()), Look::Custom);
+    }
+
     /// The PS1 speaks every number from 8 down (t3sim47's arcade CONTINUE?: 8 at +88, 1 at +718, the end at +807).
     #[test]
     fn the_continue_count_speaks_8_to_1() {
