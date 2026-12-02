@@ -570,6 +570,20 @@ const SHADOW_MAP: u32 = 1024;
 /// ... with soft shadows ([`RenderSettings::soft_shadows`]).
 const SHADOW_MAP_SOFT: u32 = 2048;
 const SHADOW_HALF: f32 = 2.9;
+
+/// Tekken Tag's shadow picture side: half on an integrated GPU, where the picture's fill is the fight's
+/// cost (the picture is 1024x1024 whatever the render scale, so it dwarfs a 0.25x scene); full on a
+/// discrete GPU. Soft shadows keep their 2048. The picture is sampled by world-space UV, so halving its
+/// texels only softens the shadow.
+fn shadow_side(device_type: wgpu::DeviceType, soft: bool) -> u32 {
+    if soft {
+        SHADOW_MAP_SOFT
+    } else if device_type == wgpu::DeviceType::IntegratedGpu {
+        SHADOW_MAP / 2
+    } else {
+        SHADOW_MAP
+    }
+}
 /// Mipmapped textures' levels: the texels and three halvings (more would blend an atlas's parts together).
 const MIPS: u32 = 4;
 
@@ -883,7 +897,7 @@ impl Renderer {
         let line_layout = layout(&[Some(&globals_layout)]);
         let tri = wgpu::PrimitiveTopology::TriangleList;
         // Tekken Tag's: a fighter a channel (its triangles cover it once, however they overlap), no depth
-        let (shadow_map, shadow_map_group) = shadow_picture(&device, &texture_layout, &sampler_smooth, SHADOW_MAP);
+        let (shadow_map, shadow_map_group) = shadow_picture(&device, &texture_layout, &sampler_smooth, shadow_side(info.device_type, false));
         let shadow_map_pipelines = [wgpu::ColorWrites::RED, wgpu::ColorWrites::GREEN, wgpu::ColorWrites::BLUE, wgpu::ColorWrites::ALPHA]
             .map(|write_mask| {
                 device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -1128,7 +1142,7 @@ impl Renderer {
             self.pipes = [(self.make_pipes)(self.frame_format, msaa), (self.make_pipes)(self.overlay_format(), msaa)];
         }
         if s.soft_shadows != self.settings.soft_shadows {
-            let side = if s.soft_shadows { SHADOW_MAP_SOFT } else { SHADOW_MAP };
+            let side = shadow_side(self.device_type, s.soft_shadows);
             (self.shadow_map, self.shadow_map_group) = shadow_picture(&self.device, &self.texture_layout, &self.sampler_smooth, side);
         }
         if s.vsync != self.settings.vsync {
