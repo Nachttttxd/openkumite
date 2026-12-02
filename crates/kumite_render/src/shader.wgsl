@@ -10,12 +10,8 @@ struct Globals {
     hit_pos: vec4<f32>,
     // the stage meshes kept inside x0..x1, z0..z1 (metres) when x0 < x1: the floor's finite patch
     floor_clip: vec4<f32>,
-    // the extra stages' floor lighting: x mode (0 none, 1 depth fade, 2 from each fighter, 3 from their midpoint), y shade
-    floor_light: vec4<f32>,
-    fighters: vec4<f32>,
     eye: vec4<f32>,
     forward: vec4<f32>,
-    fade: array<vec4<f32>, 8>,
     // an arena with walls: the fighter nearer the camera (xyz, metres) and the margin (w; 0 = off)
     cutaway: vec4<f32>,
     cutaway2: vec4<f32>,
@@ -497,7 +493,7 @@ fn static_texel(i: VsOut) -> vec4<f32> {
     }
     if (g.near_cut.y > 0.5 && i.world.y > 0.05 && i.world.z > g.near_cut.x) { discard; }
     let t = texel(i.uv);
-    var rgb = t.rgb * i.color.rgb * floor_light(i.world);
+    var rgb = t.rgb * i.color.rgb;
     // Tekken 3's floor as the PS1's GPU draws it: the texel's bytes times its colour (an integer) >> 7, at most 255,
     // dithered to 5 bits by its ordered matrix on its own pixels (480 lines, 368 across the 4:3 picture)
     if (g.floor_grid.w > 0.0) {
@@ -516,31 +512,6 @@ fn in_tube(p: vec3<f32>, fighter: vec3<f32>, margin: f32) -> bool {
     let len = length(d);
     let t = dot(v, d) / (len * len);
     return t < 1.0 - margin / len && length(v - t * d) < 2.0;
-}
-
-// The extra stages' floor colour (128 = 1.0, as drawn; up to 254 brightens, as the original hardware's texture modulation does)
-fn fade_at(k: f32) -> f32 {
-    let i = clamp(k / 32.0, 0.0, 31.0);
-    let a = u32(floor(i));
-    let b = min(a + 1u, 31u);
-    return mix(g.fade[a / 4u][a % 4u], g.fade[b / 4u][b % 4u], i - f32(a));
-}
-
-fn floor_light(p: vec3<f32>) -> f32 {
-    let mode = g.floor_light.x;
-    if (mode < 0.5) { return 1.0; }
-    if (mode < 1.5) {
-        let sz = dot(p - g.eye.xyz, g.forward.xyz) * 1000.0;
-        let k = clamp((sz - 10000.0) * 6710.0 / 65536.0, 0.0, 1023.0);
-        return clamp(128.0 + fade_at(k) * g.floor_light.y / 128.0, 0.0, 254.0) / 128.0;
-    }
-    let a = (p.xz - g.fighters.xy) * 1000.0;
-    let b = (p.xz - g.fighters.zw) * 1000.0;
-    if (mode < 2.5) {
-        return min(254.0, 134217728.0 / max(1.0, dot(a, a)) + 134217728.0 / max(1.0, dot(b, b))) / 128.0;
-    }
-    let m = (a + b) * 0.5;
-    return min(192.0, 2048000000.0 / max(1.0, dot(m, m))) / 128.0;
 }
 
 // Characters: flat per-face normal from screen derivatives, one key light plus ambient

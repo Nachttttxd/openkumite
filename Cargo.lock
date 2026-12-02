@@ -3927,7 +3927,7 @@ dependencies = [
 [[package]]
 name = "ok_tekken2_converter"
 version = "0.3.0"
-source = "git+https://github.com/openkumite/ok_tekken2_converter?branch=main#d7fad2502e335e0bab90e4757a7deb566e68b968"
+source = "git+https://github.com/openkumite/ok_tekken2_converter?branch=main#0f11a20292538d65e0cd206bde5269e444a01c96"
 dependencies = [
  "anyhow",
  "image",
@@ -3941,7 +3941,7 @@ dependencies = [
 [[package]]
 name = "ok_tekken3_arcade_converter"
 version = "0.4.1"
-source = "git+https://github.com/openkumite/ok_tekken3_arcade_converter?branch=main#6ddd2add55013e34f5d882962f9b99b0d8e24ecc"
+source = "git+https://github.com/openkumite/ok_tekken3_arcade_converter?branch=main#6fc70c2e738f7dd4f9a2665eb8863c27a04462c5"
 dependencies = [
  "anyhow",
  "ok_converter_common",

@@ -1,5 +1,6 @@
 //! Tekken 3's floor colours: each frame the PS1 works out a colour (128 = as drawn) for each vertex of the 11 x 11
-//! grid it lays round the fighters' midpoint, and its POLY_GT4s shade between them (0x80048E58, 0x80049848).
+//! grid it lays round the fighters' midpoint, and its POLY_GT4s shade between them (0x80048E58, 0x80049848). The
+//! arcade game (0x801AA9C0, 0x801A941C) and Tekken 2 (0x8008364C, 0x80082E60) light their floors the same way.
 
 use kumite_assets::FloorShading;
 
@@ -28,9 +29,10 @@ pub fn shades(l: &FloorShading, roots: [[i32; 2]; 2], eye: [i32; 2], depth: impl
     });
     // mode 0: the eye's distance to the midpoint (SquareRoot0; Force: the eye's z) and the fade's step (0x80049290,
     // 0x800492A0, 0x80049588)
-    let near = match force {
-        Some(_) => eye[1].saturating_abs(),
-        None => kumite_sim::gte_sqrt((eye[0] - mid[0]).saturating_pow(2).saturating_add((eye[1] - mid[1]).saturating_pow(2))),
+    let near = match (l.fade_near, force) {
+        (Some(near), _) => near,
+        (None, Some(_)) => eye[1].saturating_abs(),
+        (None, None) => kumite_sim::gte_sqrt((eye[0] - mid[0]).saturating_pow(2).saturating_add((eye[1] - mid[1]).saturating_pow(2))),
     };
     let step = 0x400_0000 / l.fade_depth[usize::from(decided)];
     let over = |k: [i32; 2], x: i32, z: i32| (i64::from(k[0] - x).pow(2) + i64::from(k[1] - z).pow(2)).max(1);
@@ -46,8 +48,8 @@ pub fn shades(l: &FloorShading, roots: [[i32; 2]; 2], eye: [i32; 2], depth: impl
             4 => (spot(3) / over([eye[0], -2000], x, z)).min(254),
             0 => {
                 let k = (i64::from((depth(x, z).clamp(0, 0xFFFF) - near).max(0)) * i64::from(step)) >> 16;
-                let t = l.fade.get(k.min(1023) as usize).copied().unwrap_or(0);
-                (128 + ((i64::from(t) * i64::from(l.shade)) >> 7)).clamp(0, 254)
+                let t = i64::from(l.fade.get(k.min(1023) as usize).copied().unwrap_or(0)) * i64::from(l.shade);
+                (128 + if l.round_to_zero { t / 128 } else { t >> 7 }).clamp(0, 254)
             }
             _ => 128,
         };
@@ -61,7 +63,18 @@ mod tests {
     use super::*;
 
     fn light(mode: u32) -> FloorShading {
-        FloorShading { mode, shade: -51, tile: 1800, spot: vec![0x0F20_0000, 0x2FAF_0800, 0x1E84_8000, 0x18B8_2000], cap: 192, true_ogre_cap: 192, fade: vec![0; 1024], fade_depth: [10000; 2] }
+        FloorShading {
+            mode,
+            shade: -51,
+            tile: 1800,
+            spot: vec![0x0F20_0000, 0x2FAF_0800, 0x1E84_8000, 0x18B8_2000],
+            cap: 192,
+            true_ogre_cap: 192,
+            fade: vec![0; 1024],
+            fade_depth: [10000; 2],
+            round_to_zero: false,
+            fade_near: None,
+        }
     }
 
     /// The PS1's values (0x8004A12C in PCSX-Redux): VS on stages 9 (mode 2) and 6 (mode 1), roots (-62, 55) and
@@ -120,6 +133,29 @@ mod tests {
                 assert_eq!(s[((z / 2500 + 5) * 11 + x / 2500 + 5) as usize], c, "mode {} at {x}, {z}", l.mode);
             }
         }
+    }
+
+    /// The arcade game's values (MAME's tekken3, the colour stores 0x801AB23C / 0x801ABD10 / 0x801A9B80): stage 6
+    /// (mode 1) and stage 9 (mode 2) with the roots at (-283, -831) and (745, 561); the far fade of stage 4 (shade
+    /// -51, the fade's last entry 127) rounds toward 0; (x, z, colour).
+    #[test]
+    fn spotlights_as_the_arcade() {
+        let arcade = |mode| FloorShading { tile: 2500, spot: vec![0x0F20_0000, 0x7A12_0000], fade: vec![127; 1024], round_to_zero: true, ..light(mode) };
+        let roots = [[-283, -831], [745, 561]];
+        for (mode, want) in [
+            (1, [(0, 0, 254), (-2500, 2500, 32), (2500, -2500, 44), (-5000, -5000, 9), (-2500, 0, 68), (2500, 2500, 50)]),
+            (2, [(0, 0, 192), (-2500, 2500, 142), (2500, -2500, 190), (-5000, -5000, 40), (-2500, 0, 192), (2500, 2500, 169)]),
+            (0, [(0, 0, 78); 6]),
+        ] {
+            let (centre, s) = shades(&arcade(mode), roots, [4210, 1470], |_, _| 0xFFFF, false, false, None);
+            assert_eq!(centre, [0, 0]);
+            for (x, z, c) in want {
+                assert_eq!(s[((z / 2500 + 5) * 11 + x / 2500 + 5) as usize], c, "mode {mode} at {x}, {z}");
+            }
+        }
+        // (the PS1's Tekken 3 rounds the fade down)
+        let (_, s) = shades(&FloorShading { round_to_zero: false, ..arcade(0) }, roots, [4210, 1470], |_, _| 0xFFFF, false, false, None);
+        assert_eq!(s[60], 77);
     }
 
     #[test]

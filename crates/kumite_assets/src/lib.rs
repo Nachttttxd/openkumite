@@ -641,7 +641,9 @@ pub enum Motion {
 /// depths past the eye's distance to the fighters, scaled by `fade_depth`: before the match is decided, after), mode 1
 /// lights it from each fighter (`spot[0]` / d²), mode 2 from their midpoint (`spot[1]` / d², at most `cap`), Tekken
 /// Force's 3 from the player and 4 from beside the eye (`spot[2]`, `spot[3]`); with True Ogre in the fight mode 0 is
-/// mode 2 at most `true_ogre_cap`. The grid's `tile` in game units.
+/// mode 2 at most `true_ogre_cap`. The grid's `tile` in game units. The arcade's and Tekken 2's: the fade's product
+/// rounded toward 0 (`round_to_zero`, 0x801A9B44 of the arcade's, not down as the PS1's Tekken 3), Tekken 2's fade
+/// from a fixed depth (`fade_near`, 0x8008324C) and not from the eye's distance to the fighters.
 #[derive(Clone, Debug, serde::Deserialize)]
 pub struct FloorShading {
     pub mode: u32,
@@ -652,6 +654,10 @@ pub struct FloorShading {
     pub true_ogre_cap: i32,
     pub fade: Vec<u8>,
     pub fade_depth: [i32; 2],
+    #[serde(default)]
+    pub round_to_zero: bool,
+    #[serde(default)]
+    pub fade_near: Option<i32>,
 }
 
 /// A Tekken Tag texture channel over one of a stage's textures: the rectangle (x, y, w, h) its frames change in
@@ -764,9 +770,8 @@ pub struct Stage {
     /// The extra stages' floor patch: tile size (m) and tiles a side, laid around the fighters' midpoint snapped to
     /// whole tiles (the engine clips the floor copies to it).
     pub floor_patch: Option<[f32; 2]>,
-    /// The extra stages' floor lighting: mode, shade and the fade table (every 32nd entry), when the stage has it.
-    pub floor_light: Option<(u32, f32, [f32; 32])>,
-    /// Tekken 3's floor colours per vertex (scene extras `floor_shading`; `kumite_game::floor`).
+    /// Tekken 3's, the arcade game's and Tekken 2's floor colours per vertex (scene extras `floor_shading`;
+    /// `kumite_game::floor`).
     pub floor_shading: Option<FloorShading>,
     /// Tekken Tag's floor cells (scene extras `floor_levels`): their levels of detail and the window they are laid in.
     pub floor_levels: Option<FloorLevels>,
@@ -936,7 +941,6 @@ impl Stage {
             strip: None,
             camera_drum: false,
             floor_patch: None,
-            floor_light: None,
             floor_shading: None,
             floor_levels: None,
             fog: None,
@@ -1037,14 +1041,6 @@ impl Stage {
             };
             st.walls = grid(&v["walls"]);
             st.camera_walls = grid(&v["camera_walls"]).or_else(|| st.walls.clone());
-            let fl = &v["floor_light"];
-            if fl.is_object() {
-                let mut table = [0.0f32; 32];
-                for (k, t) in fl["table"].as_array().into_iter().flatten().take(32).enumerate() {
-                    table[k] = t.as_f64().unwrap_or(0.0) as f32;
-                }
-                st.floor_light = Some((fl["mode"].as_u64().unwrap_or(0) as u32, fl["shade"].as_f64().unwrap_or(0.0) as f32, table));
-            }
             st.floor_shading =
                 serde_json::from_value::<FloorShading>(v["floor_shading"].clone()).ok().filter(|l| l.fade.len() == 1024 && (1..=0xFFFF).contains(&l.tile) && l.fade_depth.iter().all(|d| *d > 0));
         }

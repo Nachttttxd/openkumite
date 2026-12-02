@@ -2340,6 +2340,31 @@ fn the_tekken_2_hong_kong_floor_lights_animate() {
     assert_eq!(stage.channels.len(), 3);
 }
 
+/// Tekken 2's floors lit per vertex as its floor routines colour them (0x8008364C, 0x80082E60): Yoshimitsu's stage
+/// (67) a spotlight on the fighters' midpoint on 2000-unit tiles (min(0xC0, 0x7A120000 / d²)), Heihachi's (66) one
+/// on each fighter (0x8000000 / d²), Lei's (65) the far fade from the depth 10000, rounded toward 0.
+#[test]
+fn tekken_2_floors_lit_per_vertex_as_tekken_2() {
+    let Some(a) = assets() else { return };
+    let Ok(stage) = a.stage(67) else { return eprintln!("skipping: no Tekken 2 pack") };
+    let l = stage.floor_shading.expect("Yoshimitsu's floor light");
+    let roots = [[-1000, 300], [1000, -300]];
+    let (centre, s) = kumite_game::floor::shades(&l, roots, [0, -5000], |_, _| 0, false, false, None);
+    assert_eq!((l.mode, l.tile, centre), (2, 2000, [0, 0]));
+    // (x, z, colour): the midpoint (0, 0); 2000² → 512 → 192; (4000, 2000): 0x7A120000 / 2e7 = 102
+    for (x, z, c) in [(0, 0, 192), (4000, 2000, 102), (-6000, 0, 56), (10000, 10000, 10)] {
+        assert_eq!(s[((z / 2000 + 5) * 11 + x / 2000 + 5) as usize], c, "at {x}, {z}");
+    }
+    let l = a.stage(66).unwrap().floor_shading.expect("Heihachi's floor light");
+    let (_, s) = kumite_game::floor::shades(&l, roots, [0, -5000], |_, _| 0, false, false, None);
+    // (2000, 0): 0x8000000 / (1000² + 300²) + 0x8000000 / (3000² + 300²) = 123 + 14
+    assert_eq!((l.mode, s[5 * 11 + 6]), (1, 137));
+    let l = a.stage(65).unwrap().floor_shading.expect("Lei's floor light");
+    let (_, s) = kumite_game::floor::shades(&l, roots, [0, -5000], |_, _| 0xFFFF, false, false, None);
+    // (the far fade's last entry 127 x -64 / 128 = -63.5: -63)
+    assert_eq!((l.mode, l.shade, l.fade_near, s[0]), (0, -64, Some(10000), 65));
+}
+
 /// Every Tekken 2 fighter's every throw (the 1+3 / 2+4 attempts and the command throws, each link of their lists:
 /// front, back, the sides, a held direction's variant) against Tekken 3's Paul and another Tekken 2 fighter: on the
 /// link frame the victim plays the thrower's victim move, and it loses health before it is let go. (Against another

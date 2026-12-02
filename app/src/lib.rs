@@ -166,7 +166,6 @@ struct Scene {
     /// An extra stage: the sky drum follows the camera; the floor patch (tile size, tiles a side).
     camera_drum: bool,
     floor_patch: Option<[f32; 2]>,
-    floor_light: Option<(u32, f32, [f32; 32])>,
     floor_shading: Option<kumite_assets::FloorShading>,
     floor_levels: Option<kumite_assets::FloorLevels>,
     fog: Option<([f32; 3], [f32; 2])>,
@@ -1583,7 +1582,6 @@ impl App {
             strip: None,
             camera_drum: false,
             floor_patch: None,
-            floor_light: None,
             floor_shading: None,
             floor_levels: None,
             fog: None,
@@ -1712,7 +1710,7 @@ impl App {
                     })
                     .and_then(|p| Some((p, tex.get(p.image)?.clone(), st.textures.get(p.image).map(|t| [t.width as f32, t.height as f32])?, r.texture(1, 1, &[255; 4]))));
                 scene.background = st.background;
-                (scene.camera_drum, scene.floor_patch, scene.floor_light, scene.floor_levels, scene.fog) = (st.camera_drum, st.floor_patch, st.floor_light, st.floor_levels, st.fog);
+                (scene.camera_drum, scene.floor_patch, scene.floor_levels, scene.fog) = (st.camera_drum, st.floor_patch, st.floor_levels, st.fog);
                 scene.floor_shading = st.floor_shading.clone();
                 if let Some((m, at)) = st.strip.as_ref().filter(|(m, _)| !m.indices.is_empty()) {
                     // the strip flat on the screen, as the original's sprites: x in its texels, y 0..1 its height
@@ -6362,7 +6360,7 @@ impl App {
                 if force_final {
                     cam.floor_clip = Some([-1e6, 1e6, -(force_final_floor_z(&view) as f32) / kumite_game::UNITS, 1e6]);
                 }
-                // Tekken 3's floor: its vertices' colours as the PS1 works them out each frame, on the game's camera
+                // the floor: its vertices' colours as the game works them out each frame, on the game's camera
                 cam.floor_shades = scene.floor_shading.as_ref().map(|l| {
                     let u = kumite_game::UNITS;
                     let xz = |p: glam::Vec3| [p.x.round() as i32, -p.z.round() as i32];
@@ -7765,10 +7763,6 @@ fn stage_view(cam: &mut Camera, scene: &Scene, pair: [glam::Vec3; 2], free_cam: 
     if scene.walls.is_some() || scene.cutaway {
         let at = |i: usize| glam::Vec3::new(pair[i].x, 0.0, pair[i].z);
         cam.cutaway = Some(([at(0), at(1)], 0.5));
-    }
-    if let Some((mode, shade, table)) = scene.floor_light {
-        let f = |i: usize| [pair[i].x, pair[i].z];
-        cam.floor_light = Some(kumite_render::FloorLight { mode, shade, fighters: [f(0), f(1)], table });
     }
     if let Some([tile, n]) = scene.floor_patch {
         let (cx, cz) = ((mid.x / tile).round() * tile, (mid.z / tile).round() * tile);

@@ -175,8 +175,6 @@ pub struct Camera {
     pub gamma: bool,
     /// The stage meshes cut to x0..x1, z0..z1 (metres): the original's finite floor patch, where it shows.
     pub floor_clip: Option<[f32; 4]>,
-    /// The extra stages' floor lighting (export_stages / 0x80082E60, 0x8008364C), when the stage has it.
-    pub floor_light: Option<FloorLight>,
     /// Tekken 3's floor colours per vertex ([`FloorShades`]).
     pub floor_shades: Option<FloorShades>,
     /// An arena with walls (the extra levels): both fighters (metres) and a margin; stage surfaces above
@@ -212,19 +210,6 @@ pub struct FloorLevels {
     pub centre: [f32; 2],
 }
 
-/// The extra stages' floor lighting: mode 0 fades with the view depth (128 + T[(sz - 10000) * 6710 >> 16] * shade /
-/// 128), mode 1 lights from each fighter (2^27 / d^2 each, at most 254), mode 2 from their midpoint (0x7A120000 / d^2,
-/// at most 192); 128 = as drawn. Distances in game units (1 mm).
-#[derive(Clone, Copy, Debug)]
-pub struct FloorLight {
-    pub mode: u32,
-    pub shade: f32,
-    /// The fighters' places on the floor (metres, x and z).
-    pub fighters: [[f32; 2]; 2],
-    /// The fade table 0x80056564, every 32nd of its 1024 bytes.
-    pub table: [f32; 32],
-}
-
 /// Tekken 3's floor colours (128 = as drawn) at the vertices of its 11 x 11 grid round `centre` (x, z, metres): rows
 /// of 11 from the least x, the rows from the greatest z, `tile` (m) apart; the floor beyond takes the nearest edge's.
 #[derive(Clone, Copy, Debug)]
@@ -258,7 +243,6 @@ impl Camera {
             fog: None,
             gamma: false,
             grass: None,
-            floor_light: None,
             floor_shades: None,
             cutaway: None,
             cutaway_all: false,
@@ -292,11 +276,8 @@ struct Globals {
     hit_colour: [f32; 4],
     hit_pos: [f32; 4],
     floor_clip: [f32; 4],
-    floor_light: [f32; 4], // mode (0 none, 1 depth fade, 2 fighters, 3 midpoint), shade, -, -
-    fighters: [f32; 4],    // x, z of both fighters (metres)
     eye: [f32; 4],
     forward: [f32; 4],
-    fade: [[f32; 4]; 8],
     cutaway: [f32; 4],   // x, y, z (metres) of fighter 1, margin (0 = off)
     cutaway2: [f32; 4],  // x, y, z of fighter 2, 1 = cut all nearer than the nearer fighter
     near_cut: [f32; 4],  // z beyond which stage surfaces above the floor go, 1 = on; Camera::scenery_cut
@@ -1639,26 +1620,8 @@ impl Renderer {
             hit_pos: cam.hit_light.map_or([0.0; 4], |(_, p)| [p.x, p.y, p.z, 1.0]),
             light_dir: cam.light.map_or(Vec3::new(0.35, 0.8, 0.5), |l| l.toward).normalize().extend(0.0).to_array(),
             floor_clip: cam.floor_clip.unwrap_or([0.0; 4]),
-            floor_light: cam.floor_light.map_or([0.0; 4], |l| {
-                [
-                    if l.mode == 0 {
-                        if l.shade != 0.0 {
-                            1.0
-                        } else {
-                            0.0
-                        }
-                    } else {
-                        l.mode as f32 + 1.0
-                    },
-                    l.shade,
-                    0.0,
-                    0.0,
-                ]
-            }),
-            fighters: cam.floor_light.map_or([0.0; 4], |l| [l.fighters[0][0], l.fighters[0][1], l.fighters[1][0], l.fighters[1][1]]),
             eye: cam.eye.extend(1.0).to_array(),
             forward: (cam.target - cam.eye).normalize_or_zero().extend(0.0).to_array(),
-            fade: cam.floor_light.map_or([[0.0; 4]; 8], |l| std::array::from_fn(|i| std::array::from_fn(|k| l.table[i * 4 + k]))),
             cutaway: cam.cutaway.map_or([0.0; 4], |(p, m)| [p[0].x, p[0].y, p[0].z, m]),
             cutaway2: cam.cutaway.map_or([0.0; 4], |(p, _)| [p[1].x, p[1].y, p[1].z, f32::from(u8::from(cam.cutaway_all))]),
             near_cut: [cam.near_cut.unwrap_or(0.0), f32::from(u8::from(cam.near_cut.is_some())), cam.scenery_cut, 0.0],
