@@ -6641,7 +6641,8 @@ impl App {
             // (Tekken Tag's dust: blended at its texture's alpha, as the arenas' soft particles)
             let (atlas, mut others): (Vec<_>, Vec<_>) = v.sprites().into_iter().partition(|s| s.sheet == 0);
             effect_quads(&atlas, v.atlas(), &cam, &mut p_alpha, &mut p_add, &mut soft_alpha);
-            // (Tekken Tag's characters' own sheets)
+            // (Tekken Tag's characters' own sheets, filtered as the PS2 does; Tekken 2's sparks' as the PS1's cells)
+            let smooth = self.roster.ttt.is_some();
             others.sort_by_key(|s| s.sheet);
             let mut ids: Vec<usize> = others.iter().map(|s| s.sheet).chain(v.ribbons.iter().map(|b| b.sheet)).collect();
             ids.sort_unstable();
@@ -6649,7 +6650,7 @@ impl App {
             for id in ids {
                 let Some((file, cols, rows)) = v.data.as_ref().and_then(|d| d.sheets.get(id.wrapping_sub(1))) else { continue };
                 let root = &self.assets.root;
-                let Some(t) = self.effect_sheets.entry(file.clone()).or_insert_with(|| effect_atlas(r, &root.join("pictures/effects").join(file), true)).clone() else { continue };
+                let Some(t) = self.effect_sheets.entry(file.clone()).or_insert_with(|| effect_atlas(r, &root.join("pictures/effects").join(file), smooth)).clone() else { continue };
                 let (mut a, mut b) = (Vec::new(), Vec::new());
                 let group: Vec<_> = others.iter().filter(|s| s.sheet == id).copied().collect();
                 // (Tekken 3's half-blended gas on Tekken 3's sheet: at its colour's alpha, a half)

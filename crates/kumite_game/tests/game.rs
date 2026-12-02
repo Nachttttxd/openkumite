@@ -2227,14 +2227,21 @@ fn extra_fighters_run_into_the_tackle_backdash_and_face_as_they_walk() {
 }
 
 /// The Tekken 2 fighters' heavy hits (21 or more) show a character spark and light the fighters, as Tekken 3's do:
-/// their donor's (Kazuya's Jin's, Jun's Julia's). They had the red spark and the particles alone.
+/// their own (block +4's frames on a picture of their own, Tekken 2's light: Kazuya's and Jun's 0x80056A8C rows,
+/// cyan), not their donor's (Jin's, Julia's); the Jacks' are their donor's, as in Tekken Tag's arcade game.
 #[test]
 fn extra_fighters_heavy_hits_show_a_character_spark_and_its_light() {
     let Some(a) = assets() else { return };
     let index: MovesetIndex = kumite_sim::data::load(&a.root.join("gamedata/movesets/index.json")).unwrap();
     let data = Vfx::new(&a).data.expect("effects.json");
+    if index.models.iter().any(|m| m.model_record == 906) {
+        let jack = &data.characters[&906];
+        assert!(jack.sheet == 0 && data.characters.values().any(|c| !std::ptr::eq(c, jack) && c.sheet == 0 && *c.strip.cells == *jack.strip.cells), "Jack-2: its donor's spark");
+    }
     for m in index.models.iter().filter(|m| [900, 938].contains(&m.model_record)) {
         let spark = data.characters.get(&m.model_record).unwrap_or_else(|| panic!("model {}: no character spark", m.model_record));
+        let sheet = data.sheets.get(spark.sheet.wrapping_sub(1)).map(|s| s.0.as_str());
+        assert_eq!((sheet, spark.light), (Some(format!("t2_spark_{}.png", m.model_record).as_str()), [0.0, 1.0, 1.0]), "model {}: its own spark and light", m.model_record);
         let ms = moveset(&a, &m.moveset_file);
         let heavy: Vec<usize> = (0..ms.moves.len()).filter(|&i| ms.moves[i].damage >= 21 && ms.moves[i].damage_type != 1 && ms.moves[i].anim.starts_with("t2m_")).collect();
         let mut lit = None;
@@ -2250,7 +2257,7 @@ fn extra_fighters_heavy_hits_show_a_character_spark_and_its_light() {
                     g.step([Pad::default(); 2]);
                     v.step(&g);
                     if g.fight.hits.iter().any(|h| h.attacker == 0 && !h.blocked && h.damage.max(h.base_damage) >= 21) {
-                        lit = v.hit_light().map(|l| (l, v.slots.iter().flatten().any(|s| *s.strip.cells == *spark.strip.cells)));
+                        lit = v.hit_light().map(|l| (l, v.slots.iter().flatten().any(|s| s.sheet == spark.sheet && *s.strip.cells == *spark.strip.cells)));
                         break 'out;
                     }
                 }
