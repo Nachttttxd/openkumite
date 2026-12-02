@@ -6,7 +6,7 @@
 //! near the line ahead the aim is renewed only every 60 frames. Taking over from the animation, the angles start
 //! from the animated head. Everything here is in game space (y down, game units, 65536 per turn).
 
-use glam::{Mat3, Vec3};
+use glam::{Mat3, Mat4, Vec3};
 use kumite_sim::detmath::DetMath;
 
 /// The head's base rotation (angles 0x8001A0F4: x 90°, z 90°).
@@ -125,6 +125,161 @@ impl HeadLook {
     }
 }
 
+/// Tekken Tag's look (0x351E98, called by the drawing 0x3478F0 once the world matrices are made: it changes only
+/// what is drawn, never the bone slots the strikes and spheres use). The neck (node 5) and the head (node 6) each
+/// turn towards the opponent's neck (0x351E78: its node 5), seen from eye height (the neck's origin raised by the
+/// first eye's height in the neck's frame): yaw within ±40°, pitch within −32.5°..15°, an eighth of the way a frame;
+/// the pitch only moves while the yaw is within 5° of where it was and the aim is 5° or more off. Past ±160° (behind)
+/// the yaw stays on the side it went round. The eyes (nodes 21, 22) then look straight at it, sideways within ±35°,
+/// up and down within −7°..9°. On (fp) while the round is on or the K.O. time runs (gp-0x7268 1 or 2) and the move
+/// allows it (record +0x24 bit 22; an attack only from frame max(+0x2D, +0x18 − 17)); off, the angles follow a point
+/// 1 m ahead of the face at once and the motion's (split, [`split_neck`]) neck and head are drawn. State per side
+/// (gp-0x6100..0x60D8, radians), reset with the fighter (0x351E10). Node indices are the PS2 model's (every
+/// fighter's first 98 nodes are the same).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct TagLook {
+    /// Neck's and head's last (yaw, pitch) and the side the aim went behind on (0, 3 = past +160°, 4 = past −160°).
+    saved: [[f32; 2]; 2],
+    behind: [u8; 2],
+    /// The local rotations of nodes 5, 6, 21 and 22 this frame, or None: the motion's.
+    pub locals: Option<[Mat3; 4]>,
+}
+
+/// The nodes the look turns, and the neck's parent.
+pub const TAG_LOOK_NODES: [usize; 4] = [5, 6, 21, 22];
+const TAG_NECK_PARENT: usize = 2;
+
+impl TagLook {
+    /// Whether `parent` (node → its parent) is the PS2 fighter skeleton the look's node numbers are for.
+    pub fn fits(parent: impl Fn(usize) -> Option<usize>) -> bool {
+        let [neck, head, a, b] = TAG_LOOK_NODES;
+        parent(neck) == Some(TAG_NECK_PARENT) && parent(head) == Some(neck) && parent(a) == Some(head) && parent(b) == Some(head)
+    }
+
+    /// One frame: `w` the animated world matrices (a skeleton that [`TagLook::fits`]), `target` the opponent's neck.
+    pub fn step(&mut self, on: bool, w: &[Mat4], target: Vec3) {
+        let [neck, head, eye_a, eye_b] = TAG_LOOK_NODES;
+        let k = if on { 0.125 } else { 1.0 };
+        let p = w[TAG_NECK_PARENT];
+        let (l5, l6) = (p.inverse() * w[neck], w[neck].inverse() * w[head]);
+        let rise = w[neck].inverse().transform_point3(w[eye_a].w_axis.truncate()).z;
+        let target = if on { target } else { w[head].transform_point3(Vec3::new(1.0, 0.0, 0.08)) };
+        // the neck: Rx(yaw) · Rz(pitch) · its base (0x349EE0 of 90°, 90°, 0), the motion's offset kept
+        let eye_level = |mut l: Mat4| {
+            l.w_axis.x += rise;
+            p * l
+        };
+        // (aimed from the drawn neck, the +0x8910 copy at 0x3521CC: the motion's after the split, [`split_neck`])
+        let base = Mat3::from_cols(Vec3::Y, Vec3::Z, Vec3::X);
+        let (yaw, pitch) = self.aim(0, on, k, eye_level(l5), target);
+        let r5 = Mat3::from_rotation_x(yaw) * Mat3::from_rotation_z(pitch) * base;
+        let l5 = Mat4::from_mat3_translation(r5, l5.w_axis.truncate());
+        // the head, from the turned neck: Rz(yaw) · Ry(pitch) (0x349D70 of 0, pitch, yaw)
+        let (yaw, pitch) = self.aim(1, on, k, eye_level(l5), target);
+        let r6 = Mat3::from_rotation_z(yaw) * Mat3::from_rotation_y(pitch);
+        if !on {
+            // (off, the angles follow where the face looks but nothing is written back: 0x352D9C)
+            self.locals = None;
+            return;
+        }
+        let w6 = p * l5 * Mat4::from_mat3_translation(r6, l6.w_axis.truncate());
+        // each eye: Rz(sideways) · Ry(up) · Rx(90°), aimed from where the turned head puts it
+        let eye = |n: usize| {
+            let e = w6 * (w[head].inverse() * w[n]);
+            let d = Mat3::from_mat4(e).transpose() * (target - e.w_axis.truncate());
+            let up = (-d.y.datan2(d.x)).clamp(-7f32.to_radians(), 9f32.to_radians());
+            let side = (-d.z).datan2((d.x * d.x + d.y * d.y).sqrt()).clamp(-35f32.to_radians(), 35f32.to_radians());
+            Mat3::from_rotation_z(side) * Mat3::from_rotation_y(up) * Mat3::from_rotation_x(std::f32::consts::FRAC_PI_2)
+        };
+        self.locals = Some([r5, r6, eye(eye_a), eye(eye_b)]);
+    }
+
+    /// The neck's (`s` 0) or the head's (1) yaw and pitch towards `target` seen from `from`, eased by `k`.
+    fn aim(&mut self, s: usize, on: bool, k: f32, from: Mat4, target: Vec3) -> (f32, f32) {
+        let (deg, [was_yaw, was_pitch], was) = (f32::to_radians, self.saved[s], self.behind[s]);
+        let d = Mat3::from_mat4(from).transpose() * (target - from.w_axis.truncate());
+        let a = d.y.datan2(d.x);
+        let behind = if a < -deg(160.0) {
+            4
+        } else if a > deg(160.0) {
+            3
+        } else {
+            0
+        };
+        let (mut yaw, mut pitch) = if (behind, was) == (3, 4) || (behind, was) == (4, 3) { (was_yaw, was_pitch) } else { (a, (-d.z).datan2((d.x * d.x + d.y * d.y).sqrt())) };
+        if behind != 0 {
+            pitch = 0.0;
+            if behind == was {
+                yaw = if behind == 3 { deg(40.0) } else { -deg(40.0) };
+            }
+        }
+        yaw = was_yaw + (yaw.clamp(-deg(40.0), deg(40.0)) - was_yaw) * k;
+        if !on || ((yaw - was_yaw).abs() <= deg(5.0) && (pitch - was_pitch).abs() >= deg(5.0)) {
+            pitch = was_pitch + (pitch.clamp(-deg(32.5), deg(15.0)) - was_pitch) * k;
+        } else {
+            pitch = was_pitch;
+        }
+        self.saved[s] = [yaw, pitch];
+        if behind == 0 || was == 0 {
+            self.behind[s] = behind;
+        }
+        (yaw, pitch)
+    }
+}
+
+/// Tekken Tag's neck split (the pose solver 0x347E28 at 0x3480A0..0x3484B0, run by the drawing before the world
+/// matrices and the look): the motion turns the neck (node 5) alone; taken over its base as Rz(c) · Ry(b) · Rx(a)
+/// (of the two solutions the one nearer 0, x counted 8 times), the neck keeps Rz(0.4 c) · Ry(0.6 b) · Rx(0.2 a)
+/// and the head (node 6) the rest, so the head looks where the motion's neck did. `pose` is a skeleton that
+/// [`TagLook::fits`]; only what is drawn changes.
+pub fn split_neck(nodes: &[kumite_assets::Node], pose: &mut [Mat4]) {
+    let [neck, head, ..] = TAG_LOOK_NODES;
+    let (Some(&p), Some(&w5), Some(&w6)) = (pose.get(TAG_NECK_PARENT), pose.get(neck), pose.get(head)) else { return };
+    let (l5, l6) = (Mat3::from_mat4(p.inverse() * w5), Mat3::from_mat4(w5.inverse() * w6));
+    let base = Mat3::from_cols(Vec3::Y, Vec3::Z, Vec3::X);
+    let m = base.transpose() * l5;
+    let pi = std::f32::consts::PI;
+    let wrap = |a: f32| (a + pi).rem_euclid(2.0 * pi) - pi;
+    // shortcut: no gimbal branch (0x3481BC, |sin b| within 1e-5 of 1: the neck pitched a right angle), port it if a motion does
+    let (sb, cb) = (-m.x_axis.z, (m.x_axis.x * m.x_axis.x + m.x_axis.y * m.x_axis.y).sqrt());
+    let one = [m.y_axis.z.datan2(m.z_axis.z), sb.datan2(cb), m.x_axis.y.datan2(m.x_axis.x)];
+    let two = [(-m.y_axis.z).datan2(-m.z_axis.z), sb.datan2(-cb), (-m.x_axis.y).datan2(-m.x_axis.x)];
+    let cost = |s: [f32; 3]| wrap(s[0]).abs() * 8.0 + wrap(s[1]).abs() + wrap(s[2]).abs();
+    let [a, b, c] = if cost(one) < cost(two) { one } else { two };
+    let r5 = base * Mat3::from_rotation_z(0.4 * wrap(c)) * Mat3::from_rotation_y(0.6 * wrap(b)) * Mat3::from_rotation_x(0.2 * wrap(a));
+    set_local(nodes, pose, neck, r5);
+    set_local(nodes, pose, head, r5.transpose() * l5 * l6);
+}
+
+/// Set node `n`'s local rotation to `rot` (its offset kept), carrying everything hanging from it along.
+pub fn set_local(nodes: &[kumite_assets::Node], pose: &mut [Mat4], n: usize, rot: Mat3) {
+    set_local_at(nodes, pose, n, rot, None);
+}
+
+/// [`set_local`], its offset `at` when given.
+pub fn set_local_at(nodes: &[kumite_assets::Node], pose: &mut [Mat4], n: usize, rot: Mat3, at: Option<Vec3>) {
+    let Some(&old) = pose.get(n) else { return };
+    let parent = match nodes.get(n).and_then(|x| x.parent) {
+        Some(p) => match pose.get(p) {
+            Some(&m) => m,
+            None => return,
+        },
+        None => Mat4::IDENTITY,
+    };
+    let new = parent * Mat4::from_mat3_translation(rot, at.unwrap_or_else(|| (parent.inverse() * old).w_axis.truncate()));
+    let delta = new * old.inverse();
+    for (i, m) in pose.iter_mut().enumerate() {
+        let mut at = Some(i);
+        while let Some(a) = at {
+            if a == n {
+                *m = if i == n { new } else { delta * *m };
+                break;
+            }
+            at = nodes.get(a).and_then(|x| x.parent);
+        }
+    }
+}
+
 /// The angles whose base × Rzyx gives `h` (0x800394AC): from its x and z columns.
 fn decompose(h: Mat3) -> [i32; 3] {
     let (mut b0, mut b1) = (h.x_axis, h.z_axis);
@@ -151,6 +306,23 @@ mod tests {
             let back = rot_zyx(BASE) * rot_zyx(decompose(h));
             assert!((h - back).to_cols_array().iter().all(|v| v.abs() < 0.01), "{a:?}");
         }
+    }
+
+    #[test]
+    fn the_neck_split_is_pcsx2s() {
+        // Paul's 1+2, look off (PCSX2): slot 2's turn (s16 / 4096) and the drawn locals of nodes 5 and 6 (x1000)
+        let s = [810, 2, 4014, 1441, -3822, -291, 3747, 1470, -757].map(|v: i32| v as f32 / 4096.0);
+        let l5 = [119, 880, 460, 0, -463, 886, 993, -106, -55].map(|v: i32| v as f32 / 1000.0);
+        let l6 = [754, 648, 109, -656, 750, 79, -31, -131, 991].map(|v: i32| v as f32 / 1000.0);
+        let parents = [None, Some(0), Some(1), Some(2), Some(3), Some(2), Some(5)];
+        let nodes: Vec<_> = parents.iter().map(|&parent| kumite_assets::Node { name: String::new(), parent, translation: Vec3::ZERO, rotation: glam::Quat::IDENTITY }).collect();
+        let mut pose = vec![Mat4::IDENTITY; 7];
+        pose[5] = Mat4::from_mat3(Mat3::from_cols_array(&s).transpose());
+        pose[6] = pose[5] * Mat4::from_translation(Vec3::X);
+        split_neck(&nodes, &mut pose);
+        let near = |a: Mat3, b: [f32; 9]| (a - Mat3::from_cols_array(&b)).to_cols_array().iter().all(|d| d.abs() < 0.002);
+        assert!(near(Mat3::from_mat4(pose[5]), l5), "{:?}", pose[5]);
+        assert!(near(Mat3::from_mat4(pose[5].inverse() * pose[6]), l6), "{:?}", pose[6]);
     }
 
     #[test]

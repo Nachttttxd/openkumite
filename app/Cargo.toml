@@ -24,8 +24,9 @@ kumite_sim.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 kumite_game.workspace = true
-egui = "0.36"
-egui-wgpu = "0.36"
+# (its own fonts for the debug panel and the Game data screen: no longer on by default)
+egui = { version = "0.37", features = ["default_fonts", "monochrome_emoji_fonts"] }
+egui-wgpu = "0.37"
 web-time = "1"
 zune-jpeg = "0.5"
 zune-core = "0.5"
@@ -41,19 +42,36 @@ futures = "0.3"
 # (matchbox's signalling runs on tokio: its loop is polled inside async-compat's tokio context)
 async-compat = "0.2"
 env_logger.workspace = true
-egui-winit = "0.36"
-rodio = { version = "0.22", default-features = false, features = ["playback", "flac", "mp3", "wav"] }
+egui-winit = "0.37"
+rodio = { version = "0.23", default-features = false, features = ["playback", "flac", "mp3", "wav"] }
 # replays to video (video.rs): AV1 (rav1e), Opus (pure Rust), MP4 (muxide). rav1e's assembly on ARM only: x86's
 # needs nasm to build
 rav1e = { version = "0.8", default-features = false, features = ["threading"] }
 opus-rs = "0.1"
 muxide = { version = "0.5", default-features = false }
+# the game data converted in the game from the player's own copies (packs.rs, kumite_packs): Tekken 3, then the
+# Tekken 2 and Counter-Strike packs beside it. (The converters' serde_json takes preserve_order and float_roundtrip,
+# which the engine's shares: gamedata's numbers parse the same; 5120 of the glbs' 19 million differ in an f64's last
+# bit, none once made f32, as everything the engine takes from them is.)
+kumite_packs.workspace = true
+ok_converter_common = { git = "https://github.com/openkumite/ok_converter_common", branch = "main", default-features = false, features = ["disc"] }
+ok_tekken3_converter = { git = "https://github.com/openkumite/ok_tekken3_converter", branch = "main" }
+ok_tekken2_converter = { git = "https://github.com/openkumite/ok_tekken2_converter", branch = "main" }
+ok_hl_cs_converter = { git = "https://github.com/openkumite/ok_hl_cs_converter", branch = "main" }
+ok_tekken3_arcade_converter = { git = "https://github.com/openkumite/ok_tekken3_arcade_converter", branch = "main" }
+ok_tekken_tag_converter = { git = "https://github.com/openkumite/ok_tekken_tag_converter", branch = "main" }
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+fs4 = "1"
 
 # desktops: gamepads (Android's come as key events: gamepad_android.rs), the file dialogs
 [target.'cfg(not(any(target_arch = "wasm32", target_os = "android")))'.dependencies]
 gilrs = "0.11"
 # the system's file dialogs (replays exported and imported, videos saved); on Linux the desktop's portal, no GTK
-rfd = { version = "0.17", default-features = false, features = ["xdg-portal"] }
+rfd = { version = "0.18", default-features = false, features = ["xdg-portal"] }
+
+[target.'cfg(windows)'.dependencies]
+# a window of its own, no console beside it; a terminal that started it gets its output (main.rs)
+windows-sys = { version = "0.61", features = ["Win32_System_Console"] }
 
 # (not Windows: MSVC's cl does not take rav1e's .S assembly, and the release's Windows ARM64 build failed on it)
 [target.'cfg(all(target_arch = "aarch64", not(any(target_os = "android", target_os = "windows"))))'.dependencies]
@@ -64,7 +82,7 @@ rav1e = { version = "0.8", default-features = false, features = ["threading", "a
 [target.'cfg(target_os = "android")'.dependencies]
 winit = { workspace = true, features = ["android-native-activity"] }
 android_logger = "0.15"
-jni = "0.21"
+jni = "0.22"
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 ggrs = { version = "=0.13.0", features = ["wasm-bindgen"] }
@@ -93,7 +111,7 @@ workspace = true
 
 [dev-dependencies]
 # (a peer on a bare websocket, in online.rs's tests: already in the tree under matchbox's)
-tungstenite = "0.28"
+tungstenite = "0.30"
 cargo-husky = { version = "1.5.0", default-features = false, features = ["user-hooks"] }
 
 [build-dependencies]

@@ -4,7 +4,7 @@
 
 use crate::{CameraMode, Game};
 use kumite_sim::ai::{Ai, AiData, AiRng, ForceSight, Sight};
-use kumite_sim::camera::EndCam;
+use kumite_sim::camera::{EndCam, Shot};
 use kumite_sim::input::Pad;
 use kumite_sim::RoundState;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -19,6 +19,81 @@ pub const CALL_FRAMES: u32 = CALL_OTHER[2];
 /// Win motions (move ids 0xD67..0xD6A, rules.json `win_lose_motions`): picked by the frame counter's parity
 /// or a held button (0x8002D45C).
 pub const WIN_POSES: [usize; 4] = [0xD67, 0xD68, 0xD69, 0xD6A];
+
+/// Tekken Tag's round machine where it differs (0x36E198; rounds.json, ok_tekken_tag_converter FIGHT_DATA.md
+/// section 13). Tekken 3 has none: its round flow is the constants above and camera.json's `end`.
+#[derive(Clone, Debug)]
+pub struct RoundRules {
+    /// The call's frame the fight starts on (inputs on): round 1, later rounds.
+    pub fight_starts: [u32; 2],
+    /// The ROUND banner's first and last frame, and READY! from this frame until the fight: round 1, later rounds.
+    pub banner: [[u32; 2]; 2],
+    pub ready_from: [u32; 2],
+    /// After a K.O.: the replay starts on this frame, of the record's last `replay_frames`, in `replay_passes` passes
+    /// at full speed (a shot each); the round is done on frame `ko_done`, the replay not counted.
+    pub replay_from: u32,
+    pub replay_frames: u32,
+    pub replay_passes: u32,
+    pub ko_done: u32,
+    /// After a time up: the round is done on this frame (no replay).
+    pub time_up_done: u32,
+    /// The win poses (0x368528), and the pose stage's frames (START ends it from `skip_from`).
+    pub win_poses: [usize; 4],
+    pub pose_frames: u32,
+    pub skip_from: u32,
+    /// The round clock: the 60 s option's frames (a displayed second is 70 frames).
+    pub round_frames: u32,
+    /// The arcade lost (0x36E6C8): the losing pair's motion and its frames.
+    pub team_lose: (usize, u32),
+    /// The pairs posing their own (0x43AC38 for a win, 0x43B140 for the team lose) and a win's nudges: [winner's
+    /// moveset, partner's, dx, dz, alias] (0x43B5C0; [`crate::Game::pose_places`]).
+    pub win_pairs: Vec<[kumite_sim::camera::PairMember; 2]>,
+    pub lose_pairs: Vec<[kumite_sim::camera::PairMember; 2]>,
+    pub win_nudges: Vec<[i64; 5]>,
+}
+
+impl RoundRules {
+    pub fn load(path: &std::path::Path) -> anyhow::Result<Self> {
+        use anyhow::Context;
+        let r: serde_json::Value = kumite_sim::data::load(path)?;
+        let at = |p: &str| -> anyhow::Result<u32> { r.pointer(p).and_then(|v| v.as_u64()).and_then(|v| u32::try_from(v).ok()).with_context(|| format!("{}: {p}", path.display())) };
+        let both = |p: &str| -> anyhow::Result<[u32; 2]> { Ok([at(&format!("{p}/first_round"))?, at(&format!("{p}/other_rounds"))?]) };
+        let pose = |k: usize| at(&format!("/win_poses/aliases/{k}")).map(|a| a as usize);
+        // (the pair tables came with a later conversion: an older one's pairs pose the normal way, as before them)
+        let table = |p: &str| {
+            r.pointer(p).cloned().unwrap_or_else(|| {
+                log::warn!("{}: no {p} (an older conversion; CONVERT AGAIN): the normal win poses", path.display());
+                serde_json::json!([])
+            })
+        };
+        Ok(Self {
+            fight_starts: both("/call/fight_starts")?,
+            banner: [[at("/call/banner/first_round/0")?, at("/call/banner/first_round/1")?], [at("/call/banner/other_rounds/0")?, at("/call/banner/other_rounds/1")?]],
+            ready_from: both("/call/ready_from")?,
+            replay_from: at("/end/ko/replay_from")?,
+            replay_frames: at("/end/ko/replay_frames")?,
+            replay_passes: at("/end/ko/replay_passes")?,
+            ko_done: at("/end/ko/done")?,
+            time_up_done: at("/end/time_up/done")?,
+            win_poses: [pose(0)?, pose(1)?, pose(2)?, pose(3)?],
+            pose_frames: at("/win_poses/frames")?,
+            skip_from: at("/win_poses/start_skips_from")?,
+            // (the default option is not written by any code found: the 60 s one, option 2)
+            round_frames: at("/round_time/options_frames/2")?,
+            team_lose: (at("/team_lose/alias")? as usize, at("/team_lose/frames")?),
+            win_pairs: serde_json::from_value(table("/win_poses/pairs"))?,
+            lose_pairs: serde_json::from_value(table("/team_lose/pairs"))?,
+            win_nudges: serde_json::from_value(table("/win_poses/nudges"))?,
+        })
+    }
+
+    /// Win pose `pick` of the fighter in model `record` (0x3685B8): slot 33's model (Xiaoyu's school uniform) never
+    /// plays pose 0, the handstand: pose 1 + the frame counter % 3 instead.
+    pub fn win_pose(&self, pick: usize, record: usize, frames: u64) -> usize {
+        let pick = if pick == 0 && record == 345 + 3 * 33 { 1 + (frames % 3) as usize } else { pick };
+        self.win_poses.get(pick).copied().unwrap_or(self.win_poses[0])
+    }
+}
 
 /// The fly-in variant counter (0x8009854C): never reset, so variants run on across rounds and matches
 /// (the first round after start-up uses variant 1).
@@ -99,6 +174,10 @@ pub fn reset_camera_counters() {
 pub enum Phase {
     /// Free fights (practice, sandbox): the camera fly-in, then the fight.
     Intro,
+    /// Tekken Tag's team intro before the first round (0x3B5328): team `team` on its shot.
+    TeamIntro {
+        team: usize,
+    },
     /// "Round N" ... "Fight!" with the fly-in inside: fighters wait.
     Call,
     Fight,
@@ -150,6 +229,8 @@ struct ReplayRun {
     /// Ball: where each pass starts and the passes left after this one (all but the last at full speed).
     start: usize,
     passes_left: u32,
+    /// Tekken Tag: the live frames after the last pass, the last shot staying on.
+    live: u32,
 }
 
 /// How the result phase ends (0x8003D27C).
@@ -161,6 +242,8 @@ enum ResultKind {
     Loser,
     /// No winner: 75 frames.
     Draw,
+    /// Tekken Tag's arcade lost: the losing pair's motion, its frames.
+    TeamLose(u32),
 }
 
 #[derive(Clone)]
@@ -177,7 +260,7 @@ pub struct Bout {
     pub cpu: [Option<Ai>; 2],
     ai_data: Arc<AiData>,
     /// The game's random streams the CPUs draw from (shared by both, kept for the whole match).
-    ai_rng: AiRng,
+    pub ai_rng: AiRng,
     /// Announcements made during the last step.
     pub events: Vec<Announcement>,
     /// Round fly-ins on (off: straight to the round call).
@@ -188,18 +271,29 @@ pub struct Bout {
     /// The K.O.: its frame number in the record (counted from the start) and the attacker's frame in its move
     /// (the replay starts 30 frames before that move did).
     ko_at: Option<(u64, u32)>,
+    /// Tekken Tag's replay shots (0x3D0660 at the K.O.): the sequence, its passes so far, the loser, the loser's
+    /// root then, a fighter in a throw.
+    tag_replay: Option<(usize, usize, usize, [i64; 3], bool)>,
     replay: Option<ReplayRun>,
     /// START was pressed during the replay (it ends; with rounds to go the pose is skipped too).
     skip: bool,
     skipped: bool,
+    /// START ended the win pose this step: the voices are keyed off (0x8003D3DC -> 0x8004B688).
+    pub start_ended: bool,
     result: ResultKind,
-    /// The pads of the last step (a held button picks the win pose).
-    last_pads: [Pad; 2],
-    /// Total frames stepped (the win pose parity).
-    frames: u64,
+    /// The pads of the last step (a held button picks the win pose; Force's TARGET).
+    pub last_pads: [Pad; 2],
+    /// Total frames stepped (the win pose parity; the swaying nodes' clock, which runs through the replay).
+    pub frames: u64,
     /// Stop for the boss-change scene once the human has won a round (0x80051204): set by the app at the arcade's
     /// last stage against its boss.
     pub interlude_check: bool,
+    /// Tekken Tag's arcade (settings +0x1F): a match the CPU won ends on the losing pair's motion, not its pose.
+    pub team_lose: bool,
+    /// Team Battle and Survival (ctx+0xA, 0x8003EAB8): a CPU that won the match poses too, no loser shot.
+    pub cpu_poses: bool,
+    /// Tekken Tag's team intro before the first round (a tag battle, not 1 ON 1).
+    pub team_intro: bool,
     /// Force: the other soldier's CPU, and no replay or result after the K.O. (the app takes over).
     pub extra_cpu: Option<Ai>,
     pub force: bool,
@@ -219,10 +313,15 @@ pub struct Bout {
     playback: Option<(Arc<[StepInput]>, usize)>,
     /// The camera counters (intro variant, winner camera, replay camera): see [`COUNTERS`].
     counters: [usize; 3],
+    /// Tekken 3: the round's setup of the players' CPU state is to run (0x800593C8, a human's too).
+    setup: bool,
+    /// Tekken Tag: the CPUs' pads for the next fight frame, input in the last one after its sounds (0x36C4C0).
+    cpu_pads: [Pad; 2],
 }
 
 impl Bout {
     pub fn new(game: Game, ai_data: Arc<AiData>, rounds_to_win: u32, intros: bool) -> Self {
+        let ai_rng = ai_data.rng(0x2545_F491, game.copy_seed);
         let mut b = Self {
             game,
             wins: [0; 2],
@@ -231,22 +330,27 @@ impl Bout {
             phase: Phase::Intro,
             phase_frame: 0,
             cpu: [None, None],
-            ai_data,
             // (the game seeds libc rand once at boot; a fixed seed keeps equal inputs giving equal fights)
-            ai_rng: AiRng::new(0x2545_F491),
+            ai_rng,
+            ai_data,
             events: Vec::new(),
             intros,
             free: false,
             rng: 0x1234_5678,
             ko_at: None,
+            tag_replay: None,
             replay: None,
             skip: false,
             skipped: false,
+            start_ended: false,
             result: ResultKind::Draw,
             last_pads: [Pad::default(); 2],
             counters: COUNTERS.map(|c| c.load(Ordering::Relaxed)),
             frames: 0,
             interlude_check: false,
+            team_lose: false,
+            cpu_poses: false,
+            team_intro: false,
             extra_cpu: None,
             force: false,
             partner_pad: Pad::default(),
@@ -256,7 +360,11 @@ impl Bout {
             more_human: Vec::new(),
             tape: None,
             playback: None,
+            setup: false,
+            cpu_pads: [Pad::default(); 2],
         };
+        // (the one rand(): the fight's, from the CPUs' start)
+        b.game.fight.objects.seed = b.ai_rng.rand;
         b.next_round();
         b
     }
@@ -330,8 +438,19 @@ impl Bout {
         for ai in self.cpu.iter_mut().flatten() {
             ai.new_round();
         }
+        self.setup = self.game.rounds.is_none();
+        self.cpu_pads = [Pad::default(); 2];
         let variant = (self.count(INTRO) + 1) % 10;
         let intro = self.intros.then_some((variant, self.round == 1));
+        // the copying character takes another fighter's moves for the round (0x8004F2DC, every round, player 1
+        // first: 0x8004CE54's x * 5 + 1 & 0xFFF modulo the fighters it can take; not rand(): the PS1 steps that
+        // draw while its main loop waits for the vsync (0x80029720), so no draw of the fight's matches it)
+        for i in 0..2 {
+            if let Some(n) = self.game.copiers[i].as_ref().map(|c| c.pool.len()).filter(|&n| n > 0) {
+                let k = (self.random(0x1000) as u32).wrapping_add(self.game.copy_seed) as usize % n;
+                self.game.copy_as(i, k);
+            }
+        }
         self.game.start_round(intro);
         self.phase = if self.free && self.game.camera.in_intro() {
             Phase::Intro
@@ -345,6 +464,31 @@ impl Bout {
         self.replay = None;
         self.skip = false;
         self.skipped = false;
+    }
+
+    /// Team `t` on the stage for its intro, in its round-1 intros as its pad picks them (0x368398).
+    fn start_team(&mut self, t: usize) -> bool {
+        let b = if self.cpu[t].is_some() { 0 } else { self.last_pads[t].buttons };
+        let pick = [self.round_one_pick(b, true), self.round_one_pick(b, true)];
+        self.game.team_intro(t, pick)
+    }
+
+    /// The first round's start move for a pad's held buttons (0x8002D31C, Tekken Tag's 0x368398): 0 or 1 (a coin
+    /// flip when none decides).
+    fn round_one_pick(&mut self, b: u8, tag: bool) -> usize {
+        if b & 0b0011 != 0 {
+            0
+        } else if b & 0b0100 != 0 || (tag && b & 0b1000 != 0) {
+            1
+        } else if tag {
+            // (rand() & 1, odd alias 4: 0x40FBD0 returns the state's low 31 bits, whose bit 0 turns over each draw, so
+            // flips drawn in a row, the round's P1 then P2 (0x373038) and a team's two (0x3B51BC), always differ)
+            self.random(2);
+            usize::from(self.rng & 1 == 0)
+        } else {
+            // (libc rand() & 1, its odd draws alias 0; the CPUs' draws share the stream)
+            usize::from(self.game.fight.objects.rand() & 1 == 0)
+        }
     }
 
     /// The final round: the round limit of a best-of-N match (2N - 1) is reached (0x8003DB00).
@@ -367,15 +511,15 @@ impl Bout {
     }
 
     /// The match is decided (someone has the wins it needs).
-    fn decided(&self) -> bool {
+    pub fn decided(&self) -> bool {
         self.wins.iter().any(|&w| w >= self.rounds_to_win)
     }
 
     /// START: skips the replay (and, with rounds to go, the win pose), or ends the win pose.
     pub fn skip(&mut self) {
         match self.phase {
-            Phase::Replay { .. } => self.skip = true,
-            Phase::Result { .. } if self.phase_frame >= 1 => self.skip = true,
+            Phase::Replay { .. } | Phase::TeamIntro { .. } => self.skip = true,
+            Phase::Result { .. } if self.phase_frame >= self.game.rounds.as_ref().map_or(1, |r| r.skip_from) => self.skip = true,
             _ => {}
         }
     }
@@ -394,6 +538,31 @@ impl Bout {
         matches!(self.phase, Phase::Replay { .. }) && self.frames & 0x10 != 0
     }
 
+    /// A fight step: the camera draws from the CPU's random streams, as the PS2's director does (Tekken Tag).
+    /// `think`: Tekken Tag's CPUs input the next frame's pads after this one's sounds (0x36C4C0), on the fight's rand().
+    fn fight_step(&mut self, pads: [Pad; 2], think: bool) {
+        if think {
+            self.game.step_fight(pads);
+            self.cpu_pads = self.input(pads, true);
+        }
+        std::mem::swap(&mut self.ai_rng, &mut self.game.camera.rng);
+        if think {
+            self.game.step_after();
+        } else {
+            self.game.step(pads);
+        }
+        std::mem::swap(&mut self.ai_rng, &mut self.game.camera.rng);
+    }
+
+    /// An end camera's 0..n: Tekken Tag's own LCG (gp-0x73FC), else the bout's.
+    fn end_random(&mut self, n: i64) -> i64 {
+        if self.game.camera.data().win.is_some() {
+            self.game.camera.end_random(n)
+        } else {
+            self.random(n)
+        }
+    }
+
     fn random(&mut self, n: i64) -> i64 {
         self.rng = self.rng.wrapping_mul(1_103_515_245).wrapping_add(12345);
         (((self.rng >> 16) as i64 & 0x7FFF) * n.max(1)) >> 15
@@ -403,17 +572,32 @@ impl Bout {
     pub fn step(&mut self, pads: [Pad; 2]) {
         let pads = self.taped(pads);
         self.events.clear();
+        self.start_ended = false;
+        self.ai_rng.low = self.game.rounds.is_some() && self.shared();
+        // (a step that does not run the fight starts no sounds)
+        if let Some(s) = self.game.sound.as_mut() {
+            s.heard.clear();
+        }
         // START pressed (online: from the pads, every computer on the same frame) skips the replay or the win pose
         let start = |p: &[Pad; 2]| p.iter().any(|p| p.start);
-        if start(&pads) && !start(&self.last_pads) && matches!(self.phase, Phase::Replay { .. } | Phase::Result { .. }) {
+        if start(&pads) && !start(&self.last_pads) && matches!(self.phase, Phase::Replay { .. } | Phase::Result { .. } | Phase::TeamIntro { .. }) {
             self.skip();
         }
         self.phase_frame += 1;
         self.frames += 1;
+        // (Tekken Tag's main loop, every frame: a new press on a player's pad seeds rand() again, 0x35C370)
+        // shortcut: the press seeds it on the step whose move takes it; the PS2 reads the pad a frame before its move
+        // takes it (0x36C4C0), so its draws of that frame come after the seed; follow it if the fight takes pads late
+        if self.game.rounds.is_some() {
+            let bits = |p: &Pad| u16::from(p.buttons) | u16::from(p.up) << 8 | u16::from(p.down) << 9 | u16::from(p.left) << 10 | u16::from(p.right) << 11 | u16::from(p.start) << 12;
+            let pressed = (0..2).any(|i| self.cpu[i].is_none() && bits(&pads[i]) & !bits(&self.last_pads[i]) != 0);
+            self.game.fight.objects.tag_frame(pressed);
+        }
         self.last_pads = pads;
-        // the heads follow the opponent only while the round is on (round state 2), and not Force's
-        // CPU soldiers
-        self.game.head_live = self.phase == Phase::Fight;
+        // the heads follow the opponent only while the round is on (round state 2; Tekken Tag's also in the K.O.
+        // time, gp-0x7268 1 or 2), and not Force's CPU soldiers
+        self.game.head_live = self.phase == Phase::Fight || (self.game.rounds.is_some() && matches!(self.phase, Phase::RoundOver { .. }));
+        self.game.hand_live = matches!(self.phase, Phase::Fight | Phase::RoundOver { .. });
         self.game.head_off = std::array::from_fn(|i| self.force && i == 1 && self.cpu[i].is_some());
         self.game.partner_pad = if self.phase == Phase::Fight { self.partner_pad } else { Pad::default() };
         if let (Some(pad), None) = (self.extra_human, self.extra_cpu.as_ref()) {
@@ -424,6 +608,14 @@ impl Bout {
                 *slot = if self.phase == Phase::Fight { *pad } else { Pad::default() };
             }
         }
+        // Tekken Tag (0x3B5328): before round 1 is called, the teams on their shots, side 0's first when side 1's
+        // pad is in (gp-0x7440), else side 1's
+        if self.phase == Phase::Call && self.phase_frame == 1 && self.round == 1 && std::mem::take(&mut self.team_intro) {
+            let first = usize::from(self.cpu[1].is_some());
+            if self.start_team(first) {
+                self.phase = Phase::TeamIntro { team: first };
+            }
+        }
         match self.phase {
             Phase::Intro => {
                 self.game.step([Pad::default(); 2]);
@@ -432,33 +624,60 @@ impl Bout {
                     self.phase_frame = 0;
                 }
             }
+            Phase::TeamIntro { team } => {
+                let clock = self.game.fight.clock;
+                self.game.step([Pad::default(); 2]);
+                self.game.fight.clock = clock;
+                // each team its set-up frame and its count from `frames` down to -1 (state 1); START ends both (0x3BAA38)
+                let frames = self.game.camera.data().team_intro.as_ref().map_or(0, |t| t.frames as u32 + 2);
+                if self.skip || self.phase_frame > frames {
+                    // the other team too, but not against the CPU (settings mode 8 with +0x1A 1: the CPU's only)
+                    let first = usize::from(self.cpu[1].is_some());
+                    if !self.skip && team == first && self.cpu.iter().all(Option::is_none) && self.start_team(1 - first) {
+                        self.phase = Phase::TeamIntro { team: 1 - first };
+                    } else {
+                        self.skip = false;
+                        self.game.reset_round();
+                        self.phase = Phase::Call;
+                    }
+                    self.phase_frame = 0;
+                }
+            }
             Phase::Call => {
                 // the round's start moves (0x8002D31C), picked on its first frame: round 1 an intro (a held □ / △
-                // picks alias 0, × alias 2, else a coin flip, P1 first; the CPU's idle pad always flips), later
+                // picks alias 0, × alias 2, else a coin flip on rand(), P1 first; the CPU's idle pad always flips), later
                 // rounds alias 1. Inputs are off for the whole call (input mode 0); each start move's END link takes
-                // the fighter to its stance by the FIGHT cue
+                // the fighter to its stance by the FIGHT cue. Tekken Tag (0x368398): □ / △ alias 4, × / ○ 6, later
+                // rounds 5 from frame 1
+                let tag = self.game.rounds.is_some();
                 if self.phase_frame == 1 {
                     let aliases: [usize; 2] = std::array::from_fn(|i| {
                         let b = if self.cpu[i].is_some() { 0 } else { pads[i].buttons };
-                        if self.round > 1 {
-                            1
-                        } else if b & 0b0011 != 0 {
-                            0
-                        } else if b & 0b0100 != 0 {
-                            2
-                        } else if self.random(2) == 1 {
-                            0
-                        } else {
-                            2
-                        }
+                        // (Ball, battle type 7: the later rounds' move from round 1, no intro and no coin flip)
+                        let k = if self.round > 1 || self.game.ball.is_some() { 2 } else { self.round_one_pick(b, tag) };
+                        self.game.fight.fighters[i].moveset.fixed.round_start[k]
                     });
                     self.game.set_start_moves(aliases);
+                    // (Tekken 3: then both players' CPU state is set up, P1's first, before the round's first step)
+                    if std::mem::take(&mut self.setup) {
+                        self.input([Pad::default(); 2], false);
+                    }
+                    // (later rounds from frame 1: Tekken 3 keeps the last 150 frames in round 1 only, 0x8002D3DC)
+                    if self.round > 1 {
+                        for (f, a) in self.game.fight.fighters.iter_mut().zip(aliases) {
+                            if f.alias == a {
+                                f.frame = 1;
+                            }
+                        }
+                    }
                 }
                 // fighters play them while the round is called (the fly-in plays inside the call); the clock waits
                 let clock = self.game.fight.clock;
                 self.game.step([Pad::default(); 2]);
                 self.game.fight.clock = clock;
                 let [round, number, fight] = self.call();
+                // (Tekken Tag: the fight starts the frame after FIGHT, as Tekken 3's)
+                let fight = self.game.rounds.as_ref().map_or(fight, |r| r.fight_starts[usize::from(self.round > 1)] - 1);
                 let f = self.phase_frame;
                 if f == round {
                     self.events.push(if self.is_final_round() { Announcement::FinalRound } else { Announcement::Round(self.round) });
@@ -471,8 +690,10 @@ impl Bout {
                 }
             }
             Phase::Fight => {
-                let pads = self.input(pads);
-                self.game.step(pads);
+                // (Tekken Tag's CPUs play the pads they input in the last fight frame, none in the first)
+                let tag = self.ai_rng.low;
+                let pads = if tag { std::array::from_fn(|i| if self.cpu[i].is_some() { self.cpu_pads[i] } else { pads[i] }) } else { self.input(pads, true) };
+                self.fight_step(pads, tag);
                 if self.free {
                     return;
                 }
@@ -484,6 +705,20 @@ impl Bout {
                         let attacker = self.game.fight.hits.last().map_or(winner, |h| h.attacker);
                         let frame = self.game.fight.actor(attacker).map_or(0, |f| f.frame);
                         self.ko_at = Some((self.game.recorded_total.saturating_sub(1), frame));
+                        // Tekken Tag: the replay's shots picked (0x3D0660: player 0 the loser unless its +0xB4 >= 0).
+                        // shortcut: the loser's root for its point +0x39C, `locked` for the throw tests
+                        if self.game.rounds.is_some() && self.game.ball.is_none() && self.game.camera.data().replay_shots.is_some() {
+                            let loser = if double { 0 } else { 1 - winner };
+                            let throw = self.game.fight.fighters.iter().any(|f| f.locked);
+                            let shared = self.shared();
+                            if shared {
+                                self.ai_rng.rand = self.game.fight.objects.seed;
+                            }
+                            self.tag_replay = Some((self.ai_rng.randint(14) as usize, 0, loser, self.game.subject(loser).root, throw));
+                            if shared {
+                                self.game.fight.objects.seed = self.ai_rng.rand;
+                            }
+                        }
                         self.round_over(if double { None } else { Some(winner) }, false);
                     }
                     RoundState::TimeUp { winner } => self.round_over(winner, true),
@@ -497,8 +732,14 @@ impl Bout {
                         p[w] = pads[w];
                     }
                 }
-                self.game.step(p);
-                if self.phase_frame >= self.game.camera.data().end.ko_frames {
+                self.fight_step(p, false);
+                // Tekken Tag: the replay from frame 16 of a K.O., a time up done on frame 160
+                let frames = match &self.game.rounds {
+                    Some(r) if self.ko_at.is_some() => r.replay_from,
+                    Some(r) => r.time_up_done,
+                    None => self.game.camera.data().end.ko_frames,
+                };
+                if self.phase_frame >= frames {
                     if self.force {
                         self.phase = Phase::MatchOver { winner };
                         self.phase_frame = 0;
@@ -514,11 +755,27 @@ impl Bout {
                     self.start_result(winner);
                     return;
                 };
-                // Ball's earlier passes run at full speed, the last at half (0x80032398)
-                r.pos += if r.passes_left > 0 { 2 } else { 1 };
+                // Tekken Tag: after the passes the fight runs on in the last shot (round state 2's frames 17-135)
+                if r.pos >= r.end && r.live > 0 && !self.skip {
+                    r.live -= 1;
+                    self.replay = Some(r);
+                    self.game.step([Pad::default(); 2]);
+                    return;
+                }
+                // Ball's earlier passes run at full speed, the last at half (0x80032398); Tekken Tag's all at full
+                let tag = self.game.rounds.is_some() && self.game.ball.is_none();
+                r.pos += if (r.passes_left > 0 && self.game.ball.is_some()) || tag { 2 } else { 1 };
                 if !self.skip && r.pos >= r.end && r.passes_left > 0 {
                     r.passes_left -= 1;
                     r.pos = r.start;
+                    if tag {
+                        self.replay_shot();
+                    }
+                }
+                if r.pos >= r.end && r.live > 0 && !self.skip {
+                    self.game.show(None);
+                    self.replay = Some(r);
+                    return;
                 }
                 if self.skip || r.pos >= r.end {
                     self.skipped = self.skip;
@@ -534,18 +791,28 @@ impl Bout {
                 self.game.step([Pad::default(); 2]);
                 let end = &self.game.camera.data().end;
                 let (cap, loser_frames, draw_frames) = (end.pose_cap, end.loser_frames, end.draw_frames);
+                // Tekken Tag: the pose stage's 300 frames
+                let cap = self.game.rounds.as_ref().map_or(cap, |r| r.pose_frames);
                 let done = match self.result {
+                    // Tekken Tag (0x36E888): as soon as the winner's or its partner's pose ends
+                    ResultKind::Pose(w) if self.game.rounds.is_some() => (0..2).filter(|&i| i == w || self.game.visible[i]).any(|i| {
+                        let f = &self.game.fight.fighters[i];
+                        f.frame + 1 >= f.current_move(&self.game.fight.data).frames
+                    }),
+                    // Tekken 3 (0x8003D30C): once the winner's motion has reached its last frame (+0x58 >= the length - 1);
+                    // the loser's +0x48 (the win pose's variant, cleared each round) is 0, so it never waits on the loser
+                    // (PCSX-Redux: Paul's round 2 pose against Xiaoyu with a round won ends at its last frame)
                     ResultKind::Pose(w) => {
                         let f = &self.game.fight.fighters[w];
-                        let mv = f.current_move(&self.game.fight.data);
-                        !self.posing(w) || f.frame + 1 >= mv.frames
+                        f.frame + 1 >= f.current_move(&self.game.fight.data).frames
                     }
                     // Ball's loser shot lasts 240 frames
                     ResultKind::Loser => self.phase_frame >= if self.game.ball.is_some() { 240 } else { loser_frames },
                     ResultKind::Draw => self.phase_frame >= draw_frames,
+                    ResultKind::TeamLose(frames) => self.phase_frame >= frames,
                 };
                 if done || self.skip || self.phase_frame >= cap {
-                    self.skip = false;
+                    self.start_ended = std::mem::take(&mut self.skip);
                     self.end_result(winner);
                 }
             }
@@ -554,19 +821,12 @@ impl Bout {
         }
     }
 
-    /// Fighter `w` is still in its win motion.
-    fn posing(&self, w: usize) -> bool {
-        let f = &self.game.fight.fighters[w];
-        let aliases = f.moveset.aliases.as_ref();
-        WIN_POSES.iter().any(|&p| aliases.and_then(|a| a.get(p)).is_some_and(|r| r.bank == f.current.bank && r.index == Some(f.current.index)))
-    }
-
     /// The round is over (0x8003E474 sets the result flags, 0x8003DEC0 calls one of them).
     fn round_over(&mut self, winner: Option<usize>, time_up: bool) {
         // health in bar units of 0x1000 of each fighter's own full health, as the game compares them
         let units = |i: usize| {
             let f = &self.game.fight.fighters[i];
-            (f.health.max(0) as i64 * 0x1000 / (f.max_health.max(1) * kumite_sim::ONE) as i64) as u32
+            (f.health.max(0) as i64 * 0x1000 / f.max_health.max(kumite_sim::ONE) as i64) as u32
         };
         let call = match winner {
             _ if time_up => Announcement::TimeUp,
@@ -609,15 +869,34 @@ impl Bout {
             return self.start_result(winner);
         }
         let ball = self.game.ball.is_some();
-        let start = if ball { len as i64 - 30 } else { start };
+        // (Tekken Tag: the record's last frames, 0x364698)
+        let tag = self.game.rounds.as_ref().filter(|_| !ball).map(|r| (r.replay_frames, r.replay_passes, r.ko_done.saturating_sub(r.replay_from + 1)));
+        let start = match tag {
+            _ if ball => len as i64 - 30,
+            Some((frames, ..)) => len as i64 - frames as i64,
+            None => start,
+        };
         let start = start.clamp(0, len.saturating_sub(2) as i64) as usize;
         if len < 2 {
             return self.start_result(winner);
         }
-        let passes = self.game.fight.ball.as_ref().map_or(1, |b| b.replay_passes.max(1));
-        let run = ReplayRun { pos: 2 * start, end: 2 * len - 2, start: 2 * start, passes_left: passes - 1 };
+        let passes = self.game.fight.ball.as_ref().map_or(tag.map_or(1, |t| t.1.max(1)), |b| b.replay_passes.max(1));
+        let run = ReplayRun { pos: 2 * start, end: 2 * len - 2, start: 2 * start, passes_left: passes - 1, live: tag.map_or(0, |t| t.2) };
         self.replay = Some(run);
         self.game.show(Some((start, false)));
+        // Ball keeps the live director through the replay
+        self.game.camera_mode = if ball { CameraMode::Fight } else { CameraMode::Replay };
+        self.replay_shot();
+        self.game.step_camera_only();
+        self.phase = Phase::Replay { winner };
+        self.phase_frame = 0;
+    }
+
+    /// A replay shot (variants alternate, B first).
+    fn replay_shot(&mut self) {
+        if let Some((sequence, pass, loser, point, throw)) = self.tag_replay {
+            return self.tag_replay_shot(sequence, pass, loser, point, throw);
+        }
         let variant_a = self.count(REPLAY) % 2 == 1;
         let samples = self.game.replay_samples();
         let mut rng = self.rng;
@@ -627,11 +906,34 @@ impl Bout {
         };
         self.game.camera.start_replay(samples, variant_a, &mut random);
         self.rng = rng;
-        // Ball keeps the live director through the replay
-        self.game.camera_mode = if ball { CameraMode::Fight } else { CameraMode::Replay };
-        self.game.step_camera_only();
-        self.phase = Phase::Replay { winner };
-        self.phase_frame = 0;
+    }
+
+    /// Tekken Tag's replay pass `pass` (0x3D0748): the sequence's next shot, on the winner's root, the loser's or the
+    /// loser's point at the K.O. (the loser's root after a throw), its yaw by the winner's facing (the loser's after
+    /// a throw), then following a fighter or not (0x3D0A38).
+    fn tag_replay_shot(&mut self, sequence: usize, pass: usize, loser: usize, point: [i64; 3], throw: bool) {
+        self.tag_replay = Some((sequence, pass + 1, loser, point, throw));
+        let data = self.game.camera.data().clone();
+        let Some(k) = Shot::replay_sequence(&data, sequence, pass) else { return };
+        let (target, follow) = Shot::replay_roles(&data, k);
+        let who = |r: i64| match r {
+            _ if throw => Some(loser),
+            0 => Some(1 - loser),
+            1 => Some(loser),
+            _ => None,
+        };
+        let at = who(target).map_or(point, |i| self.game.subject(i).root);
+        let facing = self.game.subject(if throw { loser } else { 1 - loser }).front;
+        let shared = self.shared();
+        if shared {
+            self.ai_rng.rand = self.game.fight.objects.seed;
+        }
+        let shot = Shot::replay(&data, k, at, facing, &mut |n| i64::from(self.ai_rng.randint(n as i32)));
+        if shared {
+            self.game.fight.objects.seed = self.ai_rng.rand;
+        }
+        let Some(shot) = shot else { return };
+        self.game.camera_mode = CameraMode::Shot { shot, follow: who(follow) };
     }
 
     /// After the replay (0x8003D124 / 0x8003EA5C): the win pose on the winner camera, the loser shot when a CPU
@@ -639,7 +941,20 @@ impl Bout {
     fn start_result(&mut self, winner: Option<usize>) {
         self.replay = None;
         self.game.display = None;
+        for (h, b) in self.game.hands.iter_mut().zip(&self.game.bodies) {
+            if let Some(p) = &b.hands {
+                h.reload(p);
+            }
+        }
         let decided = self.decided();
+        if decided {
+            // the match's call as its result shows (0x8003E060 from the display's 0x8003D814), not after the pose
+            self.events.push(self.match_winner().map_or(Announcement::Draw, Announcement::Wins));
+        } else if self.game.rounds.is_none() && !self.skipped {
+            // Tekken 3: after every round too, for the round's winner (fighter +0x46), unless START skipped the replay
+            // (0x8003D7EC: 0x80095480 set by START at 0x8002AFD8)
+            self.events.push(winner.map_or(Announcement::Draw, Announcement::Wins));
+        }
         if !decided && self.skipped {
             // START skipped the replay with rounds to go: no win pose
             return self.end_result(winner);
@@ -648,8 +963,25 @@ impl Bout {
         let motions = data.end.motions.clone();
         self.phase = Phase::Result { winner };
         self.phase_frame = 0;
+        let tag = self.game.rounds.clone();
         match winner {
-            Some(w) if !decided || self.cpu[w].is_none() => {
+            // Tekken Tag's arcade lost (0x36E6C8): the loser and its partner, in the winner's place, play the team's
+            // loss on the loser's camera
+            Some(w) if decided && self.team_lose && self.cpu[w].is_some() && self.cpu[1 - w].is_none() && tag.is_some() => {
+                let (alias, frames) = tag.as_ref().map_or((0, 0), |r| r.team_lose);
+                let l = 1 - w;
+                let partner = self.game.pose_partner(l);
+                self.game.pose_places(l, true, [alias; 2]);
+                let p = self.game.subject(l);
+                let turn = self.game.camera.world_turn;
+                let mut rnd = |n: i64| self.end_random(n);
+                let cam = EndCam::winner(&data, &p, true, turn, &mut rnd);
+                self.game.camera_mode = CameraMode::End { cam, who: l };
+                self.game.visible = if partner { [true; 2] } else { [l == 0, l == 1] };
+                self.result = ResultKind::TeamLose(frames);
+            }
+            // (Tekken Tag has no loser shot outside the arcade)
+            Some(w) if !decided || self.cpu[w].is_none() || tag.is_some() || self.cpu_poses => {
                 // the win motion: the frame counter's parity, or a held button (□ △ × ○ -> 0xD67..0xD6A)
                 let b = self.last_pads[w].buttons;
                 let pick = if b & 1 != 0 {
@@ -663,16 +995,28 @@ impl Bout {
                 } else {
                     (self.frames & 1) as usize
                 };
-                let f = &mut self.game.fight.fighters[w];
-                if !f.play_alias(motions.win.get(pick).copied().unwrap_or(WIN_POSES[0])) {
-                    f.play_alias(motions.win[0]);
+                let mut partner = false;
+                match &tag {
+                    // a tag battle: the winner's partner poses beside it (0x3B5DB0), the same pick for its own model
+                    Some(r) => {
+                        partner = self.game.pose_partner(w);
+                        let aliases = [0, 1].map(|i| r.win_pose(pick, self.game.bodies[i].model_record, self.frames));
+                        self.game.pose_places(w, false, aliases);
+                    }
+                    None => {
+                        let (win, f) = (motions.win, &mut self.game.fight.fighters[w]);
+                        if !f.play_alias(win.get(pick).copied().unwrap_or(WIN_POSES[0])) {
+                            f.play_alias(win.first().copied().unwrap_or(WIN_POSES[0]));
+                        }
+                    }
                 }
                 let b_variant = self.count(WINNER).is_multiple_of(2);
                 let p = self.game.subject(w);
-                let mut rnd = |n: i64| self.random(n);
-                let cam = EndCam::winner(&data, &p, b_variant, &mut rnd);
+                let turn = self.game.camera.world_turn;
+                let mut rnd = |n: i64| self.end_random(n);
+                let cam = EndCam::winner(&data, &p, b_variant, turn, &mut rnd);
                 self.game.camera_mode = CameraMode::End { cam, who: w };
-                self.game.visible = [w == 0, w == 1];
+                self.game.visible = if partner { [true; 2] } else { [w == 0, w == 1] };
                 self.result = ResultKind::Pose(w);
             }
             Some(w) => {
@@ -698,6 +1042,11 @@ impl Bout {
         self.game.step_camera_only();
     }
 
+    /// The match's winner by the rounds won (None: a draw).
+    fn match_winner(&self) -> Option<usize> {
+        (self.wins[0] != self.wins[1]).then(|| usize::from(self.wins[1] > self.wins[0]))
+    }
+
     /// The result is over: the next round, or the match result.
     fn end_result(&mut self, _winner: Option<usize>) {
         // the human (the only one) has a round and the CPU is short of the match: the cut-scene
@@ -712,23 +1061,42 @@ impl Bout {
             }
         }
         if self.decided() {
-            let winner = if self.wins[0] == self.wins[1] { None } else { Some(if self.wins[0] > self.wins[1] { 0 } else { 1 }) };
-            self.phase = Phase::MatchOver { winner };
+            self.phase = Phase::MatchOver { winner: self.match_winner() };
             self.phase_frame = 0;
-            self.events.push(winner.map_or(Announcement::Draw, Announcement::Wins));
         } else {
             self.next_round();
         }
     }
 
-    /// Human pads, or what each CPU player decides (0x8002C4C4: in slot order, only while it has HP left).
-    fn input(&mut self, pads: [Pad; 2]) -> [Pad; 2] {
+    /// The CPUs draw from the fight's one rand(): Tekken 3's, and Tekken Tag's but in the modes the PS2 does not have
+    /// (Force, Ball), whose CPUs keep their own stream, Tekken 3's bits, input before the frame, and the AI they were
+    /// tuned on (#274).
+    fn shared(&self) -> bool {
+        self.game.rounds.is_none() || (!self.force && self.game.ball.is_none())
+    }
+
+    /// Human pads, or what each CPU player decides (0x8002C4C4: in slot order, only while it has HP left); `think`
+    /// false: only the two players' round setup.
+    fn input(&mut self, pads: [Pad; 2], think: bool) -> [Pad; 2] {
+        let shared = self.shared();
+        if shared {
+            self.ai_rng.rand = self.game.fight.objects.seed;
+        }
+        let out = self.think(pads, think);
+        if shared {
+            self.game.fight.objects.seed = self.ai_rng.rand;
+        }
+        out
+    }
+
+    fn think(&mut self, pads: [Pad; 2], think: bool) -> [Pad; 2] {
         let mut out = pads;
-        if self.cpu.iter().all(Option::is_none) && self.partner_cpu.is_none() && self.extra_cpu.is_none() && self.more_cpu.iter().all(Option::is_none) {
+        if think && self.cpu.iter().all(Option::is_none) && self.partner_cpu.is_none() && self.extra_cpu.is_none() && self.more_cpu.iter().all(Option::is_none) {
             return out;
         }
         // the opponent's chest height (+0x994): bone slot 2 of the pose shown
         let chest = [0, 1].map(|i| if self.cpu[1 - i].is_some() { -(self.game.subject(i).chest as f32) } else { 0.0 });
+        let after = self.ai_rng.low;
         let f = &self.game.fight;
         let ball = f.ball_sight();
         // (Ball 2 ON 2: each sees the ball between itself and the foe it faces)
@@ -738,24 +1106,37 @@ impl Bout {
         let chest_of = |k: usize| if k < 2 { chest[k] } else { 1425.0 };
         let sight = |i: usize| {
             let o = f.opponent_index(i);
-            let op = f.actor(o).unwrap_or(&f.fighters[1 - i.min(1)]);
+            // (Tekken Tag's CPUs, input after the fight frame, see a struck fighter in its old move until the reaction
+            // commits)
+            let (me, op) = (f.actor(i).unwrap_or(&f.fighters[0]), f.actor(o).unwrap_or(&f.fighters[1 - i.min(1)]));
+            let (me, op) = if after { (me.seen(), op.seen()) } else { (me, op) };
             let ball = if doubles { f.ball_sight_for(i) } else { ball };
             Sight {
                 gd: &f.data,
-                me: f.actor(i).unwrap_or(&f.fighters[0]),
+                me,
                 op,
                 facing_right: f.actor_facing_right(i),
                 opp_chest: if coop { chest_of(o).max(1425.0) } else { chest[1 - i.min(1)] },
                 ball,
                 // (a Force player seat: the stage around it)
                 force: (self.force && kumite_sim::Fight::is_player(i)).then_some(ForceSight { fight: f, me: i, pickups: &self.game.pickups }),
+                melee: false,
+                // (Tekken Tag's tag battle: the benched partner's health)
+                partner: f.teams.as_ref().and_then(|t| t.get(i)).map(|t| t.partner()).map(|p| (p.health, p.max_health)),
             }
         };
-        // the round setup of both CPUs comes before either thinks
+        // the round setup of both CPUs comes before either thinks (Tekken 3's of a human too: 0x800595D4's randint(30))
         for (i, ai) in self.cpu.iter_mut().enumerate() {
-            if let Some(ai) = ai {
-                ai.prepare(&self.ai_data, &mut self.ai_rng, &sight(i));
+            match ai {
+                Some(ai) => ai.prepare(&self.ai_data, &mut self.ai_rng, &sight(i)),
+                None if !think => {
+                    self.ai_rng.randint(30);
+                }
+                None => {}
             }
+        }
+        if !think {
+            return out;
         }
         for (i, (pad, cpu)) in out.iter_mut().zip(self.cpu.iter_mut()).enumerate() {
             if let Some(ai) = cpu {
@@ -769,7 +1150,7 @@ impl Bout {
                 sight(2)
             } else {
                 let facing_right = (e.root() - f.fighters[0].root()).dot(f.screen_right) < 0.0;
-                Sight { gd: &f.data, me: e, op: &f.fighters[0], facing_right, opp_chest: chest[0].max(1425.0), ball: None, force: None }
+                Sight { gd: &f.data, me: e, op: &f.fighters[0], facing_right, opp_chest: chest[0].max(1425.0), ball: None, force: None, melee: false, partner: None }
             };
             ai.prepare(&self.ai_data, &mut self.ai_rng, &s);
             extra_pad = ai.think(&self.ai_data, &mut self.ai_rng, &s);

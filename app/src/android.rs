@@ -1,13 +1,18 @@
 //! Android (packaging/android): the game in its activity (OpenKumiteActivity.java, a NativeActivity), and the Game
-//! data screen before it. The converted game data is the player's own, never in the app: they choose the folder
-//! kumite_converter wrote (or a .zip of it) with the system's picker, from Downloads, an SD card or a USB drive; the
-//! activity copies it into the app's files folder (`/sdcard/Android/data/io.github.openkumite/files/assets`, where
-//! `adb push` puts it too), it is checked as the desktop checks it, and the game starts. The save is in the app's
-//! internal folder; the log in logcat (tag `openkumite`).
+//! data screen before it. The game data is the player's own, never in the app: for each game they choose the folder
+//! that holds its disc image (or the Half-Life folder, or a .zip of either) with the system's picker, from Downloads,
+//! an SD card or a USB drive; the activity copies what is needed into the app's files folder (assets.part), the game
+//! converts it there (packs.rs: into `/sdcard/Android/data/io.github.openkumite/files/assets`, where `adb push` puts a
+//! converted folder too) and removes the copy. A folder kumite_converter wrote is still taken as it is. The save is in
+//! the app's internal folder; the log in logcat (tag `openkumite`).
 
+use crate::dataui::Jobs;
 use crate::debug::EguiLayer;
+use crate::gamedata::{Abilities, Command, Screen};
+use crate::packs::Part;
 use crate::App;
-use jni::objects::{JObject, JString, JValue};
+use jni::objects::{JObject, JString};
+use jni::{jni_sig, jni_str, JValue};
 use kumite_render::Renderer;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -36,8 +41,9 @@ fn android_main(android: AndroidApp) {
     let files = android.external_data_path().unwrap_or_default();
     // (a copy cut off when the process ended: nothing copies it now)
     let _ = std::fs::remove_dir_all(files.join("assets.part"));
+    let _ = std::fs::remove_dir_all(files.join("import.part"));
     let mut root = Root { now: Now::Data(Box::new(Data::new(&files, None, None))), android: android.clone(), files };
-    if kumite_assets::Assets::new(root.files.join("assets")).is_ok() {
+    if crate::packs::activate(&root.files.join("assets")).ready() {
         match game(&root.files) {
             Ok(app) => root.now = Now::Game(app),
             Err(e) => root.data_message(format!("{e:#}")),
@@ -57,7 +63,8 @@ fn android_main(android: AndroidApp) {
 
 /// The game on the assets kept in the app's files folder.
 fn game(files: &Path) -> anyhow::Result<Box<App>> {
-    let app = crate::new_app(files.join("assets"), vec!["openkumite".into()])?;
+    crate::packs::activate(&files.join("assets"));
+    let app = crate::new_app(crate::packs::game_root(&files.join("assets"), crate::packs::game()), vec!["openkumite".into()])?;
     app.map(Box::new).ok_or_else(|| anyhow::anyhow!("the game did not start"))
 }
 
@@ -123,7 +130,7 @@ fn save_touch(g: &crate::gamepad::Gamepads, debug: &mut crate::debug::Debug) {
 
 /// The top buttons drawn; the one pressed.
 pub fn top_buttons(ctx: &egui::Context, with_data: bool) -> Option<TopButton> {
-    let area = egui::Area::new(egui::Id::new("game_data_button")).anchor(egui::Align2::CENTER_TOP, [0.0, 8.0]);
+    let area = egui::Area::new(egui::Id::unique("game_data_button")).anchor(egui::Align2::CENTER_TOP, [0.0, 8.0]);
     area.show(ctx, |ui| {
         ui.horizontal(|ui| {
             let data = with_data && ui.button("Game data").clicked();
@@ -154,7 +161,7 @@ enum Now {
 impl Root {
     fn data_message(&mut self, m: String) {
         if let Now::Data(d) = &mut self.now {
-            d.message = Some(m);
+            d.set_message(m);
         }
     }
 
@@ -165,6 +172,9 @@ impl Root {
                 let suspended = app.suspended;
                 let mut d = Data::new(&self.files, app.window.take(), app.renderer.take());
                 d.suspended = suspended;
+                if let Some(m) = app.data_message.take() {
+                    d.set_message(m);
+                }
                 self.now = Now::Data(Box::new(d));
             }
             Now::Data(d) if d.play && !d.suspended => {
@@ -178,7 +188,7 @@ impl Root {
                     }
                     Err(e) => {
                         log::error!("{e:#}");
-                        d.message = Some(format!("{e:#}"));
+                        d.set_message(format!("{e:#}"));
                     }
                 }
             }
@@ -236,20 +246,18 @@ impl ApplicationHandler for Root {
     }
 }
 
-/// The Game data screen: what is needed, the pickers, the copy's progress; with game data kept, its size, Remove and
+/// The Game data screen (crate::gamedata): each game's state, the pickers and the copy (the activity's), the job;
 /// back to the game.
 struct Data {
     window: Option<Arc<Window>>,
     renderer: Option<Renderer>,
     egui: Option<EguiLayer>,
     suspended: bool,
-    /// What went wrong last (a folder without a conversion, no room, ...).
-    message: Option<String>,
-    /// The game data kept now, its bytes (None: none).
-    kept: Option<u64>,
-    /// Remove asked: waiting for its confirmation.
-    confirm: bool,
-    /// Start the game (the data copied and checked, or the player back to it).
+    jobs: Jobs,
+    screen: Screen,
+    /// The part whose files are being picked or copied.
+    picking: Option<Part>,
+    /// Start the game (the data converted, or the player back to it).
     play: bool,
 }
 
@@ -262,12 +270,22 @@ struct Import {
     error: Option<String>,
 }
 
+/// What the activity's picker picks (OpenKumiteActivity.java's).
+const PICK_ZIP: i32 = 1;
+const PICK_DISC: i32 = 2;
+const PICK_GAME: i32 = 3;
+
+/// What Android can do on the Game data screen: folders picked (the system's picker), a .zip imported.
+const CAN: Abilities = Abilities { quit: false, folders: true, copy: false, drop: false, import: Some("IMPORT A .ZIP") };
+
 impl Data {
     fn new(files: &Path, window: Option<Arc<Window>>, renderer: Option<Renderer>) -> Self {
-        let assets = files.join("assets");
-        let kept = kumite_assets::Assets::new(&assets).is_ok().then(|| size_of(&assets));
         let egui = renderer.as_ref().map(|r| EguiLayer::new(r.device(), r.overlay_format(), window.as_deref()));
-        Self { window, renderer, egui, suspended: false, message: None, kept, confirm: false, play: false }
+        Self { window, renderer, egui, suspended: false, jobs: Jobs::new(&files.join("assets")), screen: Screen::new(), picking: None, play: false }
+    }
+
+    fn set_message(&mut self, m: String) {
+        self.jobs.message = Some(m);
     }
 
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
@@ -307,6 +325,19 @@ impl Data {
         if let (Some(e), Some(w)) = (&mut self.egui, &self.window) {
             e.on_event(w, &event);
         }
+        // back on the games' list: to the game, else out (not while copying or converting); elsewhere the screen's
+        if let WindowEvent::KeyboardInput { event: KeyEvent { physical_key: BACK, state: ElementState::Pressed, repeat: false, .. }, .. } = &event {
+            let copying = import(android).is_some_and(|i| i.state == 1);
+            if self.screen.at_home() && !copying && !self.jobs.busy() && self.jobs.pending.is_none() && self.jobs.outcome.is_none() {
+                if self.jobs.state.playable() {
+                    self.play = true;
+                } else {
+                    event_loop.exit();
+                }
+                return;
+            }
+        }
+        self.screen.event(&event);
         match event {
             WindowEvent::Resized(s) => {
                 if let Some(r) = self.renderer.as_mut() {
@@ -314,128 +345,111 @@ impl Data {
                 }
             }
             WindowEvent::CloseRequested => event_loop.exit(),
-            // back: to the game kept, else out (not while copying)
-            WindowEvent::KeyboardInput { event: KeyEvent { physical_key: BACK, state: ElementState::Pressed, repeat: false, .. }, .. } => {
-                if import(android).is_none_or(|i| i.state != 1) {
-                    if self.kept.is_some() {
-                        self.play = true;
-                    } else {
-                        event_loop.exit();
-                    }
-                }
-            }
             WindowEvent::RedrawRequested if !self.suspended => self.redraw(android, files),
             _ => {}
         }
     }
 
-    /// The copy followed (done: checked and kept, the game next), and the screen drawn.
+    /// A copy finished: a folder kumite_converter wrote kept as it is; else its files converted (the copy removed).
+    fn copied(&mut self, files: &Path) {
+        let part = self.picking.take();
+        let copy = files.join("assets.part");
+        if crate::assetdir::conversion_in(&copy).is_ok() {
+            match keep(files) {
+                Ok(()) => {
+                    log::info!("a converted game copied and checked");
+                    self.jobs = Jobs::new(&files.join("assets"));
+                    self.set_message("The converted game is kept.".into());
+                }
+                Err(e) => self.set_message(format!("{e:#}")),
+            }
+            return;
+        }
+        let Some(part) = part else {
+            let _ = std::fs::remove_dir_all(&copy);
+            return;
+        };
+        // (the copy renamed: a new pick does not write over it while it converts)
+        let scratch = files.join("import.part");
+        let _ = std::fs::remove_dir_all(&scratch);
+        if let Err(e) = std::fs::rename(&copy, &scratch) {
+            let _ = std::fs::remove_dir_all(&copy);
+            self.set_message(format!("{e}"));
+            return;
+        }
+        match crate::dataui::input_in(&scratch, part) {
+            Ok(input) => self.jobs.convert(part, input, Some(scratch)),
+            Err(e) => {
+                let _ = std::fs::remove_dir_all(&scratch);
+                self.set_message(format!("{e:#}"));
+            }
+        }
+    }
+
+    /// The copy and the job followed, and the screen drawn.
     fn redraw(&mut self, android: &AndroidApp, files: &Path) {
+        self.jobs.follow();
         let now = import(android);
         match &now {
             Some(i) if i.state == 2 => {
-                java(android, |env, a| env.call_method(a, "importSeen", "()V", &[]).map(|_| ()));
-                match keep(files) {
-                    Ok(()) => {
-                        log::info!("game data copied and checked");
-                        self.play = true;
-                    }
-                    Err(e) => self.message = Some(format!("{e:#}")),
-                }
+                java(android, |env, a| env.call_method(a, jni_str!("importSeen"), jni_sig!("()V"), &[]).map(|_| ()));
+                self.copied(files);
             }
             Some(i) if i.state == 3 => {
-                java(android, |env, a| env.call_method(a, "importSeen", "()V", &[]).map(|_| ()));
-                self.message = i.error.clone();
+                java(android, |env, a| env.call_method(a, jni_str!("importSeen"), jni_sig!("()V"), &[]).map(|_| ()));
+                self.picking = None;
+                self.jobs.message = i.error.clone();
             }
             _ => {}
         }
+        let mut status = self.jobs.status(CAN);
+        status.picking = self.picking;
+        status.copy = now.filter(|i| i.state == 1).map(|i| (i.done.max(0) as u64, i.total.max(0) as u64));
         let (Some(egui), Some(r)) = (self.egui.as_mut(), self.renderer.as_mut()) else { return };
-        let copying = now.filter(|i| i.state == 1);
-        let mut pick = None;
-        let mut remove = false;
-        let mut back = false;
-        let mut frame = egui.run(self.window.as_deref(), r.size(), |ctx| {
-            let screen = ctx.content_rect();
-            ctx.layer_painter(egui::LayerId::background()).rect_filled(screen, 0.0, egui::Color32::from_rgb(12, 13, 17));
-            egui::Area::new(egui::Id::new("game_data")).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
-                ui.set_width((screen.width() - 48.0).min(620.0));
-                ui.vertical_centered(|ui| {
-                    ui.add_space(8.0);
-                    ui.heading(egui::RichText::new("OpenKumite").size(30.0).strong());
-                    ui.add_space(10.0);
-                    ui.label(
-                        "Play the game you own. Choose the folder kumite_converter made from your disc (the one with \
-                         manifest.json): the game copies it once and keeps it.",
-                    );
-                    ui.add_space(6.0);
-                    ui.label("1. Convert your disc with kumite_converter.\n2. Put the folder it wrote on this device: Downloads, an SD card or a USB drive (or a .zip of it).\n3. Choose it here, then play.");
-                    ui.add_space(14.0);
-                    let wide = |ui: &mut egui::Ui, text: &str| ui.add_sized([280.0, 44.0], egui::Button::new(text)).clicked();
-                    if let Some(i) = &copying {
-                        let gb = |b: i64| b as f64 / 1e9;
-                        let part = if i.total > 0 { i.done as f32 / i.total as f32 } else { 0.0 };
-                        ui.add(egui::ProgressBar::new(part).desired_width(420.0).show_percentage());
-                        ui.label(format!("{:.1} GB of {:.1} GB copied", gb(i.done), gb(i.total)));
-                    } else if self.confirm {
-                        ui.label("Remove the game data kept in this app? You can choose the folder again later.");
-                        if wide(ui, "Remove game data") {
-                            remove = true;
-                        }
-                        if wide(ui, "Cancel") {
-                            self.confirm = false;
-                        }
-                    } else {
-                        let again = if self.kept.is_some() { "Replace with another " } else { "Choose " };
-                        if wide(ui, &format!("{again}folder")) {
-                            pick = Some(false);
-                        }
-                        if wide(ui, &format!("{again}.zip")) {
-                            pick = Some(true);
-                        }
-                        if let Some(b) = self.kept {
-                            ui.add_space(10.0);
-                            ui.label(format!("{:.1} GB of game data kept in this app.", b as f64 / 1e9));
-                            if wide(ui, "Back to the game") {
-                                back = true;
-                            }
-                            if wide(ui, "Remove") {
-                                self.confirm = true;
-                            }
-                        }
-                    }
-                    if let Some(m) = &self.message {
-                        ui.add_space(12.0);
-                        ui.colored_label(egui::Color32::from_rgb(255, 140, 120), m);
-                    }
-                });
-            });
-        });
+        let screen = &mut self.screen;
+        let mut commands = Vec::new();
+        let mut frame = egui.run(self.window.as_deref(), r.size(), |ctx| commands = screen.frame(ctx, &status));
         let cam = kumite_render::Camera::new(glam::Vec3::Z, glam::Vec3::ZERO, 1.0);
         if let Err(e) = r.render_with(&cam, &[], &[], &[], None, &[], Some(&mut frame)) {
             log::error!("render: {e:#}");
         }
-        if let Some(zip) = pick {
-            self.message = None;
-            java(android, |env, a| env.call_method(a, "pick", "(Z)V", &[JValue::Bool(zip.into())]).map(|_| ()));
-        }
-        if remove {
-            self.confirm = false;
-            match std::fs::remove_dir_all(files.join("assets")) {
-                Ok(()) => self.kept = None,
-                Err(e) => self.message = Some(format!("The game data could not be removed: {e}")),
+        drop(frame);
+        for c in commands {
+            let pick = match self.jobs.command(c) {
+                Some(Command::Pick(part)) => {
+                    self.picking = Some(part);
+                    Some(if part == Part::Cs { PICK_GAME } else { PICK_DISC })
+                }
+                // (a .zip: for the first game not converted yet, or Tekken 3)
+                Some(Command::Import) => {
+                    self.picking = Some([Part::T3, Part::T2, Part::Cs].into_iter().find(|p| self.jobs.state.get(*p).is_none()).unwrap_or(Part::T3));
+                    Some(PICK_ZIP)
+                }
+                Some(Command::Play) if self.jobs.state.playable() && !self.jobs.busy() => {
+                    self.play = true;
+                    None
+                }
+                _ => None,
+            };
+            if let Some(what) = pick {
+                self.jobs.message = None;
+                java(android, |env, a| env.call_method(a, jni_str!("pick"), jni_sig!("(I)V"), &[JValue::Int(what)]).map(|_| ()));
             }
         }
-        self.play |= back;
     }
 }
 
-/// The copy in assets.part checked (its manifest.json and format, as the desktop's) and made the assets kept, over
-/// the ones before; else removed, and why.
+/// The copy in assets.part, a converted game (its manifest.json and format checked, as the desktop's), made the Tekken
+/// 3 pack kept, over the one before (its packs kept: installed again over it); else removed, and why.
 fn keep(files: &Path) -> anyhow::Result<()> {
     let part = files.join("assets.part");
     let kept = (|| {
         let found = crate::assetdir::conversion_in(&part)?;
         let assets = files.join("assets");
+        let packs = assets.join(crate::packs::PACKS);
+        if packs.is_dir() {
+            std::fs::rename(&packs, found.join(crate::packs::PACKS))?;
+        }
         if assets.exists() {
             std::fs::remove_dir_all(&assets)?;
         }
@@ -446,32 +460,26 @@ fn keep(files: &Path) -> anyhow::Result<()> {
     kept
 }
 
-/// The bytes of the files under `dir`.
-fn size_of(dir: &Path) -> u64 {
-    std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| if e.path().is_dir() { size_of(&e.path()) } else { e.metadata().map_or(0, |m| m.len()) }).sum()
-}
-
 /// The copy as the activity tells it (None: it could not be asked).
 fn import(android: &AndroidApp) -> Option<Import> {
     java(android, |env, a| {
-        let error = env.get_field(a, "importError", "Ljava/lang/String;")?.l()?;
-        let error = if error.is_null() { None } else { Some(env.get_string(&JString::from(error))?.into()) };
-        Ok(Import { state: env.get_field(a, "importState", "I")?.i()?, done: env.get_field(a, "importDone", "J")?.j()?, total: env.get_field(a, "importTotal", "J")?.j()?, error })
+        let error = env.get_field(a, jni_str!("importError"), jni_sig!("Ljava/lang/String;"))?.l()?;
+        let error = if error.is_null() { None } else { Some(env.cast_local::<JString>(error)?.try_to_string(env)?) };
+        let long = |env: &mut jni::Env, name| env.get_field(a, name, jni_sig!("J"))?.j();
+        Ok(Import { state: env.get_field(a, jni_str!("importState"), jni_sig!("I"))?.i()?, done: long(env, jni_str!("importDone"))?, total: long(env, jni_str!("importTotal"))?, error })
     })
 }
 
-/// Run `f` on the activity (OpenKumiteActivity.java) from this thread; a JNI failure logged, None.
+/// Run `f` on the activity (OpenKumiteActivity.java) from this thread (attached to the VM for it); a JNI failure, or
+/// a Java exception it raised, logged: None.
 #[allow(unsafe_code)] // JNI: the VM and the activity android-activity holds
-fn java<T>(android: &AndroidApp, f: impl FnOnce(&mut jni::JNIEnv, &JObject) -> jni::errors::Result<T>) -> Option<T> {
+fn java<T>(android: &AndroidApp, f: impl FnOnce(&mut jni::Env, &JObject) -> jni::errors::Result<T>) -> Option<T> {
     // SAFETY: android-activity's pointers to the process's Java VM and to its global reference of the activity, both
     // valid while the activity runs (this event loop)
-    let vm = unsafe { jni::JavaVM::from_raw(android.vm_as_ptr().cast()) }.map_err(|e| log::error!("JNI: {e}")).ok()?;
-    let mut env = vm.attach_current_thread().map_err(|e| log::error!("JNI: {e}")).ok()?;
-    let activity = unsafe { JObject::from_raw(android.activity_as_ptr().cast()) };
-    let out = f(&mut env, &activity);
-    if env.exception_check().unwrap_or(false) {
-        let _ = env.exception_describe();
-        let _ = env.exception_clear();
-    }
+    let vm = unsafe { jni::JavaVM::from_raw(android.vm_as_ptr().cast()) };
+    let out = vm.attach_current_thread(|env| {
+        let activity = unsafe { JObject::from_raw(env, android.activity_as_ptr().cast()) };
+        f(env, &activity)
+    });
     out.map_err(|e| log::error!("JNI: {e}")).ok()
 }

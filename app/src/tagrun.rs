@@ -2,7 +2,8 @@
 //! human (1P..4P: the keyboard's two layouts and up to four gamepads) or the CPU, in one of three ways: each for
 //! themselves, two on two, or two together through an arcade ladder of ten pairs (the last two: the extra fighters'
 //! bosses and the original's). Its setup screen picks each slot's character, costume and controller; a match is best of
-//! three.
+//! three. Tekken Tag Tournament's main menu has it too (TAG BRAWL): the same screens from Tekken 3's extras, its own
+//! fighters on its pair rules (kumite_sim::melee's `tag_pairs`), its fight HUD's pieces (`ttt::tag_brawl_hud`).
 
 use crate::art::{Art, Screen as View};
 use crate::hud::tag::{TagHud, TagInfo};
@@ -10,6 +11,7 @@ use crate::menu::{sfx, Key, Outcome, Roster};
 use egui::Color32;
 use kumite_game::bout::Announcement;
 use kumite_game::tag::TagGame;
+use kumite_sim::input::Pad;
 
 /// Each slot's panel centre (team 1 left, team 2 right).
 const COLUMNS: [f32; 4] = [46.0, 138.0, 230.0, 322.0];
@@ -126,6 +128,11 @@ pub struct TagSetup {
 }
 
 impl TagSetup {
+    /// Each slot's pad: its player's (1P..4P, `by_player`), none for a CPU's.
+    pub fn pads(&self, by_player: [Pad; 4]) -> [Pad; 4] {
+        self.slots.map(|s| s.player.and_then(|p| by_player.get(p).copied()).unwrap_or_default())
+    }
+
     /// The four of this match: the arcade's CPU pair in slots 3, 4.
     pub fn match_slots(&self) -> [SlotPick; 4] {
         let mut s = self.slots;
@@ -471,25 +478,53 @@ impl TagSelect {
     }
 
     pub fn draw(&self, painter: &egui::Painter, v: &View, art: &Art, roster: &Roster) {
-        // the two team halves, shaded in their colours
-        let (blue, red) = (Color32::from_rgb(0x10, 0x20, 0x60), Color32::from_rgb(0x60, 0x10, 0x18));
-        let centred = |font: usize, colour: u32, cx: f32, y: f32, t: &str| art.text(painter, v, font, colour, cx - art.text_w(font, t) / 2.0, y, t, Color32::WHITE);
+        // (Tekken Tag: Tekken 3's layout in Tekken Tag's look: the select's lightning, fonts, faces (its 40 x 42 in
+        // Tekken 3's 32 x 58 place) and cursors)
+        let (own, tt) = (art, roster.ttt.as_deref());
+        let art = tt.and(art.t3.as_deref()).unwrap_or(art);
+        let face = |id: usize, x: f32, y: f32, scale: f32| match tt {
+            Some(d) => crate::ttt::face_in(painter, v, own, d, Some(id), [x, y + 12.0 * scale, 32.0 * scale, 34.0 * scale]),
+            None => crate::modes::face_sized(painter, v, art, roster, id, x, y, 0, scale),
+        };
+        if let Some(d) = tt {
+            crate::ttt::setup_backdrop(painter, v, own, d, self.frame);
+        }
+        // the two team halves, shaded in their colours (Tekken Tag: over the lightning)
+        let see = |c: Color32| if tt.is_some() { c.gamma_multiply(0.5) } else { c };
+        let (blue, red) = (see(Color32::from_rgb(0x10, 0x20, 0x60)), see(Color32::from_rgb(0x60, 0x10, 0x18)));
+        let black = see(Color32::BLACK);
+        // (Tekken Tag: font 1 its chrome font at half size, font 0 its small one; Tekken 3's colour 5 its 9, 7 its 2)
+        let centred = |font: usize, colour: u32, cx: f32, y: f32, t: &str| match tt {
+            Some(d) => crate::ttt::setup_text(painter, v, own, d, t, [cx, y], [0.0, 5.0][font.min(1)], [None, Some(9), None, Some(2)][(colour as usize).saturating_sub(4).min(3)], 360.0),
+            None => art.text(painter, v, font, colour, cx - art.text_w(font, t) / 2.0, y, t, Color32::WHITE),
+        };
+        // (Tekken Tag: its own name, PANDA, not "KUMA / PANDA")
+        let name_of = |character: usize, costume: usize| {
+            let c = &roster.characters[character];
+            let model = c.costumes.get(costume).copied().unwrap_or(0);
+            let cos = roster.costume_of.get(&model).copied().unwrap_or(0);
+            match tt {
+                Some(d) => d.name(model).unwrap_or_else(|| c.name.to_uppercase()),
+                None => roster.ui.selection_names.get(c.id * 4 + cos).cloned().unwrap_or_else(|| c.name.to_uppercase()),
+            }
+        };
         if self.mode == TagMode::Free {
             // each for themselves: a colour per fighter
             let colours = [blue, red, Color32::from_rgb(0x10, 0x48, 0x18), Color32::from_rgb(0x58, 0x48, 0x08)];
             for (k, c) in colours.into_iter().enumerate() {
-                Art::shade(painter, v, [92.0 * k as f32, 0.0, 92.0, crate::art::SCREEN_H], [c, Color32::BLACK, c, Color32::BLACK]);
+                let c = see(c);
+                Art::shade(painter, v, [92.0 * k as f32, 0.0, 92.0, crate::art::SCREEN_H], [c, black, c, black]);
             }
             for (k, cx) in COLUMNS.iter().enumerate() {
                 centred(0, 6, *cx, 32.0, &format!("SLOT {}", k + 1));
             }
         } else if self.mode == TagMode::Force {
             // Force online: all on one side
-            Art::shade(painter, v, crate::art::FULL, [blue, Color32::BLACK, blue, Color32::BLACK]);
+            Art::shade(painter, v, crate::art::FULL, [blue, black, blue, black]);
             centred(0, 6, crate::art::CENTRE, 32.0, "PLAYERS");
         } else {
-            Art::shade(painter, v, [0.0, 0.0, crate::art::CENTRE, crate::art::SCREEN_H], [blue, Color32::BLACK, blue, Color32::BLACK]);
-            Art::shade(painter, v, [crate::art::CENTRE, 0.0, crate::art::CENTRE, crate::art::SCREEN_H], [Color32::BLACK, red, Color32::BLACK, red]);
+            Art::shade(painter, v, [0.0, 0.0, crate::art::CENTRE, crate::art::SCREEN_H], [blue, black, blue, black]);
+            Art::shade(painter, v, [crate::art::CENTRE, 0.0, crate::art::CENTRE, crate::art::SCREEN_H], [black, red, black, red]);
             let (a, b) = if self.mode == TagMode::Arcade { ("PLAYERS", "10 PAIRS") } else { ("TEAM 1", "TEAM 2") };
             centred(0, 6, 92.0, 32.0, a);
             centred(0, 6, 276.0, 32.0, b);
@@ -515,11 +550,14 @@ impl TagSelect {
                 continue;
             }
             let c = &roster.characters[s.character];
-            crate::modes::face_sized(painter, v, art, roster, c.id, cx - 19.0, 56.0, 0, 1.2);
-            let model = c.costumes.get(s.costume).copied().unwrap_or(0);
-            let cos = roster.costume_of.get(&model).copied().unwrap_or(0);
-            let name = roster.ui.selection_names.get(c.id * 4 + cos).cloned().unwrap_or_else(|| c.name.to_uppercase());
-            centred(0, 6, cx, 132.0, &name);
+            face(c.id, cx - 19.0, 56.0, 1.2);
+            // (a name too long for its column shrinks to fit; Tekken Tag's in the chrome font its name plates are of)
+            let name = name_of(s.character, s.costume);
+            match tt {
+                Some(d) => crate::ttt::setup_text(painter, v, own, d, &name, [cx, 130.0], 5.0, None, 86.0),
+                None if art.text_w(0, &name) > 86.0 => art.text_scaled(painter, v, 0, 6, cx - 43.0, 132.0, 86.0 / art.text_w(0, &name), &name, Color32::WHITE),
+                None => centred(0, 6, cx, 132.0, &name),
+            }
             centred(0, 6, cx, 150.0, &format!("STYLE {}", s.costume + 1));
             let nobody = if self.mode == TagMode::Force { "-" } else { "CPU" };
             let player = s.player.map_or(nobody.to_string(), |p| format!("{}P", p + 1));
@@ -534,24 +572,31 @@ impl TagSelect {
         // the faces
         for (f, &ch) in self.faces.iter().enumerate() {
             let (x, y, scale) = self.face_place(f);
-            crate::modes::face_sized(painter, v, art, roster, roster.characters[ch].id, x, y, 0, scale);
-            if self.cursor == Cursor::Face(f) {
-                frame(x - 2.0 * scale, y - 2.0 * scale, CELL_W * scale, CELL_H * scale, if blink { white(255) } else { Color32::from_rgb(0xF0, 0xC0, 0x20) });
+            face(roster.characters[ch].id, x, y, scale);
+            match tt {
+                // (Tekken Tag: its select's cursor, 55 x 53 about its 51 x 51 face)
+                Some(d) if self.cursor == Cursor::Face(f) => crate::ttt::setup_cursor(painter, v, own, d, [x - scale, y + 11.0 * scale, 34.5 * scale, 35.3 * scale], self.frame, false),
+                None if self.cursor == Cursor::Face(f) => frame(x - 2.0 * scale, y - 2.0 * scale, CELL_W * scale, CELL_H * scale, if blink { white(255) } else { Color32::from_rgb(0xF0, 0xC0, 0x20) }),
+                _ => {}
             }
         }
         // the other players' cursors, in their colours, with their number
-        let colours = [Color32::from_rgb(0xF0, 0x40, 0x40), Color32::from_rgb(0x40, 0xE0, 0x60), Color32::from_rgb(0xF0, 0xE0, 0x40)];
         for (p, cursor) in self.guests.iter().enumerate().skip(1) {
             let (Some(cursor), Some(seat)) = (cursor, self.seat_of(p)) else { continue };
-            let c = colours[(p - 1).min(2)];
+            let c = PLAYER_COLOURS[p.min(3)];
             let c = if blink { c } else { c.gamma_multiply(0.6) };
-            match *cursor {
-                Cursor::Face(f) => {
+            match (*cursor, tt) {
+                (Cursor::Face(f), Some(d)) => {
+                    let (x, y, scale) = self.face_place(f);
+                    crate::ttt::setup_cursor(painter, v, own, d, [x - scale, y + 11.0 * scale, 34.5 * scale, 35.3 * scale], self.frame, true);
+                    centred(0, 6, x + 16.0 * scale, y + 12.0 * scale + 9.0 * (p as f32 - 1.0), &format!("{}P", p + 1));
+                }
+                (Cursor::Face(f), None) => {
                     let (x, y, scale) = self.face_place(f);
                     frame(x - 2.0 * scale + p as f32, y - 2.0 * scale + p as f32, CELL_W * scale - 2.0 * p as f32, CELL_H * scale - 2.0 * p as f32, c);
                     art.text(painter, v, 0, 6, x + 1.0, y + 1.0 + 9.0 * (p as f32 - 1.0), &format!("{}P", p + 1), Color32::WHITE);
                 }
-                Cursor::Slot(s) => {
+                (Cursor::Slot(s), _) => {
                     let cx = COLUMNS[s];
                     frame(cx - 40.0 + p as f32, 55.0 + p as f32, 80.0 - 2.0 * p as f32, 134.0 - 2.0 * p as f32, c);
                 }
@@ -560,7 +605,7 @@ impl TagSelect {
         }
         // what the cursor does
         let hint = match self.cursor {
-            Cursor::Face(f) => format!("{} -> SLOT {}   BUTTON 1-4: STYLE", roster.characters[self.faces[f]].name.to_uppercase(), self.current + 1),
+            Cursor::Face(f) => format!("{} -> SLOT {}   BUTTON 1-4: STYLE", name_of(self.faces[f], 0), self.current + 1),
             Cursor::Slot(s) if s == self.current => "BUTTON: CPU / 1P / 2P / 3P / 4P".to_string(),
             Cursor::Slot(_) => "BUTTON: PICK FOR THIS SLOT".to_string(),
         };
@@ -580,6 +625,9 @@ impl TagSelect {
 }
 
 /// A tag match in progress.
+/// The players' colours (1P..4P): the setup's cursors, TARGET's markers.
+pub const PLAYER_COLOURS: [Color32; 4] = [Color32::from_rgb(0xF0, 0xC0, 0x20), Color32::from_rgb(0xF0, 0x40, 0x40), Color32::from_rgb(0x40, 0xE0, 0x60), Color32::from_rgb(0xF0, 0xE0, 0x40)];
+
 pub struct TagRun {
     pub game: TagGame,
     pub setup: TagSetup,
@@ -598,6 +646,8 @@ pub struct TagRun {
     pub game_over: Option<u32>,
     /// START on the continue: the same pair again.
     pub retry: bool,
+    /// Each actor's swaying nodes (Tekken Tag's: [`kumite_game::Cloth`]).
+    pub cloth: std::cell::RefCell<Vec<kumite_game::Cloth>>,
 }
 
 /// What the app does when a match has ended.
@@ -627,7 +677,8 @@ impl TagRun {
             models,
             costumes: models.map(|m| roster.costume_of.get(&m).copied().unwrap_or(0)),
             labels: slots.map(|s| s.player.map_or("CPU".to_string(), |p| format!("{}P", p + 1))),
-            names: slots.map(|s| roster.characters[s.character].name.to_uppercase()),
+            // (Tekken Tag's own: PANDA, not "KUMA / PANDA")
+            names: std::array::from_fn(|i| roster.ttt.as_ref().and_then(|d| d.name(models[i])).unwrap_or_else(|| roster.characters[slots[i].character].name.to_uppercase())),
             humans,
             stage: setup.arcade.as_ref().map(|a| (a.level + 1, a.ladder.len())),
         };
@@ -644,6 +695,18 @@ impl TagRun {
             cont: None,
             game_over: None,
             retry: false,
+            cloth: Default::default(),
+        }
+    }
+
+    /// Actor `i`'s swaying nodes in `pose`, moved once a game frame (as a fight's, `Fight::sway`).
+    pub fn sway(&self, i: usize, pose: &mut [glam::Mat4], place: glam::Mat4) {
+        let mut cloth = self.cloth.borrow_mut();
+        if cloth.len() <= i {
+            cloth.resize_with(i + 1, Default::default);
+        }
+        if let (Some(c), Some(body)) = (cloth.get_mut(i), self.game.bodies.get(i)) {
+            c.apply(&body.character, self.game.melee.fight.frame, place, pose);
         }
     }
 
@@ -729,6 +792,15 @@ mod tests {
         gd.exists().then(|| Roster::load(&gd))
     }
 
+    /// Each slot plays its player's pad, 3P's and 4P's too, wherever they sit; a CPU's slot none.
+    #[test]
+    fn slots_play_their_players_pads() {
+        let slot = |player| SlotPick { character: 0, costume: 0, player };
+        let setup = TagSetup { slots: [slot(Some(3)), slot(None), slot(Some(0)), slot(Some(2))], difficulty: 1, mode: TagMode::Teams, arcade: None };
+        let by_player: [Pad; 4] = std::array::from_fn(|p| Pad { buttons: 1 << p, ..Default::default() });
+        assert_eq!(setup.pads(by_player).map(|p| p.buttons), [8, 0, 1, 4]);
+    }
+
     #[test]
     fn faces_fill_the_slots_in_turn_and_slots_switch_controllers() {
         let Some(roster) = roster() else { return };
@@ -758,6 +830,61 @@ mod tests {
         assert!(matches!(s.cursor, Cursor::Face(_)));
         assert!(matches!(s.key(0, Key::Start, &roster), Outcome::StartTag(t) if t.slots == s.slots && crate::room::MatchSetup::Tag(t.clone()).valid(&roster)));
         assert!(matches!(s.key(0, Key::Back, &roster), Outcome::Quit));
+    }
+
+    /// Force's setup for more than two: 3P and 4P join with START and each picks its own fighter with its cursor;
+    /// the slots nobody plays stay out ("-", no CPU).
+    #[test]
+    fn force_3p_and_4p_pick_their_own_fighters() {
+        let Some(roster) = roster() else { return };
+        let mut s = TagSelect::new(&roster, 1, 3, TagMode::Force);
+        let mut picked = Vec::new();
+        for p in [2, 3] {
+            s.key(p, Key::Start, &roster);
+            for _ in 0..p {
+                s.key(p, Key::Right, &roster);
+            }
+            let Some(Cursor::Face(f)) = s.guests[p] else { panic!("{}P on the grid", p + 1) };
+            picked.push(s.faces[f]);
+            s.key(p, Key::Button(0), &roster);
+        }
+        let Outcome::StartTag(t) = s.key(0, Key::Start, &roster) else { panic!("the run starts") };
+        let of = |p: usize| t.slots.iter().find(|x| x.player == Some(p)).map(|x| x.character);
+        assert_eq!((t.mode, of(2), of(3), of(1)), (TagMode::Force, Some(picked[0]), Some(picked[1]), None));
+    }
+
+    /// Ball 2 ON 2's setup (Tekken 3's BALL 2 ON 2, Tekken Tag's TEKKEN BALL select on 3P's or 4P's START): 2P..4P
+    /// join with START, each on a seat of its own, so the match plays four pads; a seat nobody takes is the CPU's.
+    #[test]
+    fn ball_2_on_2_seats_up_to_four_players() {
+        let Some(roster) = roster() else { return };
+        let fight = |joins: &[usize]| {
+            let mut s = TagSelect::new(&roster, 1, 3, TagMode::Ball);
+            for &p in joins {
+                s.key(p, Key::Start, &roster);
+            }
+            s.key(0, Key::Start, &roster);
+            let Outcome::Fight(setup, _) = s.key(0, Key::Start, &roster) else { panic!("the match") };
+            setup.partners.map(|d| d.seats)
+        };
+        let mut four = fight(&[2, 1, 3]).map_or([9; 4], |s| s.map(|p| p.unwrap_or(9)));
+        four.sort();
+        assert_eq!(four, [0, 1, 2, 3]);
+        // (3P alone: the other side's first, the partners the CPU's)
+        assert_eq!(fight(&[2]), Some([Some(0), Some(2), None, None]));
+    }
+
+    /// TAG BRAWL: the same face picked for every slot gives each its own costume while one is left.
+    #[test]
+    fn one_face_four_times_four_models() {
+        let Some(roster) = roster() else { return };
+        let mut s = TagSelect::new(&roster, 1, 3, TagMode::Teams);
+        s.cursor = Cursor::Face(0);
+        for _ in 0..4 {
+            s.key(0, Key::Button(0), &roster);
+        }
+        let p: Vec<_> = s.slots.iter().map(|x| (x.character, x.costume)).collect();
+        assert!((0..4).all(|i| !p[i + 1..].contains(&p[i])), "{p:?}");
     }
 
     #[test]

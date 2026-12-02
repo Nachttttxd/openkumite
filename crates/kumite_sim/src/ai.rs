@@ -12,6 +12,19 @@
 //! Not ported (never reached outside these modes): Ball / Force hooks and the attract demo's
 //! frame skip and halved cooldowns. (A CPU Force player, OpenKumite's own, plays the stage over the routine: chickens,
 //! the way on, the soldiers around it; [`ForceSight`].)
+//!
+//! Tekken Tag Tournament (ok_tekken_tag_converter's ai.json, `"dialect": "ttt"`; its FIGHT_DATA.md sections 19 and
+//! 21): the PS2 routine 0x380A50's 27-step chain is this one's 4.A-4.T in nearly the same order, so this routine plays
+//! it with Tekken Tag's differences: libc rand()'s low bits and the AI generator's start, the round setup's cooldowns
+//! (0x380568), the cooldown from rand() (0x385250), the distance swing, tag wanted / behind (0x3827AC), three-tier
+//! stun recovery (0x388DE0), the delayed low guard (0x38AC40) and the guard after a reaction (step 8, no "attack now"
+//! on his whiff), no tag entries in the lists and the neutral pick unless wanted, the stance step falling through,
+//! the repeated-move guard (P76 / P78) instead of the rage, the tag out (0x38A780), the live follow-up executors C,
+//! B, D (0x387600, 0x3879A0, 0x387DA8) with their veto, the delayed input (0x3854B0, 0x38A928), the per-alias rule,
+//! the tag button (command bit 14, 0x381278) and the per-moveset handlers as Tekken 3's kinds plus Ganryu's.
+//! shortcut: not ported: steps 9 (attract) and 0x16 (player +0xF7), the hold step (player +0x188), the in-string
+//! step's guard-pool-first, Yoshimitsu's handler (a stub), Ogre's and Devil's handlers' after-move punish (Tekken 3's
+//! fire dodge stands in); port them where the CPU plays differently from the game's.
 
 use crate::data::{Cancel, CancelKind, Move};
 use crate::input::Pad;
@@ -56,7 +69,34 @@ pub struct Profile {
     pub in_string_interrupt_cap: i32,
     pub in_string_guard_prob: i32,
     pub in_string_guard_cap: i32,
-    /// P32, P36: consecutive attack limits (the larger one counts).
+    /// P2E / P30: Tekken Tag's string follow-ups (list C), how many and how likely a frame (Tekken 3's are unread).
+    #[serde(default)]
+    pub followup_count_a: i32,
+    #[serde(default)]
+    pub followup_prob_a: i32,
+    /// P34 / P38 (Tekken Tag's P38 / P3C): the chances of follow-up lists B and D a frame (Tekken 3's are unread).
+    #[serde(default)]
+    pub followup_prob_b: i32,
+    #[serde(default)]
+    pub followup_prob_c: i32,
+    /// Tekken Tag's own (FIGHT_DATA.md section 21.8): stun recovery's tiers 1 and 2 (P68 the 0x1E moves, P70 a tag
+    /// out), tag out (P6E), the guard after a reaction (P72), the delayed input (P74), the repeated-move guard (P76
+    /// times, P78).
+    #[serde(default)]
+    pub stun_attack_prob: i32,
+    #[serde(default)]
+    pub stun_tag_out_prob: i32,
+    #[serde(default)]
+    pub tag_out_prob: i32,
+    #[serde(default)]
+    pub guard_after_reaction_prob: i32,
+    #[serde(default)]
+    pub delay_input_prob: i32,
+    #[serde(default)]
+    pub repeat_count: i32,
+    #[serde(default)]
+    pub repeat_guard_prob: i32,
+    /// P32, P36: consecutive attack limits (the larger one counts; in Tekken Tag also lists B and D's counts).
     pub consecutive_attack_limit_a: i32,
     pub consecutive_attack_limit_b: i32,
     /// P3A: evade plans and the per-character handlers.
@@ -87,18 +127,46 @@ struct Json {
     profiles: Entries<ProfileEntry>,
     spacing: Entries<SpacingEntry>,
     zone_masks: ZoneMasks,
+    // (Tekken Tag's has no per-moveset table, punish pads or rules: their routines are not read)
+    #[serde(default)]
     per_moveset: Entries<PerMovesetEntry>,
     handlers: Handlers,
     canned_sequences: Entries<CannedEntry>,
     motion_records: Entries<MotionRecord>,
+    #[serde(default)]
     boss_punish_pads: PunishPads,
     evade_choices: Vec<u8>,
     wakeup_categories: Vec<u32>,
+    #[serde(default)]
     rules: Rules,
+    /// `"ttt"`: Tekken Tag's tables, read by Tekken Tag's differences (ok_tekken_tag_converter's ai.json).
+    #[serde(default)]
+    dialect: Option<String>,
+    #[serde(default)]
+    rng: RngJson,
+    #[serde(default)]
+    distance_jitter: Option<Jitter>,
+}
+/// Tekken Tag's swing of the distance (bookkeeping 0x381D30): `sine[phase] * amplitude / 4096`.
+#[derive(Deserialize)]
+struct Jitter {
+    amplitude: i32,
+    sine: Vec<i32>,
+}
+/// The random generators' differences (Tekken 3's file describes its own in words: the defaults).
+#[derive(Default, Deserialize)]
+struct RngJson {
+    #[serde(default)]
+    ai_lcg_seed: u32,
 }
 #[derive(Deserialize)]
 struct Entries<T> {
     entries: Vec<T>,
+}
+impl<T> Default for Entries<T> {
+    fn default() -> Self {
+        Self { entries: Vec::new() }
+    }
 }
 #[derive(Deserialize)]
 struct ProfileEntry {
@@ -156,7 +224,7 @@ struct MotionRecord {
     cmd: u32,
     steps: Vec<u16>,
 }
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 struct PunishPads {
     pad_words: Vec<u16>,
 }
@@ -188,6 +256,9 @@ enum Handler {
     FireDodge,
     /// 0x80062940: attack now against his `attack` up close, back off from far.
     CloseIn,
+    /// Tekken Tag's Ganryu (0x38B718): against his `attack`, the canned `poke` at his frames 24-25 within 3000,
+    /// else a crouch guard within 4000.
+    PokeOrCrouch,
     /// The stubs (0x80062994, 0x80062928 ...): "not handled".
     #[default]
     #[serde(other)]
@@ -209,7 +280,7 @@ impl Routine {
 }
 
 /// Moves the routine names: these aliases, of these move sets (any without).
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 struct Moves {
     #[serde(default)]
     movesets: Option<Vec<i64>>,
@@ -222,53 +293,72 @@ impl Moves {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 struct MovesetAlias {
     moveset: i64,
     alias: usize,
 }
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 struct MovesetDescriptor {
     moveset: i64,
     descriptor: u32,
 }
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 struct Movesets {
     movesets: Vec<i64>,
 }
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 struct Aliases {
     aliases: Vec<usize>,
 }
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 struct LateParry {
     moveset: i64,
     until: [i32; 2],
     alias: usize,
 }
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 struct OneAlias {
     alias: usize,
 }
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 struct OneMoveset {
     moveset: i64,
 }
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 struct Closer {
     moveset: i64,
     distance: i32,
 }
-#[derive(Clone, Copy, Debug, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Allow {
+    #[default]
     Never,
     Coin,
     NoCoin,
+    /// (Tekken Tag's follow-up rule) not at difficulty 0.
+    NotEasy,
+}
+/// Tekken Tag's wake-up wait (0x3890D0): his move set's alias within the distance.
+#[derive(Deserialize)]
+struct WakeWait {
+    moveset: i64,
+    alias: usize,
+    distance: i32,
+}
+/// Tekken Tag's per-alias rule of the follow-up inputs and chain throws (0x3876A4): to these aliases, for my move
+/// sets named (all without).
+#[derive(Default, Deserialize)]
+struct FollowRule {
+    aliases: Vec<usize>,
+    #[serde(default)]
+    movesets: Option<Vec<i64>>,
+    allow: Allow,
 }
 /// A chain throw's next part to these aliases: against these move sets (everyone without) never, only on the coin,
 /// or only without it.
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 struct ChainRule {
     aliases: Vec<usize>,
     #[serde(default)]
@@ -277,7 +367,7 @@ struct ChainRule {
 }
 
 /// The routine's tests of particular move sets and aliases (ai.json `rules`).
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 struct Rules {
     /// His fire move (+0x200: no stance escape, the walks go on) and his low fire (+0x201: his attack word gains
     /// 0x10000; the wake-up backs off).
@@ -302,9 +392,17 @@ struct Rules {
     unthrown: OneMoveset,
     /// The evade plans take him as `distance` nearer.
     evade_closer: Closer,
+    /// Tekken Tag: the per-alias rule of the follow-ups and chain throws.
+    #[serde(default)]
+    followup_rules: Vec<FollowRule>,
+    /// Tekken Tag (format 31): the wake-up waits only against this move.
+    #[serde(default)]
+    wake_wait: Option<WakeWait>,
 }
 
-/// Everything the AI reads from ai.json.
+/// Everything the AI reads from ai.json (default: a game without it, an older Tekken Tag pack: no tables, a CPU does
+/// little).
+#[derive(Default)]
 pub struct AiData {
     /// [difficulty 0..3][level 0..10]
     profiles: Vec<Vec<Profile>>,
@@ -333,6 +431,14 @@ pub struct AiData {
     /// Evade plans (0x80022E80) and wake-up categories (0x80022E74).
     evade: Vec<u8>,
     wakecat: Vec<u32>,
+    /// Tekken Tag's tables (FIGHT_DATA.md section 19: 5 difficulties x 8 levels, Tekken 3's routine with the
+    /// differences read in 0x380568 and 0x385250); the AI generator's start.
+    ttt: bool,
+    lcg_seed: u32,
+    /// Tekken Tag's distance swing: the sine table (4096 = 1) and its amplitude; Ganryu's handler's canned poke.
+    sine: Vec<i32>,
+    jitter: i32,
+    poke: Vec<u16>,
 }
 
 /// The most characters or movesets ai.json's tables may name.
@@ -341,10 +447,12 @@ const MAX_ROWS: usize = 1024;
 impl AiData {
     pub fn load(path: &Path) -> Result<Self> {
         let j: Json = crate::data::load(path)?;
-        let mut profiles = vec![vec![Profile::default(); 10]; 3];
+        // (Tekken 3: 3 difficulties x 10 levels; Tekken Tag: 5 x 8)
+        let size = j.profiles.entries.iter().fold((0, 0), |s, e| (s.0.max(e.difficulty + 1), s.1.max(e.level + 1)));
+        let mut profiles = vec![vec![Profile::default(); size.1.min(16)]; size.0.min(8)];
         for e in j.profiles.entries {
-            if e.difficulty < 3 && e.level < 10 {
-                profiles[e.difficulty][e.level] = e.fields;
+            if let Some(p) = profiles.get_mut(e.difficulty).and_then(|p| p.get_mut(e.level)) {
+                *p = e.fields;
             }
         }
         // (a table's rows by character and moveset: a number past any is a bad file, skipped, not memory asked for)
@@ -398,15 +506,36 @@ impl AiData {
             throws_stand: group("throws_stand_"),
             throws_crouch: group("throws_crouch_"),
             throws_down: group("throws_down_"),
-            dash_records: j.motion_records.entries.into_iter().map(|r| (r.cmd, r.steps)).collect(),
+            poke: j.canned_sequences.entries.iter().find(|e| e.id == "poke").map_or_else(Vec::new, |e| e.words.clone()),
+            // (Tekken Tag's commands 0x8001 / 0x8002 as Tekken 3's 0xC001 / 0xC002, as [`Ent::of`] reads them)
+            dash_records: j.motion_records.entries.into_iter().map(|r| (r.cmd | 0xC000, r.steps)).collect(),
             punish_pads: j.boss_punish_pads.pad_words,
             evade: j.evade_choices,
             wakecat: j.wakeup_categories,
+            ttt: j.dialect.as_deref() == Some("ttt"),
+            jitter: j.distance_jitter.as_ref().map_or(0, |d| d.amplitude),
+            sine: j.distance_jitter.map_or_else(Vec::new, |d| d.sine),
+            lcg_seed: j.rng.ai_lcg_seed,
         })
     }
 
+    /// The random streams of a match of this game (`seed`: libc's state). Tekken Tag's rand() runs on through its
+    /// front end, so no two fights start the CPU on the same draws: `match_seed` (the match's own) stands in for that
+    /// there. Tekken 3's is the PS1's at its first fight: srand(0x800B0000 + the scratchpad's sum, 0 on an emulator)
+    /// at boot (0x800B07E4), nothing drawn through the menus.
+    pub fn rng(&self, seed: u32, match_seed: u32) -> AiRng {
+        AiRng { lcg: self.lcg_seed, rand: if self.ttt { seed ^ match_seed } else { 0x800B_0000 }, low: self.ttt }
+    }
+
     pub fn profile(&self, difficulty: usize, level: usize) -> &Profile {
-        &self.profiles[difficulty.min(2)][level.min(9)]
+        static NONE: std::sync::OnceLock<Profile> = std::sync::OnceLock::new();
+        let d = self.profiles.get(difficulty.min(self.profiles.len().saturating_sub(1)));
+        d.and_then(|p| p.get(level.min(p.len().saturating_sub(1)))).unwrap_or_else(|| NONE.get_or_init(Profile::default))
+    }
+
+    /// The highest difficulty and level (Tekken 3: 2 and 9; Tekken Tag: 4 and 7).
+    fn top(&self) -> (i32, i32) {
+        (self.profiles.len() as i32 - 1, self.profiles.first().map_or(0, |p| p.len() as i32 - 1))
     }
 
     /// The handlers for a moveset (0x80062868: the first table entry with it): against it, and its own.
@@ -425,7 +554,21 @@ impl AiData {
             Some(c) if c.against.as_ref().is_none_or(|a| a.contains(&op_moveset)) => match c.allow {
                 Allow::Never => false,
                 Allow::Coin => coin != 0,
-                Allow::NoCoin => coin == 0,
+                Allow::NoCoin | Allow::NotEasy => coin == 0,
+            },
+            _ => true,
+        }
+    }
+
+    /// Tekken Tag's per-alias rule (0x3876A4): an input to `alias` with my move set at the difficulty; the coin is
+    /// `rand() & 0x70`, drawn only for the rules that toss it.
+    fn follow_ok(&self, alias: usize, moveset: i64, difficulty: usize, rng: &mut AiRng) -> bool {
+        match self.rules.followup_rules.iter().find(|r| r.aliases.contains(&alias)) {
+            Some(r) if r.movesets.as_ref().is_none_or(|m| m.contains(&moveset)) => match r.allow {
+                Allow::Never => false,
+                Allow::NotEasy => difficulty != 0,
+                Allow::Coin => rng.rand() & 0x70 != 0,
+                Allow::NoCoin => rng.rand() & 0x70 == 0,
             },
             _ => true,
         }
@@ -442,14 +585,18 @@ impl AiData {
 /// `x = x*5 + 3`, never seeded: 0 at boot) and libc `rand()` (0x8007A318, seeded once at boot).
 #[derive(Clone, Debug)]
 pub struct AiRng {
-    lcg: u32,
-    rand: u32,
+    pub lcg: u32,
+    /// libc's state (the fight's, [`crate::objects::Objects::seed`], while the CPUs and Tekken Tag's camera draw).
+    pub rand: u32,
+    /// Tekken Tag's rand() (0x40FBD0): the state's low 31 bits, the fight's one stream (its PS2 modes; Force's and
+    /// Ball's CPUs keep their own with Tekken 3's bits).
+    pub low: bool,
 }
 
 impl AiRng {
     /// `seed`: the libc state (OpenKumite seeds it per bout, so equal inputs give equal fights).
     pub fn new(seed: u32) -> Self {
-        Self { lcg: 0, rand: seed }
+        Self { lcg: 0, rand: seed, low: false }
     }
 
     /// Step the AI LCG, returning its old value (the tests use the old value).
@@ -459,23 +606,22 @@ impl AiRng {
         o
     }
 
-    /// libc rand(): 0..0x7FFF.
-    fn rand(&mut self) -> i32 {
+    /// libc rand(): Tekken 3's 0..0x7FFF, the state's bits 16-30; Tekken Tag's (0x40FBD0) its low 31 bits.
+    pub fn rand(&mut self) -> i32 {
         self.rand = self.rand.wrapping_mul(0x41C6_4E6D).wrapping_add(0x3039);
-        ((self.rand >> 16) & 0x7FFF) as i32
+        if self.low {
+            (self.rand & 0x7FFF_FFFF) as i32
+        } else {
+            ((self.rand >> 16) & 0x7FFF) as i32
+        }
     }
 
     /// 0x800566E8: 0..n from both streams, then the LCG steps.
-    fn randint(&mut self, n: i32) -> i32 {
+    pub fn randint(&mut self, n: i32) -> i32 {
         let r = self.rand() as u32;
         let v = n.wrapping_mul((r.wrapping_add(self.lcg) & 0x7FFF) as i32);
         self.lcg();
         (if v < 0 { v + 0x7FFF } else { v }) >> 15
-    }
-
-    /// A profile test: `(lcg & 0xFFF) < p`.
-    fn chance(&mut self, p: i32) -> bool {
-        ((self.lcg() & 0xFFF) as i32) < p
     }
 }
 
@@ -516,7 +662,7 @@ impl Rec {
             f24: m.flags24.raw,
             next_alias: m.next.alias,
             desc0: m.desc0.unwrap_or(0),
-            l0_cmd: l0.map_or(0xC000, |c| c.cmd),
+            l0_cmd: l0.map_or(0xC000, |c| Ent::of(c).cmd),
             l0_cond: l0.map_or(0, |c| c.cond),
             l0_we: l0.map_or(0, |c| c.win_end as i32),
         })
@@ -549,8 +695,13 @@ struct Ent {
 
 impl Ent {
     fn of(c: &Cancel) -> Self {
+        // (by kind: Tekken Tag's END, CALL, RETURN, dash and backdash are 0x8000, 0x8004, 0x8005, 0x8001, 0x8002)
         let cmd = match c.kind {
             CancelKind::End => 0xC000,
+            CancelKind::Call => 0xC00C,
+            CancelKind::Return => 0xC00D,
+            CancelKind::Dash => 0xC001,
+            CancelKind::Backdash => 0xC002,
             _ => c.cmd,
         };
         Self { cmd, req: c.req, cond: c.cond, param: c.param, dest: c.dest, trans: c.transition, ws: c.win_start as i32, we: c.win_end as i32, extra: c.exec as usize }
@@ -579,6 +730,10 @@ pub struct Sight<'a> {
     pub ball: Option<crate::ball::BallSight>,
     /// A Force player seat: the stage around it (None: the game's CPU, the soldiers' too).
     pub force: Option<ForceSight<'a>>,
+    /// The tag brawl (OpenKumite's own): others around, the opponent the target of the moment.
+    pub melee: bool,
+    /// Tekken Tag's tag battle: my benched partner's health and full health (16.16).
+    pub partner: Option<(i32, i32)>,
 }
 
 /// What a CPU Force player sees of the stage (OpenKumite's own: the game's Force player is never a CPU).
@@ -595,6 +750,9 @@ pub struct ForceSight<'a> {
 /// Per-frame view of the two actors.
 struct Cx<'a> {
     data: &'a AiData,
+    /// Tekken Tag's CPU as PCSX2 shows it (#322's order of its draws, its lists and pools), on the fight's one rand()
+    /// ([`AiRng::low`]); not in the modes the PS2 does not have (Force, Ball), which keep the AI they were tuned on.
+    ps2: bool,
     gd: &'a GameData,
     me: &'a Fighter,
     op: &'a Fighter,
@@ -613,14 +771,23 @@ struct Cx<'a> {
     op_moveset: i64,
     opp_chest: f32,
     ball: Option<crate::ball::BallSight>,
+    melee: bool,
+    partner: Option<(i32, i32)>,
 }
 
 impl Cx<'_> {
+    /// Tekken 3's AI generator draw; Tekken Tag reads its generator (gp-0x64E8) only inside randint and draws
+    /// these tests from rand() (0x40FBD0).
     fn lcg(&mut self) -> u32 {
-        self.rng.lcg()
+        if self.data.ttt {
+            self.rng.rand() as u32
+        } else {
+            self.rng.lcg()
+        }
     }
+    /// A profile test: `(lcg & 0xFFF) < p`.
     fn chance(&mut self, p: i32) -> bool {
-        self.rng.chance(p)
+        ((self.lcg() & 0xFFF) as i32) < p
     }
     fn randint(&mut self, n: i32) -> i32 {
         self.rng.randint(n)
@@ -649,6 +816,8 @@ impl Cx<'_> {
             0x2F..=0x45 => self.op_moveset == r - 0x2F,
             0x46..=0x5C => ch == r - 0x46,
             0x5D..=0x73 => ch != r - 0x5D,
+            // Tekken Tag's gates, widened at load (dialect.rs)
+            0x100.. => self.me.passes_gate(e.req),
             _ => false,
         }
     }
@@ -705,6 +874,18 @@ impl Cx<'_> {
     fn escapable(&self) -> bool {
         self.data.escapable(self.op_moveset, self.op.alias)
     }
+
+    /// Tekken Tag's tag entries (0x384B80): the tag button's commands, or a swap transition.
+    fn is_tag(e: &Ent) -> bool {
+        (e.cmd & 0x8000 == 0 && e.cmd & crate::input::TAG_COMMAND != 0) || e.trans & crate::dialect::TRANSITION_SWAP != 0
+    }
+
+    /// A dash, or a hop move that is neither a throw nor 0x200000 (Tekken Tag's 0x384578 tests the attack word;
+    /// the port's Tekken 3 test reads the posture word, kept as it was).
+    fn dash_hop(ttt: bool, c: &Cand) -> bool {
+        let w = if ttt { c.mv.rec8 } else { c.mv.rec4 };
+        c.e.cmd == 0xC001 || (c.mv.rec4 & 0xA_0000 == 0x8_0000 && w & 0x60_0000 == 0)
+    }
 }
 
 /// Direction pad words by numpad digit (0x80023050), side-0 frame: 0x2000 forward, 0x8000 back.
@@ -721,28 +902,39 @@ fn word_to_pad(w: u16) -> u16 {
 fn to_pad(out: u16, facing_right: bool) -> Pad {
     let (fwd, back) = (out & 0x2000 != 0, out & 0x8000 != 0);
     let (right, left) = if facing_right { (fwd, back) } else { (back, fwd) };
-    let buttons = BTN.iter().enumerate().filter(|(_, &b)| out & b != 0).fold(0u8, |a, (k, _)| a | 1 << k);
+    let tag = if out & 4 != 0 { crate::input::TAG } else { 0 };
+    let buttons = BTN.iter().enumerate().filter(|(_, &b)| out & b != 0).fold(tag, |a, (k, _)| a | 1 << k);
     Pad { up: out & 0x1000 != 0, down: out & 0x4000 != 0, left, right, buttons, start: false }
 }
 
 /// A CPU Force player's own moves over the routine (OpenKumite's own; None: the routine fights its foe): a chicken
-/// when hurt (the lowest player hurt takes the nearest), on along the stage while no soldier is near (alone along
-/// its middle line, in co-op a lane either side of it and no further than 600 ahead of the partner), out to the side from between two soldiers
-/// still coming, to a soldier nobody takes on while the partner has my foe. Down or in the air, the routine gets
-/// up. Draws nothing from the random streams.
+/// when hurt (the lowest player hurt takes the nearest), in co-op in to its foe out of reach, on along the stage
+/// while no soldier is near (alone along its middle line, in co-op on its own line, 800 ahead of the players'
+/// middle), out to the side from between two soldiers still coming. Down or in the air, the routine gets up. Draws
+/// nothing from the random streams.
 fn force_move(sight: &Sight, s: &ForceSight) -> Option<Pad> {
     use crate::Fight;
     let (me, f) = (sight.me, s.fight);
-    if me.current_move(sight.gd).posture.raw & 0x204 != 0 || me.airborne_flag(sight.gd) {
+    let standing = |i: usize| f.actor(i).filter(|a| !a.inactive && a.health > 0);
+    let partners: Vec<usize> = (0..f.actor_count()).filter(|&i| i != s.me && Fight::is_player(i) && standing(i).is_some()).collect();
+    let coop = !partners.is_empty();
+    // (co-op: crouched too, posture & 1 (0x2021, 0x2829): some stances a walk never leaves; the routine's moves
+    // stand up)
+    if me.current_move(sight.gd).posture.raw & if coop { 0x205 } else { 0x204 } != 0 || me.airborne_flag(sight.gd) {
         return None;
+    }
+    // co-op: turned more than 90° away from my foe (or, with none, the way on), back turns round first (as the tag
+    // brawl's routine does): forward runs on along the body, which does not turn to one behind it
+    if coop && me.angles().turn > 0x4000 {
+        return Some(Pad { left: sight.facing_right, right: !sight.facing_right, ..Pad::default() });
     }
     let p = me.root();
     let flat = |v: glam::Vec3| glam::Vec3::new(v.x, 0.0, v.z);
     let dist2 = |a: glam::Vec3, b: glam::Vec3| flat(a - b).length_squared();
-    let standing = |i: usize| f.actor(i).filter(|a| !a.inactive && a.health > 0);
     let pos = |i: usize| f.actor(i).map_or(p, Fighter::root);
-    // a chicken (+50) when 50 down: the lowest of the players hurt takes its nearest first
-    let hurt = |a: &Fighter| a.health <= (a.max_health - 50) * ONE;
+    // a chicken (+50) when 50 down (co-op, with a few times the game's health: under half): the lowest of the players
+    // hurt takes its nearest first
+    let hurt = |a: &Fighter| a.health <= a.max_health - 50 * ONE && (!coop || a.health <= a.max_health / 2);
     if hurt(me) {
         let mut players: Vec<usize> = (0..f.actor_count()).filter(|&i| Fight::is_player(i) && standing(i).is_some_and(hurt)).collect();
         players.sort_by_key(|&i| (standing(i).map_or(0, |a| a.health), i));
@@ -758,19 +950,22 @@ fn force_move(sight: &Sight, s: &ForceSight) -> Option<Pad> {
         }
     }
     let near: Vec<usize> = (0..f.actor_count()).filter(|&i| !Fight::is_player(i) && standing(i).is_some() && dist2(pos(i), p) < 2500.0 * 2500.0).collect();
-    let partners: Vec<usize> = (0..f.actor_count()).filter(|&i| i != s.me && Fight::is_player(i) && standing(i).is_some()).collect();
-    if near.is_empty() || sight.op.inactive {
+    // co-op: my foe (the co-op melee's pick, spread over the soldiers) standing out of reach, a partner's or one
+    // waiting as I do: in to it, as a player does, dashing on into a run (forward: along the line to it; f, n, f
+    // held)
+    let op = sight.op;
+    if coop && !op.inactive && op.health > 0 && dist2(op.root(), p) > 1100.0 * 1100.0 {
+        let tap = matches!(f.frame % 40, 0 | 1 | 5 | 6);
+        return Some(Pad { right: sight.facing_right && !tap, left: !sight.facing_right && !tap, ..Pad::default() });
+    }
+    if near.is_empty() || op.inactive {
         let ahead = |q: glam::Vec3| q.dot(f.screen_right);
-        let on = partners.iter().map(|&i| ahead(pos(i)) + 600.0 - ahead(p)).fold(1500.0, f32::min);
+        // (co-op: on together, 800 ahead of the group's middle, which the camera follows)
+        let on = if coop { (partners.iter().map(|&i| ahead(pos(i))).sum::<f32>() + ahead(p)) / (partners.len() + 1) as f32 + 800.0 - ahead(p) } else { 1500.0 };
         // (along the middle line: the players stay within the camera's view, narrow at the stage's front and back,
-        // so a walk on by an edge stops at the view's side for good; in co-op a lane either side of it, 1P's and 2P's)
-        let lane = if partners.is_empty() {
-            0.0
-        } else if s.me == 0 {
-            -400.0
-        } else {
-            400.0
-        };
+        // so a walk on by an edge stops at the view's side for good; in co-op each on its own line: a sidestep
+        // turns about the foe last fought)
+        let lane = if coop { p.z } else { 0.0 };
         let from = glam::Vec3::new(p.x, 0.0, lane);
         return Some(force_go(me, from + f.screen_right * on, f));
     }
@@ -785,14 +980,6 @@ fn force_move(sight: &Sight, s: &ForceSight) -> Option<Pad> {
             let away = if p.z.abs() > 1200.0 { -p.z * side.z } else { flat(p - pos(a)).dot(side) };
             let side = if away >= 0.0 { side } else { -side };
             return Some(force_go(me, p + side * (800.0 / side.length().max(1.0)), f));
-        }
-    }
-    // co-op: a partner nearer my foe takes it on while a soldier near is nobody's: that one is mine
-    let foe = f.opponent_index(s.me);
-    if partners.iter().any(|&i| f.opponent_index(i) == foe && dist2(pos(i), pos(foe)) < dist2(p, pos(foe))) {
-        let free = near.iter().copied().filter(|&i| i != foe && partners.iter().all(|&j| f.opponent_index(j) != i));
-        if let Some(i) = free.min_by(|&a, &b| dist2(pos(a), p).total_cmp(&dist2(pos(b), p))) {
-            return Some(force_go(me, pos(i), f));
         }
     }
     None
@@ -833,9 +1020,19 @@ pub struct Ai {
     /// The style played now (a Mixed seat's current pick) and, for Mixed, the frames until the next pick.
     playing: Style,
     mixt: i32,
+    /// A Force player seat (its lean on the profile on top of the style's).
+    force: bool,
+    /// ... in co-op (more of the lean).
+    coop: bool,
     /// Statistics: chain-throw continuations and reaction picks (4.M / 4.O), sidesteps started.
     pub followups: u32,
     pub sidesteps: u32,
+    /// Statistics of Tekken Tag's steps: string follow-ups input (lists C and D), canned throws started, delayed
+    /// inputs given, tag outs of a stun.
+    pub strings: u32,
+    pub canned: u32,
+    pub delayed: u32,
+    pub stun_tag_outs: u32,
     /// The round setup (0x80059654) has to run before the next frame.
     pending: bool,
     /// +0x00: the actor slot.
@@ -898,6 +1095,8 @@ pub struct Ai {
     waket: i32,
     /// +0x70 / +0x72 and the table 0x8009F978: candidates and the pool count.
     cand: Vec<Cand>,
+    /// Tekken Tag's S+0x90: the attack (or 0x80000 move) the neutral offence picked last (0x3874F4).
+    last_pick: Option<Current>,
     npool: i32,
     /// +0x74 / +0x78: handlers for his moveset and mine (`AiData::routines`); +0x7C: the low / ground move filter
     /// (0x800613CC).
@@ -923,10 +1122,11 @@ pub struct Ai {
     chain_fire: i32,
     chain_move: Option<Current>,
     chain_entry: Option<Ent>,
-    /// +0xC0 / +0xC2, +0xD8 / +0xDA, +0x1A0 / +0x1A2: follow-up lists C (string starters), B, D (flag, count);
-    /// their executors never fire, the collection still holds frames. +0xD4: exclude string starters.
+    /// +0xC0 / +0xC2, +0xD8 / +0xDA, +0x1A0 / +0x1A2: follow-up lists C (string starters: the entries), B, D (flag,
+    /// count); in Tekken 3 their executors never fire, the collection still holds frames (Tekken Tag's list C
+    /// executor is live: [`Ai::string_followup`]). +0xD4: exclude string starters.
     lc_c: i32,
-    nc_c: i32,
+    list_c: Vec<Ent>,
     lc_b: i32,
     nc_b: i32,
     lc_d: i32,
@@ -965,6 +1165,21 @@ pub struct Ai {
     /// +0x314 / +0x320: reach thresholds of my and his character.
     thr_me: [i32; 6],
     thr_op: [i32; 6],
+    /// Tekken Tag (FIGHT_DATA.md section 21): the distance swing's phase (S+0x2C); tag wanted (S+0x3E0) and my life
+    /// below my partner's (S+0x3E4); his last 20 attack moves (S+0x2D0) and his move last frame; lists B (S+0x154)
+    /// and D (S+0x228); the delayed input (S+0x260..0x268: the entry and the frame it waits for); the delayed low
+    /// guard's countdown (S+0x26C / 0x270, -1 none).
+    phase: u32,
+    tag_wanted: bool,
+    behind: bool,
+    ring20: VecDeque<Option<Current>>,
+    op_prev: Option<Current>,
+    list_b: Vec<Ent>,
+    list_d: Vec<Ent>,
+    delay: Option<(Ent, i32)>,
+    low_guard: i32,
+    /// Tekken Tag's S+0x328: frames lying with something to do (0x388FA8).
+    lying: i32,
 }
 
 /// How an AI seat plays, on top of the game's routine (OpenKumite's own: a demo's or a test's players). Each
@@ -1032,8 +1247,14 @@ impl Ai {
             style: Style::Classic,
             playing: Style::Classic,
             mixt: 0,
+            force: false,
+            coop: false,
             followups: 0,
             sidesteps: 0,
+            strings: 0,
+            canned: 0,
+            delayed: 0,
+            stun_tag_outs: 0,
             pending: true,
             slot: slot as i32,
             p: Profile::default(),
@@ -1074,6 +1295,7 @@ impl Ai {
             pwait: 0,
             waket: 0,
             cand: Vec::with_capacity(180),
+            last_pick: None,
             npool: 0,
             h_vs: None,
             h_self: None,
@@ -1092,7 +1314,7 @@ impl Ai {
             chain_move: None,
             chain_entry: None,
             lc_c: 0,
-            nc_c: 0,
+            list_c: Vec::new(),
             lc_b: 0,
             nc_b: 0,
             lc_d: 0,
@@ -1121,12 +1343,28 @@ impl Ai {
             hmask: 0,
             thr_me: [0; 6],
             thr_op: [0; 6],
+            phase: 0,
+            tag_wanted: false,
+            behind: false,
+            ring20: VecDeque::new(),
+            op_prev: None,
+            list_b: Vec::new(),
+            list_d: Vec::new(),
+            delay: None,
+            low_guard: -1,
+            lying: 0,
         }
     }
 
     /// A new round: the setup runs before the CPU's next frame.
     pub fn new_round(&mut self) {
         self.pending = true;
+    }
+
+    /// Back to where Tekken Tag's round setup (0x380568) leaves a CPU that has not thought yet, with its attack and
+    /// movement cooldowns (S+0x94, S+0x5C) and zone jitter phase (S+0x2C): for a case run from an emulator's state.
+    pub fn resume(&mut self, cd: i32, movement: i32, phase: u32) {
+        (self.cd, self.mvcd40, self.ticks, self.fprev, self.phase) = (cd, movement, self.slot, -1, phase);
     }
 
     /// The round setup (0x80059654 -> 0x800593C8) if one is pending. The game sets up both CPUs (slot order)
@@ -1161,8 +1399,9 @@ impl Ai {
         self.safe = false;
         self.npool = 0;
         self.cand.clear();
+        self.last_pick = None;
         self.lc_c = 0;
-        self.nc_c = 0;
+        self.list_c.clear();
         self.hp_prev = s.me.health;
         self.nostart = false;
         self.lc_b = 0;
@@ -1179,21 +1418,46 @@ impl Ai {
         self.ringi = 0;
         self.ring = [None; 8];
         (self.now_n, self.now, self.glatch, self.evade) = (false, false, 0, 0);
+        (self.phase, self.tag_wanted, self.behind, self.op_prev, self.delay, self.low_guard, self.lying) = (0, false, false, None, None, -1, 0);
+        self.ring20.clear();
+        self.list_b.clear();
+        self.list_d.clear();
         if self.style == Style::Mixed {
             self.mix(rng);
         }
+        self.force = s.force.is_some();
+        self.coop = s.force.as_ref().is_some_and(|f| f.fight.coop.is_some());
         self.load_profile(data, s.me, s.op, -1, -1);
         self.h_vs = data.handlers_of(s.op.moveset.moveset_id).0;
         self.h_self = data.handlers_of(s.me.moveset.moveset_id).1;
-        self.cd = self.p.attack_cooldown_0;
-        self.mvcd40 = 30 + rng.randint(30);
+        if data.ttt {
+            // 0x380568: 60 + P0A x a random 0..255 / 256 (the top 8 of randint's 15 bits); movement 50 + randint(48)
+            self.cd = 60 + self.p.attack_cooldown_0 * rng.randint(128) / 256;
+            self.mvcd40 = 50 + rng.randint(48);
+        } else {
+            self.cd = self.p.attack_cooldown_0;
+            self.mvcd40 = 30 + rng.randint(30);
+        }
+    }
+
+    /// The tag brawl's target changed to `s.op` (OpenKumite's own): what the CPU keeps of its opponent from
+    /// frame to frame starts over on the new one (his reach and handlers, his string, the distance it closes),
+    /// so the first frames on him do not read the old one's (a jump in the distance reads as him rushing in).
+    pub fn retarget(&mut self, data: &AiData, s: &Sight) {
+        let d = s.op.root() - s.me.root();
+        self.dist_prev = (d.x * d.x + d.z * d.z).sqrt() as i32;
+        self.thr_op = data.thresholds(s.op.character);
+        self.h_vs = data.handlers_of(s.op.moveset.moveset_id).0;
+        (self.hseq, self.hopt, self.hstart, self.mrec, self.pwait) = (-1, 0, 0, 0, -1);
+        (self.glatch, self.evade, self.ring, self.ringi) = (0, 0, [None; 8], 0);
     }
 
     /// 0x80061488: the profile copy for (difficulty, level); arguments below 1 take the global ones.
     fn load_profile(&mut self, data: &AiData, me: &Fighter, op: &Fighter, diff: i32, level: i32) {
         let d = if diff < 1 { self.difficulty as i32 } else { diff };
         let l = if level < 1 { self.level as i32 } else { level };
-        self.p = data.profile(d.clamp(0, 2) as usize, l.clamp(0, 9) as usize).clone();
+        let top = data.top();
+        self.p = data.profile(d.clamp(0, top.0.max(0)) as usize, l.clamp(0, top.1.max(0)) as usize).clone();
         self.thr_me = data.thresholds(me.character);
         self.thr_op = data.thresholds(op.character);
         self.natk_max = self.p.consecutive_attack_limit_a.max(self.p.consecutive_attack_limit_b);
@@ -1226,11 +1490,8 @@ impl Ai {
             }
             Style::Defensive => {
                 // guard nearly everything, punish whiffs, attack less
-                for g in [&mut p.guard_prob, &mut p.guard_prob_cap] {
-                    at_least(g, 2867);
-                }
-                for g in [&mut p.in_string_guard_prob, &mut p.in_string_guard_cap] {
-                    at_least(g, 3891);
+                for g in [&mut p.guard_prob, &mut p.guard_prob_cap, &mut p.in_string_guard_prob, &mut p.in_string_guard_cap] {
+                    *g = 4096;
                 }
                 for c in [&mut p.counter_attack_prob, &mut p.counter_attack_cap] {
                     at_least(c, 2048);
@@ -1240,13 +1501,13 @@ impl Ai {
                 at_least(&mut p.keep_walk_back_prob, 2048);
                 p.throw_attempt_prob /= 2;
                 for c in [&mut p.attack_cooldown_0, &mut p.attack_cooldown_1, &mut p.attack_cooldown_2, &mut p.attack_cooldown_3] {
-                    *c *= 2;
+                    *c *= 3;
                 }
             }
             Style::Counter => {
                 // interrupt his attacks and strings, parry, rarely start anything
                 for c in [&mut p.counter_attack_prob, &mut p.counter_attack_cap] {
-                    at_least(c, 2048);
+                    at_least(c, 4096);
                 }
                 for c in [&mut p.in_string_interrupt_prob, &mut p.in_string_interrupt_cap] {
                     at_least(c, 3072);
@@ -1262,7 +1523,7 @@ impl Ai {
                 p.throw_attempt_prob = 4096;
                 p.throw_escape_prob = 4096;
                 p.string_continue_prob = 4096;
-                at_least(&mut p.throw_select_prob, 2867);
+                at_least(&mut p.throw_select_prob, 4096);
                 p.max_string_length += 2;
             }
             Style::Evasive => {
@@ -1286,6 +1547,28 @@ impl Ai {
                 self.natk_max += 4;
             }
         }
+        // a Force player seat, whatever its style: guard and punish, keep a stunned soldier under pressure, longer
+        // strings (with the PS1's push and strikes it lands fewer hits a soldier; Juggler's lean cleared most)
+        if self.force {
+            for g in [&mut p.guard_prob, &mut p.guard_prob_cap] {
+                at_least(g, 2048);
+            }
+            for c in [&mut p.counter_attack_prob, &mut p.counter_attack_cap] {
+                at_least(c, 1024);
+            }
+            p.pressure_on_stun_prob = 4096;
+            self.natk_max += 4;
+        }
+        // ... in co-op, where its partners share the soldiers' attacks: guard most of them, strings too, and attack
+        // again sooner
+        if self.coop {
+            for g in [&mut p.guard_prob, &mut p.guard_prob_cap, &mut p.in_string_guard_prob, &mut p.in_string_guard_cap] {
+                at_least(g, 3072);
+            }
+            for c in [&mut p.attack_cooldown_0, &mut p.attack_cooldown_1, &mut p.attack_cooldown_2, &mut p.attack_cooldown_3] {
+                *c /= 2;
+            }
+        }
     }
 
     /// The pad for this frame (0x80059890). The game calls it only while the CPU has HP left.
@@ -1297,8 +1580,10 @@ impl Ai {
         let (gd, me, op) = (s.gd, s.me, s.op);
         let (m, h) = (Rec::of(gd, me, me.current).unwrap_or_default(), Rec::of(gd, op, op.current).unwrap_or_default());
         let d = op.root() - me.root();
+        let ps2 = rng.low;
         let mut cx = Cx {
             data,
+            ps2,
             gd,
             me,
             op,
@@ -1308,13 +1593,15 @@ impl Ai {
             a: me.angles(),
             mf: me.frame as i32,
             hf: op.frame as i32,
-            dist: (d.x * d.x + d.z * d.z).sqrt() as i32,
+            dist: me.pair_dist.filter(|_| ps2).unwrap_or((d.x * d.x + d.z * d.z).sqrt() as i32),
             me_air: me.airborne_flag(gd),
             op_air: op.airborne_flag(gd),
             my_moveset: me.moveset.moveset_id.unwrap_or(-1),
             op_moveset: op.moveset.moveset_id.unwrap_or(-1),
             opp_chest: s.opp_chest,
             ball: s.ball,
+            melee: s.melee,
+            partner: s.partner,
         };
         self.run(&mut cx);
         self.post(&mut cx);
@@ -1381,7 +1668,7 @@ impl Ai {
             self.nostart = false;
         }
         self.now = std::mem::take(&mut self.now_n);
-        if cx.op.health <= cx.op.max_health * ONE / 10 {
+        if cx.op.health <= cx.op.max_health / 10 {
             // he is nearly out: no pokes, no counters
             (self.p.guard_aware_attack_prob, self.p.fast_poke_prob, self.p.counter_attack_prob, self.p.counter_attack_cap) = (0, 0, 0, 0);
         }
@@ -1428,7 +1715,15 @@ impl Ai {
         }
         self.ddelta = d - self.dist_prev;
         self.dist_prev = d;
-        let r = d - self.thr_op[5] - 0x80;
+        // Tekken Tag (0x381FA0): the distance both zones see swings +-192 (the phase on by rand() & 0x3F a frame)
+        let jitter = match cx.data.sine.len() {
+            0 => 0,
+            n => {
+                self.phase = self.phase.wrapping_add(cx.rand() as u32 & 0x3F);
+                cx.data.sine.get((self.phase as usize & 0xFFF) % n).copied().unwrap_or(0) * cx.data.jitter / 4096
+            }
+        };
+        let r = d - self.thr_op[5] + jitter - 0x80;
         if r < self.thr_me[0] {
             if !cx.me.pushed && !cx.op.pushed {
                 self.myzone = 1;
@@ -1460,7 +1755,7 @@ impl Ai {
             self.cd -= 1;
         }
         // his zone
-        let mut r2 = self.dist - self.thr_me[5];
+        let mut r2 = self.dist - self.thr_me[5] + jitter;
         if self.ddelta < 0 {
             r2 += self.ddelta;
         }
@@ -1534,6 +1829,9 @@ impl Ai {
         }
         self.atk = mas != 0;
         self.stance = self.m4 & 0x20_0000 != 0 && self.m8 & 0x20_0000 != 0 && mf <= mae;
+        if cx.data.ttt {
+            self.ttt_bookkeeping(cx);
+        }
 
         // ---- 4.E throw chain stage (actor +0x74) [0x8005A6A0..0x8005AD54]
         if cx.me.chain == 0 {
@@ -1575,8 +1873,14 @@ impl Ai {
                     if !cx.req_ok(&e) {
                         continue;
                     }
-                    let coin = cx.lcg() & 0x70;
-                    if cx.data.chain_ok(e.dest, cx.op_moveset, coin) && (e.cond == 0 || cx.engine_cond(&e)) {
+                    // (Tekken Tag: the follow-ups' per-alias rule, section 21.2)
+                    let ok = if cx.data.ttt {
+                        cx.data.follow_ok(e.dest, cx.my_moveset, self.difficulty, cx.rng)
+                    } else {
+                        let coin = cx.lcg() & 0x70;
+                        cx.data.chain_ok(e.dest, cx.op_moveset, coin)
+                    };
+                    if ok && (e.cond == 0 || cx.engine_cond(&e)) {
                         list.push(e);
                         if list.len() >= 6 {
                             break;
@@ -1609,7 +1913,12 @@ impl Ai {
             self.reset_mv();
             self.npool = 0;
             self.move_prev = m.id;
-            self.build(cx, true);
+            // (Tekken Tag's 0x3835A0 builds without the END link's next move too)
+            self.build(cx, true, false);
+            if cx.data.ttt {
+                self.stun_tiers(cx);
+                return;
+            }
             if !self.cand.is_empty() && cx.chance(self.p.stun_recovery_prob) && self.mark(|c| c.e.trans == 0x1C || c.e.trans == 0x1D) > 0 {
                 self.pick(cx);
                 return;
@@ -1623,17 +1932,42 @@ impl Ai {
         }
 
         // ---- 4.G lying / wake-up [0x8005AE94..0x8005B594]
-        if !cx.me_air && self.m4 & 0x404 != 0 && self.wake_up(cx) {
+        if cx.me_air || self.m4 & 0x404 == 0 {
+            self.lying = 0;
+        } else if self.wake_up(cx) {
+            return;
+        }
+
+        // the tag brawl (OpenKumite's own): turned more than 90° away from the target, on its feet, turn round
+        // before anything else (an attack's start-up and active frames run on, no follow-up after them into the
+        // air). Back, as `turn_by_facing` has it: back turns round in every move set, forward not in all, and an
+        // attack from there in some sets goes off away from him. (The game's routine turns round now and then,
+        // forward by his zone, and attacks with its back turned while he is near: with one opponent he is seldom
+        // behind; with three he often is, the target changing to one behind)
+        if cx.melee && self.turn > 0x4000 && (!self.atk || cx.mf > m.ae) && !cx.me_air && cx.me.posture(cx.gd) & crate::posture::LYING == 0 {
+            (self.walk38, self.run3a, self.mvcd40) = (8, 0, 0x30);
+            self.out = 0x8000;
             return;
         }
 
         // ---- 4.H per-character handlers
-        if self.call_handler(cx, true) || self.call_handler(cx, false) {
+        if self.call_handler(cx, true) {
+            return;
+        }
+        // (Tekken Tag's step 0x16 between them, 0x38AD00: step 6's draw, its handler 0x38BF38 always -1)
+        if cx.ps2 && self.wlock < 0 {
+            cx.rand();
+        }
+        if self.call_handler(cx, false) {
             return;
         }
 
-        // ---- 4.I whiff punish / hold when already guarded
-        if cx.op.whiffed && (self.playing == Style::Defensive || ((cx.lcg() & 0xFFF) as i32) < self.p.counter_attack_prob + self.hseq * self.difficulty as i32 * 30) {
+        // ---- 4.I whiff punish / hold when already guarded (Tekken Tag: its steps 0x17 and 8)
+        if cx.data.ttt {
+            if self.ttt_guards(cx) {
+                return;
+            }
+        } else if cx.op.whiffed && (self.playing == Style::Defensive || ((cx.lcg() & 0xFFF) as i32) < self.p.counter_attack_prob + self.hseq * self.difficulty as i32 * 30) {
             self.now = true;
         } else if (self.pwait >= 0 || h.as_ == 0 || h.as_ - 30 < cx.hf) && self.safe {
             self.out = self.prev_out & 0xF000;
@@ -1649,29 +1983,30 @@ impl Ai {
             self.frame_prev = cx.mf;
             if self.lc_c >= 1 {
                 // list C: string starters, up to 4
-                let mut n = 0;
+                self.list_c.clear();
                 for e in cx.my_list() {
-                    if cx.req_ok(&e) && cx.rec(e.dest).is_some_and(|r| r.f24 & 0x2000 != 0) {
-                        n += 1;
-                        if n >= 4 {
+                    if cx.req_ok(&e) && cx.rec(e.dest).is_some_and(|r| r.f24 & 0x2000 != 0) && self.listable(cx, &e) {
+                        self.list_c.push(e);
+                        if self.list_c.len() >= 4 {
                             break;
                         }
                     }
                 }
-                self.nc_c = n;
-                handled = true;
-                if n < 1 {
-                    (self.nc_c, self.lc_c) = (0, 0);
+                // (Tekken Tag's step 10 goes on when a list is empty, 0x385CCC)
+                handled = !cx.ps2 || !self.list_c.is_empty();
+                if self.list_c.is_empty() {
+                    self.lc_c = 0;
                 } else {
                     self.out = self.prev_out & 0xF000;
                 }
             } else if self.lc_b >= 1 {
-                // list B, up to 48
+                // list B, up to 48 (Tekken Tag keeps the entries, its throws with rand() < P1A, 0x3857F8)
                 cx.lcg();
                 let zm = cx.data.zm[self.myzone as usize];
                 let mut n = 0;
+                self.list_b.clear();
                 for e in cx.my_list() {
-                    if !cx.req_ok(&e) {
+                    if !cx.req_ok(&e) || !self.listable(cx, &e) {
                         continue;
                     }
                     let Some(r) = cx.rec(e.dest) else { continue };
@@ -1682,11 +2017,13 @@ impl Ai {
                         if r.rec8 & 0x40_0000 == 0 {
                             continue;
                         }
-                        if (cx.lcg() & 0x7FFF) as i32 <= self.p.throw_select_prob {
+                        let drop = if cx.data.ttt { (cx.rand() & 0xFFF) >= self.p.throw_select_prob } else { (cx.lcg() & 0x7FFF) as i32 <= self.p.throw_select_prob };
+                        if drop {
                             continue;
                         }
                     }
                     if r.range_class() & zm != 0 {
+                        self.list_b.push(e);
                         n += 1;
                         if n >= 48 {
                             break;
@@ -1694,7 +2031,7 @@ impl Ai {
                     }
                 }
                 self.nc_b = n;
-                handled = true;
+                handled = !cx.ps2 || n > 0;
                 if n > 0 {
                     self.out = self.prev_out & 0xF000;
                 } else {
@@ -1702,14 +2039,17 @@ impl Ai {
                 }
             } else if !self.stance {
                 if m.as_ == 0 {
-                    (self.nc_d, self.nc_b, self.nc_c, self.lc_d, self.lc_b, self.lc_c) = (0, 0, 0, 0, 0, 0);
+                    (self.nc_d, self.nc_b, self.lc_d, self.lc_b, self.lc_c) = (0, 0, 0, 0, 0);
+                    self.list_c.clear();
                 } else {
-                    // list D: entries open from frame 1 to their extra byte
+                    // list D: entries open from frame 1 to their extra byte (Tekken Tag keeps them, 0x385A60)
                     let mut n = 0;
+                    self.list_d.clear();
                     for e in cx.my_list() {
-                        if e.ws == 1 && e.we == e.extra as i32 && cx.req_ok(&e) {
+                        if e.ws == 1 && e.we == e.extra as i32 && cx.req_ok(&e) && self.listable(cx, &e) {
                             let starter = cx.rec(e.dest).is_some_and(|r| r.f24 & 0x2000 != 0);
                             if !starter || (cx.lcg() & 0xFFF) as i32 >= self.p.gate_always_zero {
+                                self.list_d.push(e);
                                 n += 1;
                                 if n >= 10 {
                                     break;
@@ -1718,7 +2058,7 @@ impl Ai {
                         }
                     }
                     self.nc_d = n;
-                    handled = true;
+                    handled = !cx.ps2 || n > 0;
                     if n < 1 {
                         (self.nc_d, self.lc_d) = (0, 0);
                     } else {
@@ -1731,9 +2071,11 @@ impl Ai {
         self.frame_prev = cx.mf;
 
         // ---- 4.K candidates; a move held for over 220 frames takes anything [0x8005BE14..0x8005BF2C]
-        if !handled {
-            self.build(cx, false);
-            if self.inmove > 220 && self.mark(|_| true) > 0 {
+        // (Tekken Tag's step 10, 0x385C80, builds after the lists too)
+        if !handled || cx.ps2 {
+            self.build(cx, false, true);
+            let wanted = !cx.data.ttt || self.tag_wanted;
+            if self.inmove > 220 && self.mark(|c| wanted || !Cx::is_tag(&c.e)) > 0 {
                 self.pick(cx);
                 handled = true;
             }
@@ -1748,8 +2090,18 @@ impl Ai {
             return;
         }
 
-        // ---- 4.L stance escape
-        if self.stance && !self.cand.is_empty() && !self.fire18 {
+        // ---- 4.L stance escape (Tekken Tag's 0x3864E8: no tag entries, and with none marked the chain goes on)
+        if cx.data.ttt && self.stance && !self.cand.is_empty() {
+            if !(self.until < m.as_ - cx.mf || self.myzone > 2 || cx.a.quadrant == 2) {
+                return;
+            }
+            if self.mark(|c| !Cx::is_tag(&c.e)) > 0 {
+                if self.pick(cx) >= 0 {
+                    self.cd = -1;
+                }
+                return;
+            }
+        } else if self.stance && !self.cand.is_empty() && !self.fire18 {
             if (self.until < m.as_ - cx.mf || self.myzone > 2 || cx.a.quadrant == 2) && self.mark(|_| true) > 0 && self.pick(cx) >= 0 {
                 self.cd = -1;
             }
@@ -1839,9 +2191,14 @@ impl Ai {
             return;
         }
 
-        // ---- 4.P the dead executors' state side effects
+        // ---- 4.P the dead executors' state side effects (Tekken Tag: its steps 0x14, the live executors C, B, D,
+        // and 0x15)
+        if cx.data.ttt && self.ttt_executors(cx) {
+            return;
+        }
         if self.lc_c > 0 {
-            (self.lc_c, self.nc_c, self.nostart) = (0, 0, true);
+            (self.lc_c, self.nostart) = (0, true);
+            self.list_c.clear();
         }
         if self.lc_b > 0 {
             (self.lc_b, self.nc_b) = (0, 0);
@@ -1877,24 +2234,33 @@ impl Ai {
         }
         self.npool = 0;
         self.move_prev = cx.m.id;
-        self.build(cx, true);
+        self.build(cx, true, false);
         if self.cand.is_empty() {
             self.out = 0;
             return true;
         }
         self.reset_mv();
         self.wlock = 16;
+        self.lying += 1;
         if self.fire1a && cx.me.posture(cx.gd) & 0x200 != 0 {
             self.out = 0x8000;
             return true;
         }
-        if ((self.h4 & 0x20_0000 != 0 && h.as_ == 0) || (self.hmask == 0x607 && self.h8 & 0x1_0000 == 0 && self.until < 29)) && cx.hf < h.ae {
+        // wait out his attack (Tekken Tag's 0x3890D0: with no time limit, only against `wake_wait`'s move, not past
+        // 180 frames lying)
+        let threat = (self.h4 & 0x20_0000 != 0 && h.as_ == 0) || (self.hmask == 0x607 && self.h8 & 0x1_0000 == 0 && (cx.data.ttt || self.until < 29));
+        let w = cx.data.rules.wake_wait.as_ref();
+        let his = !cx.data.ttt || (self.lying < 180 && w.is_some_and(|w| cx.op_moveset == w.moveset && cx.op.alias == w.alias && (self.dist as u32) < w.distance as u32));
+        if threat && cx.hf < h.ae && his {
             self.out = 0;
             return true;
         }
         // the categories that suit the situation: 1 up, 2 1 / d+1, 4 back, 8 general, 0x10 get-up attacks,
         // 0x20 spring moves
-        let mask: u32 = if h.as_ == 0 {
+        // (Tekken Tag: after 180 frames lying any category)
+        let mask: u32 = if cx.data.ttt && self.lying >= 180 {
+            0x3F
+        } else if h.as_ == 0 {
             if self.myzone > 2 {
                 if self.hiszone < 4 {
                     0x3F
@@ -1974,21 +2340,27 @@ impl Ai {
                 self.mark(|c| c.mv.rec8 & 0x1_0000 != 0 || c.mv.low16() == 0x10F);
             }
             _ => {
-                self.mark(|c| c.e.cmd == 0xC001 || (c.mv.rec4 & 0xA_0000 == 0x8_0000 && c.mv.rec4 & 0x60_0000 == 0));
+                let ttt = cx.data.ttt;
+                self.mark(|c| Cx::dash_hop(ttt, c));
             }
         }
         if self.npool > 0 {
             self.pick(cx);
+        } else if cx.data.ttt {
+            // nothing of it: still, after 180 frames up every 16
+            self.out = if self.lying >= 180 && (self.ticks >> 1) & 7 == 0 { 0x1000 } else { 0 };
         }
         true
     }
 
     /// 4.H: one handler (0x8005B598). Returns whether the frame is done.
     fn call_handler(&mut self, cx: &mut Cx, vs: bool) -> bool {
-        if self.wlock >= 0 || !cx.chance(self.p.evade_and_handler_prob) {
+        let k = if vs { self.h_vs } else { self.h_self };
+        // (Tekken Tag's 0x38A408 / 0x38A500 draw only with a handler, S+0xB4 / +0xB8)
+        if self.wlock >= 0 || (cx.ps2 && k.is_none()) || !cx.chance(self.p.evade_and_handler_prob) {
             return false;
         }
-        let Some(k) = (if vs { self.h_vs } else { self.h_self }) else { return false };
+        let Some(k) = k else { return false };
         let data = cx.data;
         let Some(f) = data.routines.get(k) else { return false };
         match self.handler(cx, f) {
@@ -2102,6 +2474,10 @@ impl Ai {
                 return 2;
             }
         }
+        // Evasive: sidestep any attack in reach before guarding it
+        if self.playing == Style::Evasive && self.sidestep_ok() && self.hiszone < 4 && self.m4 & 1 == 0 && !cx.me_air && !self.atk && cx.chance(self.p.sidestep_prob) {
+            return 4;
+        }
         if self.he_attacks() {
             if self.safe || self.atk {
                 return 0;
@@ -2113,6 +2489,10 @@ impl Ai {
                 self.glatch = 5;
                 return 2;
             }
+        }
+        // Tekken Tag (0x389488): his attack move started P76 times of his last 20: guard it with P78
+        if cx.data.ttt && h.as_ != 0 && self.ring20.iter().filter(|&&x| x.is_some() && x == h.id).count() as i32 >= self.p.repeat_count && (cx.rand() & 0xFFF) < self.p.repeat_guard_prob {
+            return 2;
         }
         if (self.pwait > 8 && cx.lcg() & 0x1F == 0) || (self.rage && cx.lcg() & 0xF == 0) {
             return 1;
@@ -2204,10 +2584,13 @@ impl Ai {
         // ---- the attack decision (LAB_8005E4D8)
         let mut cd = self.cd;
         let mut throw_p = self.p.throw_attempt_prob;
-        if self.nostart {
+        // (Tekken Tag's 0x383E20: no tag entries unless my life is below my partner's)
+        let no_tag = cx.data.ttt && !self.behind;
+        if self.nostart || no_tag {
+            let nostart = self.nostart;
             let mut k = 0;
             for c in self.cand.iter_mut() {
-                if c.state >= 0 && c.mv.f24 & 0x2000 != 0 {
+                if c.state >= 0 && ((nostart && c.mv.f24 & 0x2000 != 0) || (no_tag && Cx::is_tag(&c.e))) {
                     if c.state > 0 {
                         k += 1;
                     }
@@ -2256,7 +2639,8 @@ impl Ai {
             if self.odown && !self.op_stance {
                 break 'decide self.okizeme(cx, &mut cd);
             }
-            if self.h4 & 0xFFFF == 0x4C02 && cx.chance(self.p.pressure_on_stun_prob) {
+            // (Tekken Tag's 0x3869B0 also wants his posture without bit 2, which 0x4C02 has: never)
+            if self.h4 & 0xFFFF == 0x4C02 && cx.chance(self.p.pressure_on_stun_prob) && !cx.data.ttt {
                 break 'decide self.stun_pressure(cx);
             }
             if self.jumpt >= 0 {
@@ -2301,7 +2685,7 @@ impl Ai {
         let mut n = n;
         if !to_pick {
             // desperation moves at 10 % HP
-            if n == 0 && self.hiszone > 2 && cx.me.ki == 0 && cx.me.health <= cx.me.max_health * ONE / 10 && cx.lcg() & 3 == 0 && cx.chance(self.p.counter_attack_prob) {
+            if n == 0 && self.hiszone > 2 && cx.me.ki == 0 && cx.me.health <= cx.me.max_health / 10 && cx.lcg() & 3 == 0 && cx.chance(self.p.counter_attack_prob) {
                 n = self.mark(|c| c.mv.f24 & 0x1_0000 != 0);
             }
             if n < 0 {
@@ -2309,8 +2693,8 @@ impl Ai {
                 return Flow::Fin;
             }
         }
-        // PICK (from the whole pool, not just `n`)
-        let idx = self.pick(cx);
+        // PICK (from the whole pool, not just `n`; Tekken Tag's 0x3854B0 may delay it)
+        let idx = if cx.data.ttt { self.pick_delayed(cx) } else { self.pick(cx) };
         if idx < 0 {
             return Flow::Movement;
         }
@@ -2324,6 +2708,9 @@ impl Ai {
         if self.last_rec.is_some_and(|r| matches!(r.rec4 & 0xFFFF, 0x2021 | 0x2829)) {
             self.chold = 12;
         }
+        if mvp.as_ != 0 || mvp.rec4 & 0x8_0000 != 0 {
+            self.last_pick = mvp.id;
+        }
         Flow::Fin
     }
 
@@ -2336,8 +2723,8 @@ impl Ai {
             self.cdash = -1;
             return n;
         }
-        // Juggler: a launcher, if one reaches, while he recovers from his attack
-        if self.playing == Style::Juggler && self.myzone < 3 && cx.h.as_ != 0 && cx.hf > cx.h.ae {
+        // Juggler: a launcher, if one reaches, unless his attack is coming
+        if self.playing == Style::Juggler && self.myzone < 3 && (cx.h.as_ == 0 || cx.hf > cx.h.ae) {
             let zm = cx.data.zm[self.myzone as usize];
             let n = self.mark(|c| c.mv.as_ != 0 && c.mv.rec8 & 0x40_0000 == 0 && c.mv.range_class() & zm != 0 && cx.launches(c.mv.id));
             if n > 0 {
@@ -2345,7 +2732,7 @@ impl Ai {
             }
         }
         // throws: P10, then P16 picks a command throw (else a button throw)
-        if cx.chance(throw_p) && self.myzone < 2 && cx.op_moveset != cx.data.rules.unthrown.moveset {
+        if cx.chance(throw_p) && self.myzone < 2 + (self.playing == Style::Thrower) as i32 && cx.op_moveset != cx.data.rules.unthrown.moveset {
             let mut n = 0;
             let button_throw = |c: &Cand| c.mv.rec8 & 0x40_0000 != 0 && c.e.cmd & 0xFFE0 == 0;
             if cx.chance(self.p.throw_select_prob) {
@@ -2365,8 +2752,19 @@ impl Ai {
         let perms = cx.data.perms.get(cx.my_moveset.max(0) as usize).unwrap_or(&none);
         if let Some(first) = perms.preludes.first() {
             if self.combocd < 0 && !self.atk && self.m4 & 1 == 0 && cx.me.alias != first.1 && self.turn < 0x2001 && !cx.me_air && self.myzone < 3 && !self.odown {
-                let u = (cx.lcg() & 0xFFF) as i32;
-                if let Some((_, alias, seq)) = perms.preludes.iter().find(|p| u <= p.0) {
+                // (Tekken Tag's 0x386D60 draws rand() again for each prelude)
+                let mut u = (cx.lcg() & 0xFFF) as i32;
+                let mut found = None;
+                for (k, p) in perms.preludes.iter().enumerate() {
+                    if k > 0 && cx.data.ttt {
+                        u = (cx.lcg() & 0xFFF) as i32;
+                    }
+                    if u <= p.0 {
+                        found = Some(p);
+                        break;
+                    }
+                }
+                if let Some((_, alias, seq)) = found {
                     if self.reachable(cx, *alias) {
                         self.play(&seq[1.min(seq.len())..]);
                         self.lc_b = 1;
@@ -2377,7 +2775,8 @@ impl Ai {
             }
         }
         let crouch_na = |c: &Cand| c.mv.rec4 & 1 == 1 && c.mv.as_ == 0;
-        let dash_hop = |c: &Cand| c.e.cmd == 0xC001 || (c.mv.rec4 & 0xA_0000 == 0x8_0000 && c.mv.rec4 & 0x60_0000 == 0);
+        let ttt = cx.data.ttt;
+        let dash_hop = |c: &Cand| Cx::dash_hop(ttt, c);
         // Rushdown: fast pokes when they reach, else straight to the other attacks
         let rush = self.playing == Style::Rushdown;
         if rush {
@@ -2387,14 +2786,20 @@ impl Ai {
             }
         }
         let mut n;
-        if self.myzone < 3 && !cx.me_air && self.m4 & 1 == 0 && (cx.lcg() & 0x3F) < 14 && !rush {
+        // (Tekken Tag's 0x386DF8: 10 / 64)
+        let crouch_p = if cx.data.ttt { 10 } else { 14 };
+        // (Tekken Tag's draws before the air and crouch tests, 0x386DF8)
+        let crouch =
+            if cx.ps2 { self.myzone < 3 && (cx.lcg() & 0x3F) < crouch_p && !cx.me_air && self.m4 & 1 == 0 } else { self.myzone < 3 && !cx.me_air && self.m4 & 1 == 0 && (cx.lcg() & 0x3F) < crouch_p };
+        if crouch && !rush {
             n = self.mark(crouch_na); // crouch (crouch dash / d moves set-up)
         } else if (cx.lcg() & 0x3F) < 0x20 && !rush {
             n = if cx.lcg() & 1 != 0 { self.mark(dash_hop) } else { self.pool_punish_posture(cx) };
         } else {
-            if self.cdash < 0 && self.jumpt < 0 && self.m4 & 1 == 0 && !cx.me_air && cx.chance(0x200) {
+            // (Tekken Tag's 0x386EB4: 0x198 / 4096, and at EASY the crouches stay in the pool)
+            if self.cdash < 0 && self.jumpt < 0 && self.m4 & 1 == 0 && !cx.me_air && cx.chance(if cx.data.ttt { 0x198 } else { 0x200 }) {
                 let k = self.mark(crouch_na);
-                if k > 0 {
+                if k > 0 && !(cx.data.ttt && self.difficulty == 0) {
                     self.cdash = 18;
                     self.cd = -1;
                     return k;
@@ -2444,8 +2849,12 @@ impl Ai {
         if (cx.lcg() & 0xFFF) as i32 >= self.p.gate_always_zero {
             *cd = -1;
         }
-        if !(self.turn < 0x4001 || cx.lcg() & 0xF != 0) {
-            return self.mark(|c| c.mv.rec4 & 0x2_0000 != 0); // back turned, 1/16: the turn-round moves
+        // back turned, 1/16 (Tekken Tag's 0x38685C: 1/8, and with none the decision goes on): the turn-round moves
+        if !(self.turn < 0x4001 || cx.lcg() & if cx.data.ttt { 7 } else { 0xF } != 0) {
+            let n = self.mark(|c| c.mv.rec4 & 0x2_0000 != 0);
+            if n > 0 || !cx.data.ttt {
+                return n;
+            }
         }
         if *cd >= 0 {
             return 0;
@@ -2666,7 +3075,9 @@ impl Ai {
                             self.out = 0x2000;
                         }
                     } else {
-                        if self.cd < 0x24 && self.myzone == 2 && cx.lcg() & 0xF == 0 && self.mark(|c| c.e.cmd == 0xC001) > 0 && self.pick(cx) >= 0 {
+                        // (Tekken Tag's 0x3889A4 tests his zone)
+                        let zone = if cx.data.ttt { self.hiszone } else { self.myzone };
+                        if self.cd < 0x24 && zone == 2 && cx.lcg() & 0xF == 0 && self.mark(|c| c.e.cmd == 0xC001) > 0 && self.pick(cx) >= 0 {
                             (self.run3a, self.walk38, self.mvcd40) = (0, 0, 0x28);
                             moved = true;
                             break 'mv;
@@ -2881,7 +3292,7 @@ impl Ai {
             // in, never back
             Style::Rushdown if self.myzone > 2 => 4,
             Style::Rushdown if self.myzone > 1 && matches!(mode, 0 | 2 | 3 | 6 | 8) => 1,
-            Style::Thrower if self.myzone > 1 && matches!(mode, 0 | 3 | 6 | 8) => 2,
+            Style::Thrower if self.myzone > 1 && matches!(mode, 0 | 1 | 3 | 6 | 8) => 2,
             Style::Juggler if self.odown && self.myzone > 1 => 2,
             // at the edge of his reach: out of it when in, back in when out
             Style::Counter => match self.hiszone {
@@ -2889,7 +3300,7 @@ impl Ai {
                 3 | 4 if u < 1024 => 2,
                 _ => mode,
             },
-            Style::Evasive if (2..4).contains(&self.hiszone) && mode == 0 && u < 2048 => 8,
+            Style::Evasive if (2..4).contains(&self.hiszone) && mode == 0 && u < 3072 => 8,
             _ => mode,
         }
     }
@@ -2947,12 +3358,15 @@ impl Ai {
         if op.whiffed && self.myzone < 2 && cx.chance(self.p.counter_attack_prob) {
             self.cd -= 3;
         }
-        if me.health < self.hp_prev && (cx.lcg() & 0xFFF) as i32 >= self.p.gate_always_zero {
+        // (Tekken Tag draws before the health test, 0x380DA8)
+        let drawn = cx.ps2.then(|| (cx.lcg() & 0xFFF) as i32);
+        if me.health < self.hp_prev && drawn.unwrap_or_else(|| (cx.lcg() & 0xFFF) as i32) >= self.p.gate_always_zero {
             self.cd -= 3;
             // rage: hit a third time by the same move -> the level 9 profile for 600 frames
             self.rage = false;
             let his = cx.h.id;
-            if self.ring.iter().filter(|&&x| x.is_some() && x == his).count() > 1 {
+            // (not in Tekken Tag's code)
+            if !cx.data.ttt && self.ring.iter().filter(|&&x| x.is_some() && x == his).count() > 1 {
                 if self.raget < 1 {
                     self.load_profile(cx.data, me, op, 0, 9);
                 }
@@ -2989,18 +3403,38 @@ impl Ai {
 
     /// 0x80056764: the candidates (entries usable now) of my list; without `end_links` also the entries of the
     /// END link's next move usable on its first frame, then the exclusions and the filter.
-    fn build(&mut self, cx: &mut Cx, end_links: bool) {
+    /// Tekken Tag's (0x382AD8; 0x3835A0 without `fresh`) test the per-alias rule after the requirement and leave out
+    /// the moves of rec4 bit 0x800000; `fresh`: 7 times in 8 (rand() & 7) the neutral offence's last pick once too;
+    /// without it the tag button's entries unless a tag is wanted (S+0x3E0).
+    fn build(&mut self, cx: &mut Cx, end_links: bool, fresh: bool) {
         self.cand.clear();
         let cur = cx.me.current;
+        let ttt = cx.ps2;
+        let mut drop_last = ttt && fresh && cx.rand() & 7 != 0;
+        // (an alias that does not resolve would be a garbage record in the game; none is known in the data)
+        let take = |s: &mut Self, cx: &Cx, e: &Ent, drop_last: &mut bool| -> Option<Rec> {
+            let mv = cx.rec(e.dest)?;
+            if ttt && mv.rec4 & 0x80_0000 != 0 {
+                return None;
+            }
+            // (0x383820: the stun and wake-up builder leaves out the tag button's entries unless a tag is wanted)
+            if ttt && !fresh && e.cmd & 0x8000 == 0 && e.cmd & crate::input::TAG_COMMAND != 0 && !s.tag_wanted {
+                return None;
+            }
+            if *drop_last && s.last_pick.is_some() && mv.id == s.last_pick {
+                *drop_last = false;
+                return None;
+            }
+            Some(mv)
+        };
         for e in cx.my_list() {
-            if !cx.in_window(&e) || !cx.req_ok(&e) || !self.cond_ok(cx, &e) {
+            if !cx.in_window(&e) || !cx.req_ok(&e) || (ttt && !cx.data.follow_ok(e.dest, cx.my_moveset, self.difficulty, cx.rng)) || !self.cond_ok(cx, &e) {
                 continue;
             }
             if self.cand.len() >= 180 {
                 break;
             }
-            // (an alias that does not resolve would be a garbage record in the game; none is known in the data)
-            if let Some(mv) = cx.rec(e.dest) {
+            if let Some(mv) = take(self, cx, &e, &mut drop_last) {
                 self.cand.push(Cand { mv, e, state: 0 });
             }
         }
@@ -3008,7 +3442,15 @@ impl Ai {
             return;
         }
         let top = cx.top(cur);
-        if let Some(t) = top.last().filter(|t| t.cmd == 0xC000 && cx.in_window(t)) {
+        // (Tekken Tag's 0x38302C tests the window and follows the destination of its loop pointer at the END: the
+        // entry before it, or the one after the last CALL's sub-list)
+        let link = match top.len().checked_sub(2).map(|i| top[i]) {
+            _ if !ttt => top.last().copied().filter(|t| t.cmd == 0xC000),
+            Some(t) if t.cmd == 0xC00C => cx.shared(t.dest + t.extra),
+            Some(t) => Some(t),
+            None => top.first().copied(),
+        };
+        if let Some(t) = link.filter(|t| cx.in_window(t)) {
             if let Some(nx) = cx.me.resolve(t.dest).and_then(|c| Rec::of(cx.gd, cx.me, c)) {
                 if nx.id != cx.m.id && nx.l0_cmd != 0xC000 {
                     let next = cx.top(nx.id.unwrap_or(cur));
@@ -3016,27 +3458,40 @@ impl Ai {
                     // last shared sub-list): a compiler artefact kept on purpose
                     let mut stale = next[0];
                     let frame = cx.mf;
-                    let push = |s: &mut Self, e: Ent| -> bool {
+                    let push = |s: &mut Self, cx: &Cx, e: Ent, drop_last: &mut bool| -> bool {
                         if s.cand.len() >= 180 {
                             return false;
                         }
-                        if let Some(mv) = cx.rec(e.dest) {
+                        if let Some(mv) = take(s, cx, &e, drop_last) {
                             s.cand.push(Cand { mv, e, state: 0 });
                         }
                         true
                     };
+                    let rule = |s: &Self, cx: &mut Cx, e: &Ent| !ttt || cx.data.follow_ok(e.dest, cx.my_moveset, s.difficulty, cx.rng);
                     'all: for top in next.iter().take_while(|t| t.cmd != 0xC000) {
                         if top.cmd == 0xC00C {
                             for k in top.dest..top.dest + top.extra {
                                 let Some(e) = cx.shared(k) else { continue };
-                                if e.ws < 2 && frame <= e.we && cx.req_ok(&e) && self.link_cond(cx, &e, &e) && !push(self, e) {
+                                if e.ws < 2
+                                    && frame <= e.we
+                                    && cx.req_ok(&e)
+                                    && rule(self, cx, &e)
+                                    && (if ttt { self.cond_ok(cx, &e) } else { self.link_cond(cx, &e, &e) })
+                                    && !push(self, cx, e, &mut drop_last)
+                                {
                                     break 'all;
                                 }
                             }
                             if let Some(r) = cx.shared(top.dest + top.extra) {
                                 stale = r;
                             }
-                        } else if top.ws < 2 && frame <= top.we && cx.req_ok(top) && self.link_cond(cx, top, &stale) && !push(self, *top) {
+                        } else if top.ws < 2
+                            && frame <= top.we
+                            && cx.req_ok(top)
+                            && rule(self, cx, top)
+                            && (if ttt { self.cond_ok(cx, top) } else { self.link_cond(cx, top, &stale) })
+                            && !push(self, cx, *top, &mut drop_last)
+                        {
                             break 'all;
                         }
                     }
@@ -3109,12 +3564,50 @@ impl Ai {
     /// 0x80058A84: input one pool entry at random (on odd ticks counted from the start, where the first entry
     /// is twice as likely and the last never picked; on even ticks from the end). Returns its index or -1.
     fn pick(&mut self, cx: &mut Cx) -> i32 {
+        let idx = self.choose(cx);
+        if let Some(c) = usize::try_from(idx).ok().and_then(|i| self.cand.get(i)).copied() {
+            self.cmd_to_pad(cx, c.e.cmd, Some(c.mv));
+            self.picked(cx, c.mv);
+        }
+        idx
+    }
+
+    /// Tekken Tag's neutral picker 0x3854B0: a buffered entry (window from 1, its exec frame inside it, 0x384BF0)
+    /// with rand() < P74 is not input now but by step 0x15 at a frame drawn in its window, the output 0 meanwhile.
+    /// shortcut: 0x384BF0's last test (0x384C98) is not read; an entry it refuses would be delayed here.
+    fn pick_delayed(&mut self, cx: &mut Cx) -> i32 {
+        let idx = self.choose(cx);
+        let Some(c) = usize::try_from(idx).ok().and_then(|i| self.cand.get(i)).copied() else { return idx };
+        let (e, f) = (c.e, cx.mf);
+        let exec = e.extra as i32;
+        if e.ws == 1 && exec > 1 && exec < e.we && e.we != 0xFF && (cx.rand() & 0xFFF) < self.p.delay_input_prob {
+            let at = if exec < f {
+                cx.randint(e.we - f)
+            } else {
+                let half = (e.we - exec) / 2;
+                (exec - f + 1) + half + cx.randint(half)
+            };
+            self.delay = Some((e, at));
+            self.out = 0;
+            return idx;
+        }
+        self.cmd_to_pad(cx, e.cmd, Some(c.mv));
+        self.picked(cx, c.mv);
+        idx
+    }
+
+    /// The pool entry 0x80058A84 draws (on odd ticks counted from the start, where the first entry is twice as
+    /// likely and the last never picked; on even ticks from the end; Tekken Tag's 0x385318 counts from the start as
+    /// from the end); -1 none.
+    fn choose(&mut self, cx: &mut Cx) -> i32 {
         if self.npool <= 0 {
             return -1;
         }
         let mut k = cx.randint(self.npool);
         let n = self.cand.len() as i32;
-        let idx = if self.ticks & 1 == 0 {
+        // (Tekken Tag's 0x385318 counts from the start when the tick's parity is its side, S+0)
+        let from_end = if cx.ps2 { self.ticks & 1 != self.slot & 1 } else { self.ticks & 1 == 0 };
+        let idx = if from_end {
             let mut i = n - 1;
             loop {
                 if i < 0 {
@@ -3136,7 +3629,7 @@ impl Ai {
                 }
                 if self.cand[i as usize].state > 0 {
                     k -= 1;
-                    if k <= 0 {
+                    if k < i32::from(!cx.data.ttt) {
                         break i;
                     }
                 }
@@ -3146,13 +3639,15 @@ impl Ai {
         if idx < 0 || idx >= n {
             return -1;
         }
-        let c = self.cand[idx as usize];
-        self.cmd_to_pad(cx, c.e.cmd, Some(c.mv));
-        // 0x80058958: an attack restarts the cooldown and stops the movement
-        if c.mv.rec8 & 0x40_0000 != 0 {
+        idx
+    }
+
+    /// 0x80058958 (Tekken Tag's 0x385250): an attack restarts the cooldown and stops the movement.
+    fn picked(&mut self, cx: &mut Cx, mv: Rec) {
+        if mv.rec8 & 0x40_0000 != 0 {
             self.chain += 1;
         }
-        if c.mv.as_ != 0 {
+        if mv.as_ != 0 {
             let k = cx.lcg() & 3;
             self.cd = self.p.attack_cooldown_base + self.p.cooldown(k);
             self.cdash = -1;
@@ -3161,33 +3656,299 @@ impl Ai {
             }
             (self.run3a, self.walk38, self.mvcd40, self.hold48) = (0, 0, 0x28, -1);
         }
-        idx
+    }
+
+    /// Tekken Tag's list C executor (0x387600): the string's next part, one of the entries collected when the
+    /// starter came out, input in its window (the profile's P34 of 4096 a frame, else the direction held); one with
+    /// an attack only while his comes later, and only P32 of them. With none usable (or turned away), the list ends
+    /// and the string starters are left out (+0x144). Returns whether the frame is done.
+    fn string_followup(&mut self, cx: &mut Cx) -> bool {
+        let list = self.usable(cx, &self.list_c.clone());
+        let end = |s: &mut Self| {
+            (s.lc_c, s.nostart) = (0, true);
+            s.list_c.clear();
+            false
+        };
+        if list.is_empty() || self.turn >= 0x2000 {
+            return end(self);
+        }
+        if (cx.rand() & 0xFFF) >= self.p.followup_prob_a {
+            self.out = self.prev_out & 0xF000;
+            return true;
+        }
+        let e = list[cx.randint(list.len() as i32) as usize];
+        let rec = cx.rec(e.dest);
+        if let Some(r) = rec.filter(|r| r.as_ != 0) {
+            self.lc_c += 1;
+            if self.p.followup_count_a < self.lc_c || self.until < r.as_ {
+                return end(self);
+            }
+        }
+        self.strings += 1;
+        self.cmd_to_pad(cx, e.cmd, rec);
+        if let Some(r) = rec {
+            self.picked(cx, r);
+        }
+        true
+    }
+
+    /// Tekken Tag's bookkeeping beyond Tekken 3's (0x381D30, 0x3827AC): his last 20 attack moves, and whether a tag
+    /// is wanted (S+0x3E0) and my life is below my partner's (S+0x3E4), from the team's lives.
+    fn ttt_bookkeeping(&mut self, cx: &Cx) {
+        if cx.h.id != self.op_prev && cx.h.as_ != 0 {
+            if self.ring20.len() >= 20 {
+                self.ring20.pop_front();
+            }
+            self.ring20.push_back(cx.h.id);
+        }
+        self.op_prev = cx.h.id;
+        let Some((his, his_max)) = cx.partner else {
+            (self.tag_wanted, self.behind) = (false, false);
+            return;
+        };
+        let (mine, max) = (i64::from(cx.me.health), i64::from(cx.me.max_health));
+        let (his, his_max) = (i64::from(his), i64::from(his_max));
+        self.behind = mine < his;
+        self.tag_wanted =
+            self.run3a == 0 && ((mine * 2 < max && mine < his && his * 16 >= his_max * 11) || (mine * 3 < max && his * 2 >= his_max && mine < his) || (mine * 8 < max && his * 6 > his_max));
+    }
+
+    /// Tekken Tag's stun recovery (0x388DE0, section 21.4): P68 the 0x1E moves and attack now, P70 a tag out, P66
+    /// Tekken 3's 0x1C / 0x1D moves; else nothing. The candidates are built.
+    fn stun_tiers(&mut self, cx: &mut Cx) {
+        if !self.cand.is_empty() {
+            if (cx.rand() & 0xFFF) < self.p.stun_attack_prob && self.mark(|c| c.e.trans == 0x1E) > 0 {
+                (self.cd, self.now, self.now_n) = (-1, true, true);
+                self.pick(cx);
+                return;
+            }
+            if (cx.rand() & 0xFFF) < self.p.stun_tag_out_prob && self.mark(|c| Cx::is_tag(&c.e)) > 0 {
+                if self.pick(cx) >= 0 {
+                    self.stun_tag_outs += 1;
+                }
+                return;
+            }
+            if (cx.rand() & 0xFFF) < self.p.stun_recovery_prob && self.mark(|c| c.e.trans == 0x1C || c.e.trans == 0x1D) > 0 {
+                self.pick(cx);
+                return;
+            }
+        }
+        self.out = 0;
+    }
+
+    /// Tekken Tag's steps 0x17 (0x38AC40: the delayed low guard, a crouch guard when its countdown runs out) and 8
+    /// (0x388170: no "attack now" on his whiff; while a punish is timed, he is idle or his hit is under 30 frames
+    /// away, the guard after a reaction with P72, else holding when already safe). Returns whether the frame is done.
+    fn ttt_guards(&mut self, cx: &mut Cx) -> bool {
+        if self.low_guard >= 0 {
+            self.low_guard -= 1;
+            if self.low_guard < 0 {
+                self.out = if self.hmask == 0x217 { 0x8000 } else { 0xC000 };
+                return true;
+            }
+        }
+        let h = cx.h;
+        if !(self.pwait >= 0 || h.as_ == 0 || h.as_ - 30 < cx.hf) {
+            return false;
+        }
+        // (after a 0x1A / 0x1B point, +0x11A; 0x386470: none while he is not in front, +0x42, the movement reset
+        // before the draw)
+        if cx.ps2 && cx.me.recover_guard != 0 {
+            if cx.a.quadrant != 0 {
+                return false;
+            }
+            self.reset_mv();
+            if (cx.rand() & 0xFFF) >= self.p.guard_after_reaction_prob {
+                return false;
+            }
+            self.out = if matches!(self.hmask, 0x31F | 0x217 | 0x412) { 0x8000 } else { 0xC000 };
+            return true;
+        }
+        // (Force's and Ball's: after any hit in this move, OpenKumite's)
+        if !cx.ps2 && cx.me.struck_in_move && (cx.rand() & 0xFFF) < self.p.guard_after_reaction_prob {
+            self.out = match self.hmask {
+                0x31F | 0x217 => 0x8000,
+                0x412 => 0xC000,
+                _ => 0,
+            };
+            self.reset_mv();
+            return true;
+        }
+        if self.safe {
+            self.out = self.prev_out & 0xF000;
+            return true;
+        }
+        false
+    }
+
+    /// An entry a follow-up list may hold: no tag entry unless a tag is wanted.
+    fn listable(&self, cx: &Cx, e: &Ent) -> bool {
+        !cx.data.ttt || self.tag_wanted || !Cx::is_tag(e)
+    }
+
+    /// Tekken Tag's frame filter of the follow-up inputs (0x387600, 0x38A928): in its window, its gate, the per-alias
+    /// rule and its condition.
+    fn usable(&self, cx: &mut Cx, list: &[Ent]) -> Vec<Ent> {
+        let mut out = Vec::new();
+        for e in list {
+            if cx.in_window(e) && cx.req_ok(e) && cx.data.follow_ok(e.dest, cx.my_moveset, self.difficulty, cx.rng) && self.cond_ok(cx, e) {
+                out.push(*e);
+            }
+        }
+        out
+    }
+
+    /// Tekken Tag's 0x387518: an attack the follow-up lists leave out (1 in 32 never): near him inside his string,
+    /// far away, a move that neither hits the ground nor goes low against him lying, or turned away.
+    fn veto(&self, cx: &mut Cx, r: &Rec) -> bool {
+        if (cx.rand() & 0xFFF) < self.p.gate_always_zero || cx.rand() & 0x1F == 0 {
+            return false;
+        }
+        if (self.myzone < 2 && self.hseq >= 0) || self.myzone >= 4 {
+            return true;
+        }
+        if self.h4 & 4 != 0 && !cx.op_air && r.rec8 & 0x1_0000 == 0 && !matches!(r.low16(), 0x10F | 0x51F) {
+            return true;
+        }
+        self.turn > 0x3800
+    }
+
+    /// Tekken Tag's steps 0x14 (tag out), 14-16 (the follow-up executors C, B, D) and 0x15 (the delayed input), in
+    /// the chain's order. Returns whether the frame is done.
+    fn ttt_executors(&mut self, cx: &mut Cx) -> bool {
+        // 0x38A780: a wanted tag, through a tag entry (no throw at my zone 2 on, or when no throw would go) with P6E
+        if self.tag_wanted && !self.cand.is_empty() {
+            for c in &mut self.cand {
+                c.state = c.state.min(0);
+            }
+            self.npool = 0;
+            let no_throw = self.myzone >= 2 || self.h4 & 0x605 != 0 || cx.op_air || cx.op.unthrowable(cx.gd) || self.until < 10;
+            let n = self.mark(|c| Cx::is_tag(&c.e) && !(no_throw && c.mv.rec8 & 0x40_0000 != 0));
+            if n > 0 && (cx.rand() & 0xFFF) < self.p.tag_out_prob && self.pick(cx) >= 0 {
+                return true;
+            }
+        }
+        if self.lc_c > 0 && self.string_followup(cx) {
+            return true;
+        }
+        if self.lc_b > 0 && self.jump_followup(cx) {
+            return true;
+        }
+        if self.lc_d > 0 && self.attack_followup(cx) {
+            return true;
+        }
+        self.delayed_input(cx)
+    }
+
+    /// Tekken Tag's list B executor (0x3879A0): a jump, hop or throw of the list, one at random; an attack only
+    /// while his hit comes later, up to P36 jumps and my attack limit, not vetoed. A jump keeps the list, another
+    /// keeps it with P38.
+    fn jump_followup(&mut self, cx: &mut Cx) -> bool {
+        let list = self.usable(cx, &self.list_b.clone());
+        let end = |s: &mut Self| {
+            (s.lc_b, s.nc_b) = (0, 0);
+            s.list_b.clear();
+        };
+        if list.is_empty() || self.turn >= 0x2000 {
+            end(self);
+            return false;
+        }
+        let e = list[cx.randint(list.len() as i32) as usize];
+        let Some(r) = cx.rec(e.dest) else {
+            end(self);
+            return false;
+        };
+        let jump = r.rec8 & 0x20_0000 != 0;
+        if jump {
+            self.lc_b += 1;
+        }
+        if r.as_ != 0 && (self.until < r.as_ || self.lc_b > self.p.consecutive_attack_limit_a || self.natk >= self.natk_max || self.veto(cx, &r)) {
+            self.out = self.prev_out & 0xF000;
+            end(self);
+            return true;
+        }
+        self.cmd_to_pad(cx, e.cmd, Some(r));
+        self.picked(cx, r);
+        self.followups += 1;
+        if !jump && (cx.rand() & 0xFFF) >= self.p.followup_prob_b {
+            end(self);
+        }
+        true
+    }
+
+    /// Tekken Tag's list D executor (0x387DA8): the string follow-ups of my attack. Each frame of their window with
+    /// P3C one of them, else the direction held and the frame done; an attack only while fewer than P3A moves of
+    /// the string went by, under my attack limit, before his hit and not vetoed.
+    fn attack_followup(&mut self, cx: &mut Cx) -> bool {
+        let list = self.usable(cx, &self.list_d.clone());
+        let end = |s: &mut Self| {
+            (s.lc_d, s.nc_d) = (0, 0);
+            s.list_d.clear();
+            false
+        };
+        if list.is_empty() || self.turn >= 0x2000 {
+            return end(self);
+        }
+        if (cx.rand() & 0xFFF) >= self.p.followup_prob_c {
+            self.out = self.prev_out & 0xF000;
+            return true;
+        }
+        let e = list[cx.randint(list.len() as i32) as usize];
+        let Some(r) = cx.rec(e.dest) else { return end(self) };
+        if r.as_ != 0 && (self.lc_d >= self.p.consecutive_attack_limit_b || self.natk >= self.natk_max || self.until < r.as_ || self.veto(cx, &r)) {
+            return end(self);
+        }
+        self.cmd_to_pad(cx, e.cmd, Some(r));
+        self.picked(cx, r);
+        self.strings += 1;
+        true
+    }
+
+    /// Tekken Tag's step 0x15 (0x38A928): the entry the neutral picker held back, input once my frame reaches the
+    /// one drawn, while it passes the follow-ups' frame filter, I face him and his hit does not come first.
+    fn delayed_input(&mut self, cx: &mut Cx) -> bool {
+        let Some((e, at)) = self.delay else { return false };
+        let r = cx.rec(e.dest);
+        let ok = !self.usable(cx, &[e]).is_empty() && self.turn < 0x2000 && r.is_none_or(|r| r.as_ == 0 || self.until >= r.as_);
+        if !ok {
+            self.delay = None;
+            return false;
+        }
+        if cx.mf < at {
+            return true;
+        }
+        self.cmd_to_pad(cx, e.cmd, r);
+        if let Some(r) = r {
+            self.picked(cx, r);
+        }
+        self.delay = None;
+        self.delayed += 1;
+        true
     }
 
     /// 0x800618C0: the output for a command: a single-frame command now (every listed button), a motion input
     /// played a word a frame. Anything else writes nothing.
     fn cmd_to_pad(&mut self, cx: &Cx, cmd: u32, rec: Option<Rec>) {
         let cmd = cmd & 0xFFFF;
-        if cmd & 0xC000 == 0 {
+        // (Tekken 3's plain commands are below 0x4000; Tekken Tag's 0x381278 adds the tag button, pad 0x4, for bit 14)
+        if cmd & 0x8000 == 0 {
             let dir = (1..=9).rev().find(|&n| cmd & (1 << (4 + n)) != 0).unwrap_or(0);
-            self.out = (0..4).filter(|b| cmd & (1 << b) != 0).fold(DIRPAD[dir], |p, b| p | BTN[b]);
+            let tag = if cmd & crate::input::TAG_COMMAND != 0 { 4 } else { 0 };
+            self.out = (0..4).filter(|b| cmd & (1 << b) != 0).fold(DIRPAD[dir] | tag, |p, b| p | BTN[b]);
             self.last_rec = rec;
             return;
         }
-        if cmd & 0xC000 != 0xC000 {
-            return;
-        }
-        // 0x8002CD7C: the dash records, the motion input tables
+        // 0x8002CD7C: the dash records, the motion input tables (Tekken 3's 0xC00E..0xC04C, 0xC7FF..0xC827; Tekken
+        // Tag's from 0x8006)
         let steps: Vec<u16> = match cmd {
             0xC001 | 0xC002 => match cx.data.dash_records.iter().find(|r| r.0 == cmd) {
                 Some(r) => r.1.clone(),
                 None => return,
             },
-            0xC00E..=0xC04C | 0xC7FF..=0xC827 => match cx.gd.shared.sequences.entries.iter().find(|s| s.cmd == cmd) {
+            _ => match cx.gd.shared.sequences.entries.iter().find(|s| s.cmd == cmd) {
                 Some(s) => s.steps.iter().map(|st| st.raw as u16).collect(),
                 None => return,
             },
-            _ => return,
         };
         self.seq = steps.iter().skip(1).copied().take_while(|&w| w != 0).collect();
         self.out = steps.first().map_or(0, |&w| word_to_pad(w));
@@ -3270,14 +4031,17 @@ impl Ai {
 
     // ---------------------------------------------------------------- pools (5.6)
 
-    /// 0x800572A4: dashes, hops and in-range attacks (no throws, no jumps).
+    /// 0x800572A4: dashes, hops and in-range attacks (no throws, no jumps). Tekken Tag's 0x383F10 takes a hop or a
+    /// tag entry only as an attack, a tag entry while a tag is wanted as any attack.
     fn pool_general(&mut self, cx: &Cx) -> i32 {
         let zm = cx.data.zm[self.myzone as usize];
+        let (ttt, wanted) = (cx.ps2, self.tag_wanted);
         self.mark(|c| {
             let m = &c.mv;
             let iz = m.range_class() & zm != 0;
-            (m.js == 0 || m.rec4 & 0x8_0000 != 0 || m.rec8 & 0x20_0000 != 0)
-                && (c.e.cmd == 0xC001 || m.rec4 & 0x8_0000 != 0 || (m.as_ != 0 && m.rec8 & 0x40_0000 == 0 && m.rec4 & 0x2_0000 == 0 && (iz || m.rec4 & 0x1_0000 != 0)))
+            let attack = m.as_ != 0 && m.rec8 & 0x40_0000 == 0 && m.rec4 & 0x2_0000 == 0 && (iz || m.rec4 & 0x1_0000 != 0);
+            let tag = ttt && Cx::is_tag(&c.e);
+            (m.js == 0 || m.rec4 & 0x8_0000 != 0 || m.rec8 & 0x20_0000 != 0) && (c.e.cmd == 0xC001 || (m.rec4 & 0x8_0000 != 0 && !tag) || if tag && wanted { m.as_ != 0 } else { attack })
         })
     }
 
@@ -3299,9 +4063,11 @@ impl Ai {
     /// 0x80057538: fast pokes (active before frame 14).
     fn pool_fast_poke(&mut self, cx: &Cx) -> i32 {
         let zm = cx.data.zm[self.myzone as usize];
+        // (Tekken Tag's 0x384130: active before frame 12)
+        let fast = if cx.data.ttt { 12 } else { 14 };
         self.mark(|c| {
             let m = &c.mv;
-            m.w14 > 0 && m.as_ != 0 && m.js == 0 && m.rec8 & 0x40_0000 == 0 && m.as_ < 14 && m.rec4 & 0x2_0000 == 0 && (m.range_class() & zm != 0 || m.rec4 & 0x1_0000 != 0)
+            m.w14 > 0 && m.as_ != 0 && m.js == 0 && m.rec8 & 0x40_0000 == 0 && m.as_ < fast && m.rec4 & 0x2_0000 == 0 && (m.range_class() & zm != 0 || m.rec4 & 0x1_0000 != 0)
         })
     }
 
@@ -3417,6 +4183,10 @@ impl Ai {
         if self.dist > 0xB86 {
             return 0;
         }
+        // Tekken Tag's 0x384D78: a low (or 1 in 0x4000 a 0x31F mid) from his zone 1-2 arms the delayed low guard
+        if cx.data.ttt && self.low_guard < 0 && self.inc && self.hiszone < 3 && (self.hmask == 0x10F || (self.hmask == 0x31F && cx.randint(0x3FFF) == 0)) {
+            self.low_guard = if self.until > 4 { 4 + cx.randint(self.until - 4) } else { cx.randint(4) };
+        }
         let back = |c: &Cand| c.e.cmd == 0xC002;
         let crouch = |c: &Cand| c.mv.rec4 & 1 == 1 && c.mv.as_ == 0;
         if self.hthrow {
@@ -3485,6 +4255,21 @@ impl Ai {
                 }
             }
             Handler::FireDodge => self.fire_dodge(cx, f),
+            Handler::PokeOrCrouch => {
+                if !f.is("attack", cx.op.alias) || self.atk || cx.me_air || cx.a.opp_quadrant != 0 {
+                    return -1;
+                }
+                if (24..=25).contains(&cx.hf) && self.dist < 3000 {
+                    let seq = cx.data.poke.clone();
+                    self.play(&seq);
+                    return -2;
+                }
+                if self.dist < 4000 {
+                    0xC000
+                } else {
+                    -1
+                }
+            }
             Handler::CloseIn => {
                 if !f.is("attack", cx.op.alias) {
                     return -1;
@@ -3505,7 +4290,9 @@ impl Ai {
 
     /// 0x800628C4
     fn back_off(&mut self, cx: &Cx, f: &Routine) -> i32 {
-        if f.is("attack", cx.op.alias) && self.hiszone < 3 {
+        // (Tekken Tag's 0x38B698: by my zone)
+        let zone = if cx.data.ttt { self.myzone } else { self.hiszone };
+        if f.is("attack", cx.op.alias) && zone < 3 {
             if cx.hf > 15 {
                 return 0x8000;
             }
@@ -3538,6 +4325,7 @@ impl Ai {
             let k = ((cx.rand() & 0xFFF) % 3) as usize;
             if let Some(seq) = cx.data.throws_stand.get(k).cloned() {
                 self.play(&seq);
+                self.canned += 1;
             }
             self.lc_b = 1;
             return -2;
@@ -3546,6 +4334,7 @@ impl Ai {
             let k = (cx.rand() & 1) as usize;
             if let Some(seq) = cx.data.throws_crouch.get(k).cloned() {
                 self.play(&seq);
+                self.canned += 1;
             }
             return -2;
         }
@@ -3555,6 +4344,7 @@ impl Ai {
         let k = (cx.rand() & 1) as usize;
         if let Some(seq) = cx.data.throws_down.get(k).cloned() {
             self.play(&seq);
+            self.canned += 1;
         }
         -2
     }
@@ -3829,7 +4619,7 @@ mod tests {
 
     struct NoAnims;
     impl Animations for NoAnims {
-        fn root(&self, _: &str, _: u32, _: bool) -> Option<Vec3> {
+        fn root(&self, _: &str, _: u32, _: bool, _: bool) -> Option<Vec3> {
             None
         }
     }
@@ -3869,12 +4659,12 @@ mod tests {
 
     /// P2's pad from its CPU.
     fn think(ai: &mut Ai, data: &AiData, rng: &mut AiRng, f: &Fight) -> Pad {
-        let s = Sight { gd: &f.data, me: &f.fighters[1], op: &f.fighters[0], facing_right: f.facing_right(1), opp_chest: 1425.0, ball: None, force: None };
+        let s = Sight { gd: &f.data, me: &f.fighters[1], op: &f.fighters[0], facing_right: f.facing_right(1), opp_chest: 1425.0, ball: None, force: None, melee: false, partner: None };
         ai.think(data, rng, &s)
     }
 
     fn rng(seed: u32) -> AiRng {
-        AiRng { lcg: seed.wrapping_mul(0x9E37_79B9), rand: seed }
+        AiRng { lcg: seed.wrapping_mul(0x9E37_79B9), rand: seed, low: false }
     }
 
     #[test]
@@ -4031,5 +4821,54 @@ mod tests {
         assert!(guards >= 10, "guarded {guards} of 30");
         assert!(blocking >= 5, "standing guard in {blocking} of 30");
         assert!(counters >= 3, "countered {counters} of 30");
+    }
+
+    /// The move set files the models play (index.json), each once.
+    fn playable_sets(g: &std::path::Path) -> Vec<String> {
+        let index: serde_json::Value = crate::data::load(&g.join("movesets/index.json")).unwrap();
+        let mut files: Vec<String> = index["models"].as_array().into_iter().flatten().filter_map(|m| m["moveset_file"].as_str().map(str::to_string)).collect();
+        files.sort();
+        files.dedup();
+        files
+    }
+
+    #[test]
+    fn in_the_tag_brawl_a_cpu_with_its_back_to_him_turns_round() {
+        // the target straight behind, out of reach (where the game's routine turns forward, which in some move
+        // sets is no turn), the other one idle: in every move set the CPU on its feet faces him within a second and
+        // a half
+        let Some(g) = gamedata() else { return };
+        let gd = Arc::new(GameData::load(&g).unwrap());
+        let data = AiData::load(&g.join("ai.json")).unwrap();
+        let (mut stuck, mut tried) = (Vec::new(), 0);
+        let sets = playable_sets(&g);
+        for file in &sets {
+            let ms = Arc::new(crate::data::load::<Moveset>(&g.join("movesets").join(file)).unwrap());
+            let mut f = Fight::new(gd.clone(), ms.clone(), ms);
+            f.fighters[0].position.x = -1250.0;
+            f.fighters[1].position.x = 1250.0;
+            for _ in 0..60 {
+                step(&mut f, [Pad::default(); 2]);
+            }
+            // (a set whose fighter lies about at rest has no back to turn)
+            if f.fighters[1].posture(&f.data) & crate::posture::LYING != 0 {
+                continue;
+            }
+            tried += 1;
+            let yaw = f.fighters[1].yaw + std::f32::consts::PI;
+            (f.fighters[1].yaw, f.fighters[1].root_yaw) = (yaw, yaw);
+            let (mut ai, mut r) = (Ai::new(2, 9, 1), rng(1));
+            let turned = (0..90).any(|_| {
+                let s = Sight { gd: &f.data, me: &f.fighters[1], op: &f.fighters[0], facing_right: f.facing_right(1), opp_chest: 1425.0, ball: None, force: None, melee: true, partner: None };
+                let pad = ai.think(&data, &mut r, &s);
+                step(&mut f, [Pad::default(), pad]);
+                f.fighters[1].angles().turn < 0x2000
+            });
+            if !turned {
+                stuck.push(file.as_str());
+            }
+        }
+        assert!(tried > sets.len() / 2, "{tried} of {} move sets on their feet", sets.len());
+        assert!(stuck.is_empty(), "back turned for good: {stuck:?} of {tried} move sets");
     }
 }

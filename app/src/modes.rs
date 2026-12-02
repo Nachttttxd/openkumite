@@ -113,7 +113,8 @@ impl ModeData {
                 let r = &m["rules"][k];
                 (u(&r["rounds_to_win"]).max(1), r["round_frames"].as_u64().map(|f| f as u32), u(&r["max_health"]).max(1) as i32)
             }),
-            rounds_to_win: u(&m["rules"]["default_rounds_to_win"]).max(1),
+            // (a game without the table, Tekken Tag: two, as Tekken 3's)
+            rounds_to_win: m["rules"]["default_rounds_to_win"].as_u64().map_or(2, |r| r.max(1) as u32),
         }
     }
 
@@ -300,11 +301,16 @@ impl Run {
                 if cands.is_empty() {
                     cands = first.into_iter().filter(|c| roster.by_id(*c).is_some()).collect();
                 }
-                let least = cands.iter().map(|&c| s.beaten.get(c).copied().unwrap_or(0)).min().unwrap_or(0);
+                // fewest beaten first, ties by id (0x8004CD80's insertion sort), then those within the spread
+                cands.sort_by_key(|&c| s.beaten.get(c).copied().unwrap_or(0));
+                let least = cands.first().map_or(0, |&c| s.beaten.get(c).copied().unwrap_or(0));
                 let spread = if s.total() >= 20 { 4 } else { 0 };
                 cands.retain(|&c| s.beaten.get(c).copied().unwrap_or(0) <= least + spread);
+                // the draw: 0x8004CE54's x * 5 + 1 (0x8009F2A8) modulo the count; the PS1 also steps it while its
+                // main loop waits for the vsync (0x80029720, ~2000-3000 times a frame), so only its picks match
+                *seed = seed.wrapping_mul(5).wrapping_add(1);
                 // (no candidate in the pools: the roster's first, not a panic)
-                let id = cands.get(rand(seed) as usize % cands.len().max(1)).copied().unwrap_or_else(|| roster.characters.first().map_or(0, |c| c.id));
+                let id = cands.get((*seed % cands.len().max(1) as u32) as usize).copied().unwrap_or_else(|| roster.characters.first().map_or(0, |c| c.id));
                 let costume = (frame & 1) as usize;
                 s.recent.push(id);
                 if s.recent.len() > 4 {
@@ -388,7 +394,7 @@ impl Run {
                     s.rank = records.survival_rank(s.total());
                     // the human winner's health carries over, more for a quicker win (0x80051898)
                     let index = (frames / 300).min(7) as usize;
-                    self.start_health[0] = (health[0] > 0).then(|| ModeData::carry(&data.carry_survival, index, health[0], max[0] * kumite_sim::ONE));
+                    self.start_health[0] = (health[0] > 0).then(|| ModeData::carry(&data.carry_survival, index, health[0], max[0]));
                     return Next::Fight;
                 }
                 let id = roster.characters[s.player.0].id;
@@ -406,8 +412,8 @@ impl Run {
                 self.start_health = [None; 2];
                 if let Some(w) = winner {
                     // the winner keeps its health plus the team bonus: the less left, the more back (0x80051850)
-                    let index = ((health[w].max(0) as i64 * 8 / (max[w].max(1) as i64 * kumite_sim::ONE as i64)) as usize).min(7);
-                    self.start_health[w] = (health[w] > 0).then(|| ModeData::carry(&data.carry_team, index, health[w], max[w] * kumite_sim::ONE));
+                    let index = ((health[w].max(0) as i64 * 8 / max[w].max(kumite_sim::ONE) as i64) as usize).min(7);
+                    self.start_health[w] = (health[w] > 0).then(|| ModeData::carry(&data.carry_team, index, health[w], max[w]));
                 }
                 for &l in &losers {
                     t.teams[l].current += 1;
@@ -524,11 +530,19 @@ impl Results {
                 _ => ResultEvent::Banner,
             };
         }
-        let limit = if matches!(self.kind, ResultKind::Team { .. }) { 1800 } else { RESULT_FRAMES };
+        // Team Battle counts its 1800 from the banner's end (0x800EF4AC sub-state 6), the others from the start
+        let limit = if matches!(self.kind, ResultKind::Team { .. }) { end + 1800 } else { RESULT_FRAMES };
         if self.frame >= limit {
             self.leaving = true;
         }
         ResultEvent::None
+    }
+
+    /// Team Battle's banner: how far left of its place its text is, None before the last step. It slides in from the
+    /// left, a screen's width over the 30 frames from the last step, the box drawn at their end (PS1 t3sim52).
+    fn banner_slide(&self) -> Option<f32> {
+        let last = 32 + self.step_frames() * self.steps();
+        (self.step >= self.steps() && self.frame >= last).then(|| (crate::art::SCREEN_W as u32 * (last + 30).saturating_sub(self.frame) / 30) as f32)
     }
 
     fn done_counting(&self) -> bool {
@@ -537,6 +551,21 @@ impl Results {
 
     pub fn draw(&self, painter: &egui::Painter, v: &View, art: &Art, roster: &Roster) {
         Art::shade(painter, v, crate::art::FULL, [Color32::BLACK; 4]);
+        // Survival's and Team Battle's backdrop (0x800F12DC): the select screen's quads in 0xA0C000 / 0x1830F0, its
+        // banner and letters at 0x60
+        let backdrop = match self.kind {
+            ResultKind::Survival { .. } => Some(Color32::from_rgb(0, 192, 160)),
+            ResultKind::Team { .. } => Some(Color32::from_rgb(240, 48, 24)),
+            ResultKind::TimeAttack { .. } => None,
+        };
+        if let Some(c) = backdrop {
+            roster.grid.bands(painter, v, c);
+            roster.grid.scroll(painter, v, art, self.frame, Color32::from_gray(0xC0));
+        }
+        // Time Attack's backdrop: record 302's full-screen picture
+        if let (ResultKind::TimeAttack { .. }, Some((tex, _))) = (&self.kind, art.pic("r302/000_full.png")) {
+            Art::image(painter, v, &tex, 0.0, 0.0, crate::art::SCREEN_W, crate::art::SCREEN_H, Color32::WHITE);
+        }
         match &self.kind {
             ResultKind::TimeAttack { run, total, new_record } => self.draw_ta(painter, v, art, roster, run, *total, *new_record),
             ResultKind::Survival { run, ranked, tally } => self.draw_survival(painter, v, art, roster, run, *ranked, tally),
@@ -572,14 +601,14 @@ impl Results {
         let ([bx0, bx1], [by0, by1]) = ([n(&b["x"][0]), n(&b["x"][1])], [n(&b["y"][0]), n(&b["y"][1])]);
         for (k, split) in run.splits.iter().enumerate().take(self.step as usize + 1).take(10) {
             let (Some(&x), Some(&y)) = (xs.get(k), ys.get(k)) else { continue };
-            // the row's box: an additive grey gradient to black (the colour halved: its semi-transparency)
-            let grey = crate::art::additive(Color32::from_gray((u(&b["rgb"][0]) / 2) as u8));
-            let black = crate::art::additive(Color32::BLACK);
-            Art::shade(painter, v, [x + bx0, y + by0, bx1 - bx0, by1 - by0], [grey, black, grey, black]);
+            // the row's box: a subtractive grey gradient to black (PS1: the backdrop less 222 at its left, nothing at
+            // its right)
+            let dark = Color32::from_black_alpha(u(&b["rgb"][0]) as u8);
+            Art::shade(painter, v, [x + bx0, y + by0, bx1 - bx0, by1 - by0], [dark, Color32::TRANSPARENT, dark, Color32::TRANSPARENT]);
             let text = if k + 1 < 10 { fmt[0].replace("%1x", &format!("{:x}", k + 1)) } else { fmt[1].replace("%2d", &format!("{:2}", k + 1)) };
             Text { text, ..label.clone() }.draw_args(painter, v, art, [x, y], &[]);
-            // the opponent's face at half size (0x800F0CFC)
-            face_sized(painter, v, art, roster, split.opponent, x + f[0], y + f[1], 0, 0.5);
+            // the opponent's face at half size (0x800F0CFC), slashed once its row is done (flags 0x40, 0x800EFD24)
+            face_sized(painter, v, art, roster, split.opponent, x + f[0], y + f[1], if (k as u32) < self.step { 0x40 } else { 0 }, 0.5);
             // the time counts up over the row's 16 frames
             let shown = if (k as u32) < self.step { split.frames } else { split.frames * ((self.frame.saturating_sub(32 + per * k as u32)).min(16)) / 16 };
             Self::time(art, painter, v, row, shown, [x, y]);
@@ -589,7 +618,7 @@ impl Results {
             // (the big font has no '"': the marks are three ')
             Self::time(art, painter, v, &d["total"], total, [0.0, 0.0]);
             let id = roster.characters[run.player.0].id;
-            face(painter, v, art, roster, id, n(&d["total"]["face"][0]), n(&d["total"]["face"][1]), 0);
+            framed_face(painter, v, art, roster, id, n(&d["total"]["face"][0]), n(&d["total"]["face"][1]), 0);
             if new_record {
                 let t = Text::from(&d["new_record"]);
                 let colours: Vec<u32> = d["new_record"]["colours"].as_array().into_iter().flatten().map(u).collect();
@@ -612,7 +641,7 @@ impl Results {
         let fc = &l["face"];
         for (&(id, count), p) in tally.iter().zip(&places) {
             let (x, y) = (n(&p[0]), n(&p[1]));
-            face(painter, v, art, roster, id, x + n(&fc["dx"]), y + n(&fc["dy"]), u(&fc["flags"]));
+            framed_face(painter, v, art, roster, id, x + n(&fc["dx"]), y + n(&fc["dy"]), u(&fc["flags"]));
             let shown = count.min(left);
             left -= shown;
             let c = colours.get(((shown / 100) & 3) as usize).copied().unwrap_or(6);
@@ -652,6 +681,15 @@ impl Results {
         let (max_rows, columns) = (u(&mb["rows"]) as usize, (u(&lg["columns"]) as usize).max(1));
         // (the log moves down by the rows it does not use: (n0 + n1 + 1) / columns of them, 0x800EE40C)
         let dy = n(&mb["row_dy"]) * (max_rows - ((n0 + n1 + 1) / columns).min(max_rows)) as f32;
+        // the headers' bars (0x800EDAE0): two additive gradients each, P1's red to black, P2's black to orange
+        for (k, [x0, x1, x2, y0, y1], [c0, c1, c2]) in
+            [(0, [16.0, 108.0, 168.0, 84.0, 98.0], [(255, 0, 0), (255, 0, 0), (0, 0, 0)]), (1, [200.0, 256.0, 352.0, 268.0, 282.0], [(0, 0, 0), (255, 192, 0), (255, 192, 0)])]
+        {
+            let [c0, c1, c2] = [c0, c1, c2].map(|(r, g, b)| crate::art::additive(Color32::from_rgb(r, g, b)));
+            let y = y0 + if k == 1 { dy } else { 0.0 };
+            Art::shade(painter, v, [x0, y, x1 - x0, y1 - y0], [c0, c1, c0, c1]);
+            Art::shade(painter, v, [x1, y, x2 - x1, y1 - y0], [c1, c2, c1, c2]);
+        }
         let header = |k: usize| if run.teams[k].human { s(&d["players"][k]) } else { "CPU".to_string() };
         art.text(painter, v, 1, 6, n(&hd["x"][0]), n(&hd["y"][0]), &header(0), Color32::WHITE);
         let h1 = header(1);
@@ -668,15 +706,77 @@ impl Results {
                 }
             }
         }
+        // (0x800EE074: 8 slots, the beaten greyed, the one fighting framed red (P1) or yellow (P2), the empty ones grey
+        // boxes)
         for (k, (team, down)) in run.teams.iter().zip(down).enumerate() {
             let y = if k == 0 { n(&mb["y"][0]) } else { n(&mb["y"][1]) + dy };
-            for (m, &(idx, _)) in team.members.iter().enumerate() {
+            for m in 0..8 {
+                let x = n(&mb["x"]) + n(&mb["dx"]) * m as f32;
+                let Some(&(idx, _)) = team.members.get(m) else {
+                    Art::shade(painter, v, [x, y, 36.0, 64.0], [Color32::from_gray(48); 4]);
+                    let (top, bottom) = (Color32::BLACK, Color32::from_gray(12));
+                    Art::shade(painter, v, [x + 1.0, y + 2.0, 34.0, 60.0], [top, top, bottom, bottom]);
+                    continue;
+                };
                 let id = roster.characters.get(idx).map_or(0, |c| c.id);
-                face(painter, v, art, roster, id, n(&mb["x"]) + n(&mb["dx"]) * m as f32, y, if m < down { 0x60 } else { 0 });
+                let flags = match m.cmp(&down) {
+                    std::cmp::Ordering::Less => 0x60,
+                    std::cmp::Ordering::Equal => 2 - k as u32,
+                    std::cmp::Ordering::Greater => 0,
+                };
+                framed_face(painter, v, art, roster, id, x, y, flags);
             }
         }
         // the log: "n.  VS" row by row in its columns (0x800EE250), with the two members who fought at half size, the
         // loser greyed
+        // (its box, 0x800EE688: black, the lower half a gradient to the winner's colour; the matches to come as dim
+        // rows, and the lines between the members who fought, 0x800EEAB8: the one shown next drawn over 8 frames)
+        let colour = |r: &Option<usize>| match r {
+            Some(0) => Color32::from_rgb(255, 0, 0),
+            Some(_) => Color32::from_rgb(255, 192, 0),
+            None => Color32::from_gray(192),
+        };
+        for i in 0..(n0 + n1).saturating_sub(1) {
+            let (c, row) = (i % columns, i / columns);
+            let (x, y) = (n(&lg["dx"]) * c as f32 + n(&lg["x"]) - 4.0, n(&lg["y"]) + n(&lg["dy"]) * row as f32 + dy);
+            Art::shade(painter, v, [x, y, 95.0, 29.0], [Color32::BLACK; 4]);
+            let low = run.log.get(i).filter(|_| (i as u32) < self.step).map_or(Color32::from_gray(64), colour);
+            Art::shade(painter, v, [x, y + 15.0, 95.0, 14.0], [Color32::BLACK, Color32::BLACK, low, low]);
+            if i as u32 >= self.step {
+                for fx in [31.0, 71.0] {
+                    Art::shade(painter, v, [x + fx, y, 16.0, 29.0], [Color32::from_gray(16); 4]);
+                }
+                art.text(painter, v, 0, 0x1A, x + 4.0, y + n(&lg["text_dy"]), &format!("{:2}.  VS", i + 1), Color32::WHITE);
+            }
+        }
+        let mut at = [0usize; 2];
+        for (i, r) in run.log.iter().enumerate().take(self.step as usize + 1) {
+            let grow = if (i as u32) < self.step { 8 } else { self.frame.saturating_sub(32 + self.step_frames() * self.step).min(8) };
+            let (x0, x1) = (57.0 + 36.0 * at[0] as f32, 57.0 + 36.0 * at[1] as f32);
+            let (top, bottom) = (164.0, n(&mb["y"][1]) + dy);
+            let part = |a: f32, b: f32| a + (b - a) * grow as f32 / 8.0;
+            // (P1's win grows down from its member, P2's up, a draw from the middle)
+            let [ax, ay, bx, by] = match r {
+                Some(0) => [x0, top, part(x0, x1), part(top, bottom)],
+                Some(_) => [part(x1, x0), part(bottom, top), x1, bottom],
+                None => {
+                    let (mx, my) = ((x0 + x1) / 2.0, (top + bottom) / 2.0);
+                    [part(mx, x0), part(my, top), part(mx, x1), part(my, bottom)]
+                }
+            };
+            if grow > 0 {
+                let mut line = egui::Mesh::default();
+                for (px, py) in [(ax, ay), (ax + 3.0, ay), (bx, by), (bx + 3.0, by)] {
+                    line.colored_vertex(v.pos(px, py), colour(r));
+                }
+                line.indices.extend([0, 1, 2, 1, 3, 2]);
+                painter.add(egui::Shape::mesh(line));
+            }
+            match r {
+                Some(w) => at[1 - w] += 1,
+                None => at = [at[0] + 1, at[1] + 1],
+            }
+        }
         let mut at = [0usize; 2];
         for (i, r) in run.log.iter().enumerate().take(self.step as usize) {
             let (c, row) = (i % columns, i / columns);
@@ -697,7 +797,7 @@ impl Results {
                 None => at = [at[0] + 1, at[1] + 1],
             }
         }
-        if self.done_counting() {
+        if let Some(slide) = self.banner_slide() {
             let left = [n0.saturating_sub(down[0]), n1.saturating_sub(down[1])];
             let both = run.teams[0].human && run.teams[1].human;
             let b = &d["banners"];
@@ -712,7 +812,17 @@ impl Results {
                 (s(&b["lose"][0]), u(&b["lose"][1]))
             };
             let y = n(&bn["y"]) + n(&bn["dy"]) * (max_rows - ((n0 + n1 + 1) / 3).min(max_rows)) as f32;
-            art.text(painter, v, 2, colour, crate::art::CENTRE - art.text_w(2, &text) / 2.0, y, &text, Color32::WHITE);
+            // (its half-transparent box, 0x800EDFD8, in the winner's colour)
+            let (w, x) = (art.text_w(2, &text), crate::art::CENTRE - art.text_w(2, &text) / 2.0);
+            let box_colour = match left[0].cmp(&left[1]) {
+                std::cmp::Ordering::Equal => (192, 192, 192),
+                std::cmp::Ordering::Greater => (255, 0, 0),
+                std::cmp::Ordering::Less => (255, 192, 0),
+            };
+            if self.done_counting() {
+                Art::shade(painter, v, [x - 8.0, y - 2.0, w + 16.0, 46.0], [Color32::from_rgba_unmultiplied(box_colour.0, box_colour.1, box_colour.2, 128); 4]);
+            }
+            art.text(painter, v, 2, colour, x - slide, y, &text, Color32::WHITE);
         }
     }
 }
@@ -722,6 +832,14 @@ impl Results {
 #[allow(clippy::too_many_arguments)]
 pub fn face(painter: &egui::Painter, v: &View, art: &Art, roster: &Roster, id: usize, x: f32, y: f32, flags: u32) {
     face_sized(painter, v, art, roster, id, x, y, flags, 1.0);
+}
+
+/// [`face`] in its frame, as 0x8004B928 draws one without flags bit 8: the cell frame's lines in set `flags & 3`, the
+/// face 2, 3 in (0x8004BA58).
+#[allow(clippy::too_many_arguments)]
+fn framed_face(painter: &egui::Painter, v: &View, art: &Art, roster: &Roster, id: usize, x: f32, y: f32, flags: u32) {
+    roster.grid.frame_lines(painter, v, x, y, (flags & 3) as usize, 0x80, None);
+    face(painter, v, art, roster, id, x + 2.0, y + 3.0, flags);
 }
 
 /// [`face`] drawn at `scale`.
@@ -744,9 +862,9 @@ pub fn face_sized(painter: &egui::Painter, v: &View, art: &Art, roster: &Roster,
         }
     };
     // an extra fighter: its own face picture (greyed when beaten), slashed as the others
-    if let Some(t) = art.extra_face_tex(roster, id) {
-        let tint = if flags & 0x20 != 0 { Color32::from_gray(0x60) } else { Color32::WHITE };
-        Art::image(painter, v, &t, x, y, w * scale, hh * scale, tint);
+    let grey = (flags & 0x20 != 0).then(|| art.extra_face_grey(roster, id, roster.ui.grey_clut)).flatten();
+    if let Some(t) = grey.or_else(|| art.extra_face_tex(roster, id)) {
+        Art::image(painter, v, &t, x, y, w * scale, hh * scale, Color32::WHITE);
         slash();
         return;
     }
@@ -818,6 +936,52 @@ pub fn draw_team_vs(painter: &egui::Painter, v: &View, art: &Art, roster: &Roste
 mod tests {
     use super::*;
 
+    /// PS1 t3sim52 (TEAM BATTLE RESULTS, 1 v 1, YOU LOSE!; its frames 3092 on are ours from 0): the one log row's
+    /// step at frame 43, the text's right edge at x 6 at 51 (3143), at its place (275) with the box at 73 (3165).
+    #[test]
+    fn the_team_banner_slides_in_as_on_the_ps1() {
+        let run = TeamBattle { teams: [Team::default(), Team::default()], fight: 1, log: vec![Some(1)], incoming: 1, difficulty: 0, just_lost: None };
+        let mut r = Results { kind: ResultKind::Team { run }, frame: 0, step: 0, fade: 0, leaving: false, data: Value::Null };
+        let mut at = std::collections::BTreeMap::new();
+        for _ in 0..80 {
+            r.tick();
+            at.insert(r.frame, (r.banner_slide().map(|s| (275.0 - s).round() as i32), r.done_counting()));
+        }
+        assert_eq!(at[&42], (None, false));
+        assert_eq!(at[&43], (Some(-93), false));
+        assert_eq!(at[&51], (Some(6), false));
+        assert_eq!(at[&72], (Some(263), false));
+        assert_eq!(at[&73], (Some(275), true));
+    }
+
+    /// #385, PS1 issue385/ps1 (0x800EF4AC): START once faded in opens TEAM BATTLE SELECT on the next frame (state 8),
+    /// not the records; left alone, the fade starts 1800 frames after the banner, then the ranking (state 16).
+    #[test]
+    fn team_results_start_goes_back_to_team_select() {
+        let gd = crate::test_assets().join("gamedata");
+        if !kumite_fs::exists(&gd.join("screens.json")) {
+            return;
+        }
+        let roster = Roster::load(&gd);
+        let run = TeamBattle { teams: [Team::default(), Team::default()], fight: 1, log: vec![Some(1)], incoming: 1, difficulty: 0, just_lost: None };
+        let results = || Results { kind: ResultKind::Team { run: run.clone() }, frame: 0, step: 0, fade: 0, leaving: false, data: Value::Null };
+        let mut r = results();
+        while r.tick() != ResultEvent::Banner {}
+        let banner = r.frame;
+        while !r.leaving {
+            r.tick();
+        }
+        assert_eq!(r.frame, banner + 1800);
+        for (frames, grid) in [(10, false), (40, true)] {
+            let mut s = crate::menu::Screen::Results(Box::new(results()));
+            if let crate::menu::Screen::Results(r) = &mut s {
+                (0..frames).for_each(|_| _ = r.tick());
+            }
+            s.key(1, crate::menu::Key::Start, &roster, &mut 1);
+            assert_eq!(matches!(s, crate::menu::Screen::Grid(_)), grid, "START after {frames} frames");
+        }
+    }
+
     #[test]
     fn survival_brings_the_extra_fighters_after_seven_wins() {
         let gd = crate::test_assets().join("gamedata");
@@ -851,6 +1015,56 @@ mod tests {
         assert!(!mid.iter().any(|c| bosses.contains(c)), "not yet their bosses: {mid:?}");
         let late = met(30);
         assert!(late.iter().any(|c| bosses.contains(c)), "their bosses from 17: {late:?}");
+    }
+
+    #[test]
+    fn survival_carries_the_winners_health_as_on_the_ps1() {
+        let gd = crate::test_assets().join("gamedata");
+        if !kumite_fs::exists(&gd.join("screens.json")) {
+            return;
+        }
+        let roster = Roster::load(&gd);
+        let data = ModeData::load(&roster.screens);
+        let mut records = crate::save::Records::default();
+        let (mut run, mut seed) = (Run::survival((0, 0)), 1);
+        let max = 140 * kumite_sim::ONE;
+        // PS1 (t3sim45 surv3, Xiaoyu): health at the K.O. and fighting frames -> the next fight's health (16.16)
+        for (health, frames, next) in [(0x46_0000, 54, 0x83_4000), (0xA_4000, 555, 0x31_A000), (0x12_A000, 440, 0x3A_0000)] {
+            let setup = run.setup(&roster, &data, &mut seed, 0);
+            run.frames = frames;
+            assert!(matches!(run.after(&setup, Some(0), [health, 0], [max; 2], &data, &mut records, &roster), Next::Fight));
+            assert_eq!(run.start_health[0], Some(next));
+        }
+    }
+
+    #[test]
+    fn survival_picks_as_on_the_ps1() {
+        let gd = crate::test_assets().join("gamedata");
+        if !kumite_fs::exists(&gd.join("screens.json")) {
+            return;
+        }
+        let roster = Roster::load(&gd);
+        let data = ModeData::load(&roster.screens);
+        // PS1 (t3sim46 sv1, Xiaoyu from Eddy on): the beaten so far, the last opponents, 0x8004CE54's draw and the
+        // frame counter 0x800AE218 -> the opponent (id, costume)
+        let picks: [(&[usize], &[usize], u32, u32, (usize, usize)); 4] = [
+            (&[8], &[8], 0x50D0_8171, 0x7BB, (5, 1)),
+            (&[8, 5], &[8, 5], 0x32CF_C196, 0xC88, (7, 0)),
+            (&[8, 5, 7], &[8, 5, 7], 0x0573_D6E4, 0x117D, (3, 1)),
+            (&[8, 5, 7, 3], &[8, 5, 7, 3], 0x81D6_5037, 0x167F, (1, 1)),
+        ];
+        for (beaten, recent, draw, frame, want) in picks {
+            let mut run = Run::survival((0, 0));
+            if let Kind::Survival(s) = &mut run.kind {
+                s.wins = beaten.len() as u32;
+                beaten.iter().for_each(|&c| s.beaten[c] += 1);
+                s.recent = recent.to_vec();
+            }
+            // (the state before the draw: x * 5 + 1 undone)
+            let mut seed = draw.wrapping_sub(1).wrapping_mul(0xCCCC_CCCD);
+            let (idx, costume) = run.setup(&roster, &data, &mut seed, frame).players[1];
+            assert_eq!((roster.characters[idx].id, costume), want, "after {beaten:?}");
+        }
     }
 
     #[test]

@@ -10,6 +10,8 @@
 #   windows-amd64, windows-arm64  .exe with the C runtime linked in (.cargo/config.toml): only Windows' own DLLs
 #   macos-universal               OpenKumite.app (packaging/macos), arm64 + x86_64, macOS 11+
 #   web                           the browser build (web/build.sh): to serve from a site
+# Then the files go on the download CDN as well (cdn.yml: https://download.openkumiteengine.dev/TAG/), and a release (not a
+# pre-release) goes on GitHub Pages and Cloudflare (pages.yml): the sites are always the latest release.
 # Run by hand (Actions, release, Run workflow) on any branch, it builds all of it without publishing: the files are
 # the run's artifacts, named vX.Y.Z-dev.<commit>.
 name: release
@@ -193,7 +195,7 @@ jobs:
         run: |
           $d = "openkumite-$env:TAG-${{ matrix.name }}"
           New-Item -ItemType Directory $d | Out-Null
-          Copy-Item "target\${{ matrix.target }}\dist\openkumite.exe", "target\${{ matrix.target }}\dist\serve.exe", README.md, LICENSE-MIT,, THIRD_PARTY_NOTICES.md $d
+          Copy-Item "target\${{ matrix.target }}\dist\openkumite.exe", "target\${{ matrix.target }}\dist\serve.exe", README.md, LICENSE-MIT, THIRD_PARTY_NOTICES.md $d
           Compress-Archive $d "$d.zip"
       - uses: actions/upload-artifact@v7
         with:
@@ -202,7 +204,8 @@ jobs:
 
   macos:
     needs: version
-    runs-on: macos-latest
+    # (an Intel runner: it builds the arm64 half too; GitHub's Apple Silicon runners are often out of capacity)
+    runs-on: macos-15-intel
     env:
       TAG: ${{ needs.version.outputs.tag }}
       MACOSX_DEPLOYMENT_TARGET: "11.0"
@@ -251,7 +254,7 @@ jobs:
           mkdir -p target/tools/bin && ln -s "$(command -v wasm-bindgen)" target/tools/bin/wasm-bindgen
           sh web/build.sh
           d=openkumite-$TAG-web
-          mkdir -p "$d/pkg" "$d/fonts" && cp web/fonts/* "$d/fonts/" && cp web/index.html web/store_worker.js web/sw.js web/manifest.webmanifest web/preload.json README.md LICENSE-MIT THIRD_PARTY_NOTICES.md "$d/"
+          mkdir -p "$d/pkg" "$d/fonts" && cp web/fonts/* "$d/fonts/" && cp web/index.html web/store_worker.js web/convert_worker.js web/sw.js web/manifest.webmanifest web/preload.json README.md LICENSE-MIT THIRD_PARTY_NOTICES.md "$d/"
           cp web/pkg/* "$d/pkg/"
           zip -qr "$d.zip" "$d"
       - uses: actions/upload-artifact@v7
@@ -279,7 +282,8 @@ jobs:
         env:
           KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
-          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          # (the alias is no secret: as one, every "openkumite" in the logs came out masked)
+          ANDROID_KEY_ALIAS: openkumite
         run: |
           if [ -n "$KEYSTORE_BASE64" ]; then
             printf '%s' "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.jks"
@@ -290,17 +294,21 @@ jobs:
           fi
           ANDROID_NDK_HOME="$ANDROID_NDK_LATEST_HOME" sh packaging/android/build.sh
           rm -f "$RUNNER_TEMP/release.jks"
-          "$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 | sort -V | tail -1)/apksigner" verify --print-certs target/android/openkumite.apk | grep -i "signer #1 certificate DN"
+          "$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 | sort -V | tail -1)/apksigner" verify --print-certs target/android/openkumite.apk | grep -i "certificate DN"
           cp target/android/openkumite.apk "openkumite-$TAG-android-arm64.apk"
       - uses: actions/upload-artifact@v7
         with:
           name: android
           path: openkumite-*-android-arm64.apk
 
+  # the checks and the tests on Linux, Windows and macOS (ci.yml): pull requests test on Linux alone
+  tests:
+    uses: ./.github/workflows/ci.yml
+
   release:
     # (a tag only: a run by hand keeps its files as the run's artifacts)
     if: github.ref_type == 'tag'
-    needs: [version, linux, alpine, windows, macos, wasm, android]
+    needs: [version, tests, linux, alpine, windows, macos, wasm, android]
     env:
       TAG: ${{ needs.version.outputs.tag }}
     runs-on: ubuntu-latest
@@ -325,8 +333,10 @@ jobs:
           <!-- openkumite-downloads -->
           ## Downloads
 
-          OpenKumite plays the game data converted by [kumite_converter](https://github.com/openkumite/kumite_converter):
-          put its output in \`assets/\` next to the program, or run \`openkumite --assets DIR\` (the README has the rest).
+          OpenKumite converts your own copies of the games itself: start it and choose your Tekken 3 disc image on its
+          Game data screen (\`.cue\` with its \`.bin\` files, \`.chd\`, \`.iso\`, \`.pbp\`, ...; Tekken 2 and the Half-Life
+          folder too, if you have them). The browser version is on https://play.openkumiteengine.dev (and https://openkumite.github.io/openkumite/).
+          The same files are on Cloudflare's CDN: https://download.openkumiteengine.dev/$TAG/ (from https://openkumiteengine.dev).
 
           | Download | For |
           |---|---|
@@ -338,7 +348,7 @@ jobs:
           | \`openkumite-$TAG-windows-amd64.zip\`, \`-windows-arm64\` | Windows 10 and 11 |
           | \`openkumite-$TAG-macos-universal.tar.gz\` | macOS 11 and newer, Apple Silicon and Intel: OpenKumite.app |
           | \`openkumite-$TAG-android-arm64.apk\` | Android 8 and newer, 64-bit ARM phones and tablets: install it, then choose the converted folder on its first screen |
-          | \`openkumite-$TAG-web.zip\` | the game in the browser, to serve from a site (with the converted \`assets/\` beside it) |
+          | \`openkumite-$TAG-web.zip\` | the game in the browser, to serve from a site (each player converts their own copies on the page) |
           | \`SHA256SUMS\` | the checksums of the files above |
 
           Each native download also has \`serve\`, a local web server for the browser build.
@@ -363,3 +373,23 @@ jobs:
             pre=""; [[ "$TAG" == *-* ]] && pre="--prerelease"
             gh release create "$TAG" dist/* --verify-tag --title "OpenKumite $TAG" --notes-file notes.md $pre
           fi
+
+  # the files on the download CDN (Cloudflare R2): pre-releases too
+  cdn:
+    if: github.ref_type == 'tag'
+    needs: [version, release]
+    uses: ./.github/workflows/cdn.yml
+    with:
+      tag: ${{ needs.version.outputs.tag }}
+    secrets: inherit
+
+  # the browser version on GitHub Pages and Cloudflare: a release only (a pre-release leaves the site as it is)
+  pages:
+    if: github.ref_type == 'tag' && !contains(needs.version.outputs.tag, '-')
+    needs: [version, release]
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    uses: ./.github/workflows/pages.yml
+    secrets: inherit

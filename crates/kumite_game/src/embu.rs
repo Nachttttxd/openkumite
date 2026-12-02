@@ -90,6 +90,10 @@ impl EmbuData {
         data.moveset = Some(Arc::new(ms));
         let rules: serde_json::Value = kumite_sim::data::load(&gd.join("rules.json")).unwrap_or_default();
         data.bone_slots = rules["bone_slots"]["joints"].as_array().into_iter().flatten().map(|j| j.as_str().unwrap_or("").to_string()).collect();
+        // (Tekken Tag's rules name none: its converter names the slots' nodes so)
+        if data.bone_slots.is_empty() {
+            data.bone_slots = crate::BONE_SLOTS.map(String::from).to_vec();
+        }
         Ok(data)
     }
 
@@ -126,6 +130,11 @@ enum Slot {
     Hidden,
     /// Embu move `mv`, its frame index `cur` shown next, up to `end`.
     Playing { mv: usize, cur: u32, end: u32 },
+}
+
+/// Model index `m`'s model record (71 + 4 m): its shadow mesh and its sparks are the record's.
+pub fn record(m: usize) -> usize {
+    71 + 4 * m
 }
 
 pub struct EmbuScene {

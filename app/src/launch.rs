@@ -30,11 +30,13 @@ pub enum LaunchMode {
     TagTeams,
     TagArcade,
     ExtraLevels,
+    TttVersus,
+    TttArcade,
 }
 
 impl LaunchMode {
     /// (flag value, mode)
-    pub const NAMES: [(&'static str, LaunchMode); 11] = [
+    pub const NAMES: [(&'static str, LaunchMode); 13] = [
         ("arcade", LaunchMode::Arcade),
         ("vs", LaunchMode::Versus),
         ("practice", LaunchMode::Practice),
@@ -46,6 +48,8 @@ impl LaunchMode {
         ("tag-teams", LaunchMode::TagTeams),
         ("tag-arcade", LaunchMode::TagArcade),
         ("levels", LaunchMode::ExtraLevels),
+        ("ttt-vs", LaunchMode::TttVersus),
+        ("ttt-arcade", LaunchMode::TttArcade),
     ];
 }
 
@@ -84,7 +88,7 @@ impl LaunchMode {
     fn ai_seats(self, doubles: bool, coop: bool) -> usize {
         match self {
             LaunchMode::Practice => 0,
-            LaunchMode::Force => 1 + usize::from(coop),
+            LaunchMode::Force => 1 + 3 * usize::from(coop),
             LaunchMode::TagFree | LaunchMode::TagTeams | LaunchMode::TagArcade => 4,
             LaunchMode::Ball if doubles => 4,
             _ => 2,
@@ -214,7 +218,7 @@ pub fn from_args(args: &[String], roster: &Roster) -> Result<Option<LaunchSpec>>
         None => 9,
     };
     let p2_cpu = match mode {
-        LaunchMode::Versus => flag("--p2-cpu") && !ai[1],
+        LaunchMode::Versus | LaunchMode::TttVersus => flag("--p2-cpu") && !ai[1],
         LaunchMode::TagArcade => flag("--p2-cpu"),
         _ => !flag("--p2-human"),
     };

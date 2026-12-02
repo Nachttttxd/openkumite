@@ -609,6 +609,10 @@ pub struct Roster {
     pub ball_hud: Value,
     /// Its stage (ball.json `constants.stage`), the CPU's opponents and the first one ever (`constants.cpu`).
     pub ball_stage: usize,
+    /// Its full health (`constants.max_health`: Tekken 3's default, 130).
+    pub ball_health: Option<i32>,
+    /// VS MODE's full health per LIFE level (rules.json `health.life_options`, 0x800225EC[level]: 100 % is 140).
+    pub vs_life: Vec<i32>,
     pub ball_pool: Vec<usize>,
     pub ball_first: Option<usize>,
     /// The CPU's opponent is drawn from those picked at most this many times more than the least picked.
@@ -619,9 +623,16 @@ pub struct Roster {
     pub extra_levels_title: String,
     /// The arcade ladder and the bosses (ai.json `arcade`).
     pub arcade: ArcadeData,
+    /// Tekken Tag's front end (roster.json `front_end`); None: the game's own (Tekken 3's) or the plain one.
+    pub ttt: Option<std::sync::Arc<crate::ttt::Data>>,
 }
 
 impl Roster {
+    /// VS MODE's full health of a LIFE handicap (0x80051720: the life table at its level; None: the default's).
+    pub fn vs_max_health(&self, handicap: i32) -> Option<i32> {
+        self.grid.level_of(handicap).and_then(|l| self.vs_life.get(l).copied())
+    }
+
     pub fn load(gamedata: &std::path::Path) -> Self {
         let read = |name: &str| -> Value { kumite_fs::read(&gamedata.join(name)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default() };
         let roster = read("roster.json");
@@ -659,11 +670,14 @@ impl Roster {
         let extra_levels = listed().filter_map(|s| Some((s["id"].as_u64()? as usize, s["name"].as_str()?.to_string()))).collect();
         let extra_levels_title = listed().find_map(|s| s["menu"].as_str()).unwrap_or_default().to_string();
         let ball = read("ball.json");
-        let costume_of = selections.iter().filter_map(|s| Some((s["model_record"].as_u64()? as usize, s["costume"].as_u64()? as usize))).collect();
+        // (Tekken Tag: Tekken Ball with the Tekken 3 slice's ball.json)
+        let ball_court = ball["types"].as_array().is_some_and(|t| !t.is_empty()).then(|| ball["constants"]["stage"].as_u64()).flatten().map(|s| s as usize);
+        // by model: not the nameless selections 88-91 (descriptor 0x800223D8, BGM 1) that borrow character 0's model
+        let owned = || selections.iter().filter(|s| s["name"] != "");
+        let costume_of = owned().filter_map(|s| Some((s["model_record"].as_u64()? as usize, s["costume"].as_u64()? as usize))).collect();
         let by_selection = selections.iter().filter_map(|s| Some((s["selection"].as_u64()? as usize, (s["character"].as_u64()? as usize, s["model_record"].as_u64()? as usize)))).collect();
-        let bgm_of = selections.iter().filter_map(|s| Some((s["model_record"].as_u64()? as usize, s["bgm_id"].as_u64()? as usize))).collect();
-        let voice_of = selections
-            .iter()
+        let bgm_of = owned().filter_map(|s| Some((s["model_record"].as_u64()? as usize, s["bgm_id"].as_u64()? as usize))).collect();
+        let voice_of = owned()
             .filter_map(|s| {
                 let character = s["character"].as_u64()? as usize;
                 // (an extra fighter's: its own, `voice_row`)
@@ -694,6 +708,7 @@ impl Roster {
                 grid.add_page_cell(c[0].as_u64().unwrap_or(0) as usize, c[1].as_u64().unwrap_or(0) as usize, id as usize);
             }
         }
+        let ai = read("ai.json");
         Self {
             homes,
             theater,
@@ -709,6 +724,8 @@ impl Roster {
             ball_select: ball["constants"]["select"].clone(),
             ball_hud: serde_json::json!({"gauges": ball["constants"]["gauges"], "texts": ball["constants"]["texts"], "court_lines": ball["constants"]["court_lines"]}),
             ball_stage: ball["constants"]["stage"].as_u64().unwrap_or(0) as usize,
+            ball_health: ball["constants"]["max_health"].as_i64().and_then(|h| i32::try_from(h).ok()),
+            vs_life: read("rules.json")["health"]["life_options"].as_array().into_iter().flatten().filter_map(|h| i32::try_from(h.as_i64()?).ok()).collect(),
             ball_pool: ball["constants"]["cpu"]["pool"].as_array().into_iter().flatten().filter_map(|c| c.as_u64()).map(|c| c as usize).collect(),
             ball_first: ball["constants"]["cpu"]["first_ever"].as_u64().map(|c| c as usize),
             ball_spread: ball["constants"]["cpu"]["spread"].as_u64().unwrap_or(0) as u32,
@@ -716,10 +733,26 @@ impl Roster {
             screens,
             extra_levels,
             extra_levels_title,
-            arcade: serde_json::from_value(read("ai.json")["arcade"].clone()).unwrap_or_else(|e| {
-                log::error!("ai.json arcade: {e}");
-                ArcadeData::default()
+            // (Tekken Tag's ai.json has none: its ladder is roster.json's `front_end.arcade`)
+            arcade: Some(ai["arcade"].clone()).filter(|a| !a.is_null()).map_or_else(ArcadeData::default, |a| {
+                serde_json::from_value(a).unwrap_or_else(|e| {
+                    log::error!("ai.json arcade: {e}");
+                    ArcadeData::default()
+                })
             }),
+            ttt: crate::ttt::Data::load(
+                &roster,
+                &read("../stages/index.json"),
+                &read("rounds.json"),
+                kumite_fs::exists(&gamedata.join("endings.json")).then(|| kumite_game::ending::EndingData::load(gamedata).map_err(|e| log::warn!("endings.json: {e:#}")).ok()).flatten(),
+                match gamedata.parent() {
+                    Some(root) if roster["front_end"].is_object() => crate::ttt::arcade_arenas(root),
+                    _ => Vec::new(),
+                },
+                ball_court,
+                kumite_fs::exists(&gamedata.join("force.json")),
+                &ai,
+            ),
         }
     }
 
@@ -727,6 +760,19 @@ impl Roster {
     pub fn music_of(&self, id: usize, costume: usize) -> Option<usize> {
         let c = self.by_id(id)?;
         self.bgm_of.get(c.costumes.get(costume).or(c.costumes.first())?).copied()
+    }
+
+    /// The name model record `model` goes by outside the fight (replays, records): its costume's own (Tekken Tag's
+    /// record, 0x415840; Tekken 3's selection: Kuma's costume 1 Panda, not "Kuma / Panda"), else its character's.
+    pub fn model_name(&self, model: usize) -> String {
+        let Some(c) = self.characters.iter().find(|c| c.costumes.contains(&model)) else { return "?".into() };
+        let own = match &self.ttt {
+            Some(d) => d.name(model),
+            None => self.costume_of.get(&model).and_then(|&k| self.ui.selection_names.get(c.id * 4 + k)).cloned(),
+        };
+        // (the record's in capitals, as the roster's names are written: TETSUJIN -> Tetsujin)
+        let title = |w: &str| w.chars().enumerate().map(|(i, ch)| if i == 0 { ch } else { ch.to_ascii_lowercase() }).collect::<String>();
+        own.filter(|n| !n.is_empty() && !n.eq_ignore_ascii_case(&c.name)).map_or_else(|| c.name.clone(), |n| n.split(' ').map(title).collect::<Vec<_>>().join(" "))
     }
 
     pub fn by_id(&self, id: usize) -> Option<&Character> {
@@ -910,11 +956,18 @@ pub fn arcade_ladder(roster: &Roster, player: usize, seed: &mut u32) -> Vec<usiz
     ladder
 }
 
+/// An arcade opponent's costume (0x800B1FCC): 1 when the player's isn't 0, but 0 for the last stage's Ogre (PS1,
+/// t3sim47: Xiaoyu's second costume met Heihachi in his suit).
+pub fn arcade_costume(roster: &Roster, player_costume: usize, opp: usize, last: bool) -> usize {
+    usize::from(player_costume != 0 && !last && roster.characters.get(opp).is_some_and(|c| c.costumes.len() > 1))
+}
+
 /// Arcade stage `level` for a player pick.
 pub fn arcade_setup(roster: &Roster, player: (usize, usize), difficulty: usize, ladder: &[usize], level: usize) -> FightSetup {
     let opp_id = ladder.get(level).or(ladder.last()).copied().unwrap_or(0);
     let opp = roster.index_of(opp_id).unwrap_or(0);
-    FightSetup { mode: Mode::Arcade, players: [player, (opp, 0)], stage: roster.home_stage(opp_id, 0), difficulty, level, handicap: [100; 2], ball: None, partners: None }
+    let costume = arcade_costume(roster, player.1, opp, level + 1 >= ladder.len());
+    FightSetup { mode: Mode::Arcade, players: [player, (opp, costume)], stage: roster.home_stage(opp_id, 0), difficulty, level, handicap: [100; 2], ball: None, partners: None }
 }
 
 // ---------------------------------------------------------------- screens
@@ -934,8 +987,39 @@ const SELECT_SECONDS: u32 = 20;
 const SELECT_OUTRO: u32 = 50;
 /// The continue count: 808 frames, one number per 90 (9 .. 1), then GAME OVER for 120 frames.
 pub const CONTINUE_FRAMES: u32 = 808;
+/// Arcade cleared, on the PS1: the last picture holds 164 vsyncs from the win pose's end (round state 9, the
+/// ending's load), then 29 black before the movie.
+pub const ENDING_HOLD: u32 = 164;
+pub const ENDING_BLACK: u32 = 29;
+/// The next fighter's load: the last picture holds 70 vsyncs from the win pose's end (round state 9; Team Battle's next
+/// member in the reporter's PS1 video, Beetle PSX; PCSX-Redux's CD loads it in 47, the results screen in 100, Survival's
+/// next opponent in 54). START ending the pose early holds the picture as long: the load starts in state 9
+/// (PCSX-Redux, the results: 108 after START at the pose's frame 20, 104 after the whole pose).
+/// shortcut: one length for every next fighter and the results, as the PS1's CD load varies; measure on hardware to split.
+pub const LOAD_HOLD: u32 = 70;
 pub const CONTINUE_STEP: u32 = 90;
-const GAME_OVER_FRAMES: u32 = 120;
+pub const GAME_OVER_FRAMES: u32 = 120;
+
+/// The continue count's voice at `countdown` (0x80050100): "continue?" as it shows, then each number 8 .. 1 as it
+/// shows (PS1, t3sim47: 88 frames after "continue?", every 90), then the end.
+pub fn continue_call(countdown: u32) -> Option<kumite_game::sound::Call> {
+    use kumite_game::sound::Call;
+    match countdown {
+        CONTINUE_FRAMES => Some(Call::ContinueStart),
+        c if c % CONTINUE_STEP == 0 && c > 0 && c < CONTINUE_FRAMES => Some(Call::Count(c / CONTINUE_STEP)),
+        1 => Some(Call::ContinueZero),
+        _ => None,
+    }
+}
+
+/// Back from OpenKumite's GRAPHICS (`cursor` 1) or KEY CONFIGURATION (2) to OPTIONS: Tekken Tag's on its ADJUST
+/// DISPLAY or CONTROLLER SETUP entry.
+fn options_back(roster: &Roster, cursor: usize, difficulty: usize) -> Screen {
+    match roster.ttt {
+        Some(_) => Screen::Ttt(Box::new(crate::ttt::Front::options(cursor == 2))),
+        None => Screen::Options { frame: 0, cursor, difficulty },
+    }
+}
 
 pub enum Screen {
     Title {
@@ -955,9 +1039,10 @@ pub enum Screen {
         ladder: Vec<usize>,
         countdown: u32,
     },
-    /// After the continue ran out.
+    /// After the continue ran out (a lost Force run's: then the ranking, `records`).
     GameOver {
         frames: u32,
+        records: bool,
     },
     /// VS MODE's grid select (screen B, mode 10).
     Grid(Box<crate::grid::GridSelect>),
@@ -1016,6 +1101,8 @@ pub enum Screen {
     KeyConfig(Box<crate::keyconfig::KeyConfig>),
     /// OPTION > KEYBOARD (OpenKumite's: each player's keys).
     Keyboard(Box<crate::keyconfig::KeyboardConfig>),
+    /// Tekken Tag's own front end (its title, menu, select, options, continue, results), when the game data has it.
+    Ttt(Box<crate::ttt::Front>),
 }
 
 /// What the VS screen shows besides the two fighters: how many humans play (the lightning and bar of some modes),
@@ -1026,6 +1113,10 @@ pub struct VsExtra {
     pub teams: Option<[crate::modes::Team; 2]>,
     /// Force: the stage number (0-based; None: the final stage) and its name's two lines and colour.
     pub force: Option<(Option<usize>, [String; 2], u32)>,
+    /// Tekken Tag: each side's tag partner (roster index, costume).
+    pub bench: Option<[(usize, usize); 2]>,
+    /// Tekken Tag: the run's mode and fight number.
+    pub stage: Option<(u32, u32)>,
 }
 
 /// Where a movie leads.
@@ -1037,6 +1128,10 @@ pub enum AfterMovie {
     Credits,
     /// Back to the Theater, on the same entry.
     Theater(Box<crate::theater::Theater>),
+    /// Tekken Tag: back to a page of its front end.
+    Ttt(Box<crate::ttt::Page>),
+    /// Tekken Tag: Unknown's ending (a movie): the staff roll, then a page of its front end.
+    TttRoll(Box<crate::ttt::Page>),
 }
 
 /// What the attract loop shows after the PRESENTS screen.
@@ -1071,8 +1166,9 @@ pub enum Outcome {
     AttractNext(AttractNext),
     /// A mode's run begins (Team Battle, Time Attack, Survival): its first fight.
     Run(Box<crate::modes::Run>),
-    /// Force begins with this player (roster index, costume) at this difficulty.
-    StartForce((usize, usize), usize),
+    /// Force begins with this player (roster index, costume) at this difficulty; co-op (OpenKumite's own): 2P's
+    /// pick (3P and 4P pick on TAG BRAWL's setup: [`Outcome::StartTag`] in its Force mode).
+    StartForce((usize, usize), usize, Option<(usize, usize)>),
     /// THEATER MODE from the main menu.
     OpenTheater,
     /// REPLAYS from the main menu.
@@ -1099,6 +1195,22 @@ pub enum Outcome {
     Controls(crate::controls::Controls),
     /// A graphics setting changed: apply and keep it.
     Graphics(crate::graphics::Graphics),
+    /// Tekken Tag: a run's next fight.
+    TttFight(Box<crate::ttt::Run>),
+    /// Tekken Tag: its options changed (kept in the save).
+    TttSaved,
+    /// Tekken Tag's Theater: an ending (number, the player's costume), then the Theater at this cell again.
+    TttEnding(usize, usize, [usize; 2]),
+    /// Tekken Tag: a movie (video/NN.avi), then a page of its front end.
+    TttMovie(usize, Box<crate::ttt::Page>),
+    /// Tekken Tag: the staff roll alone (after Unknown's ending), then a page of its front end.
+    TttRoll(Box<crate::ttt::Page>),
+    /// Tekken Tag's Theater: the EMBU with a cast, then the Theater at this cell again.
+    TttEmbu(usize, [usize; 2]),
+    /// Tekken Tag's TAG BRAWL: Tekken 3's list of its modes (the menu opens it).
+    TagBrawl,
+    /// Tekken Tag's ONLINE: Tekken 3's ONLINE screen (the menu opens it).
+    TttOnline,
 }
 
 pub struct Menu {
@@ -1149,21 +1261,21 @@ fn entry_of(item: &MenuItem) -> Option<Entry> {
 
 fn shown_items(roster: &Roster) -> Vec<(MenuItem, Entry)> {
     let mut items: Vec<(MenuItem, Entry)> = roster.ui.items.iter().filter_map(|i| entry_of(i).map(|e| (i.clone(), e))).collect();
-    // (OpenKumite's EXIT after the game's entries, red like VS MODE: every other colour of the menu font is taken or
-    // too dim; a page cannot close itself)
-    // (and OpenKumite's own TAG BRAWL before it)
+    // (OpenKumite's EXIT after the game's entries; a page cannot close itself)
+    // (and OpenKumite's own TAG BRAWL before it; OpenKumite's entries take CLUTs 17-26 of the EXE, past the menu's
+    // own, no two alike: TAG BRAWL peach, ONLINE cyan, the extra levels lavender, REPLAYS bronze, EXIT red)
     if !items.is_empty() {
         let at = items.iter().position(|i| i.1 == Entry::Options).unwrap_or(items.len());
-        items.insert(at, (MenuItem { name: "TAG BRAWL".into(), mode: u32::MAX - 1, colour: 7 }, Entry::Tag));
-        items.insert(at + 1, (MenuItem { name: "ONLINE".into(), mode: u32::MAX - 3, colour: 9 }, Entry::Online));
+        items.insert(at, (MenuItem { name: "TAG BRAWL".into(), mode: u32::MAX - 1, colour: 20 }, Entry::Tag));
+        items.insert(at + 1, (MenuItem { name: "ONLINE".into(), mode: u32::MAX - 3, colour: 21 }, Entry::Online));
         if !roster.extra_levels.is_empty() {
-            items.insert(at + 2, (MenuItem { name: roster.extra_levels_title.clone(), mode: u32::MAX - 2, colour: 5 }, Entry::ExtraLevels));
+            items.insert(at + 2, (MenuItem { name: roster.extra_levels_title.clone(), mode: u32::MAX - 2, colour: 22 }, Entry::ExtraLevels));
         }
         let at = items.iter().position(|i| i.1 == Entry::Options).unwrap_or(items.len());
-        items.insert(at, (MenuItem { name: "REPLAYS".into(), mode: u32::MAX - 4, colour: 6 }, Entry::Replays));
+        items.insert(at, (MenuItem { name: "REPLAYS".into(), mode: u32::MAX - 4, colour: 26 }, Entry::Replays));
     }
     if cfg!(not(target_arch = "wasm32")) && !items.is_empty() {
-        items.push((MenuItem { name: "EXIT".into(), mode: u32::MAX, colour: 2 }, Entry::Exit));
+        items.push((MenuItem { name: "EXIT".into(), mode: u32::MAX, colour: 17 }, Entry::Exit));
     }
     if items.is_empty() {
         // no screens.json: plain entries (OpenKumite's names)
@@ -1238,11 +1350,25 @@ pub struct Select {
     pub label: String,
     /// The page of faces shown (two rows a page; the extra fighters' is 1): the last moved cursor's.
     pub page: usize,
+    /// Arcade: the side a second player joined on (START on this screen, or A NEW CHALLENGER's), and the run's
+    /// ladder and stage it goes on with (a challenger's).
+    pub joined: Option<usize>,
+    challenge: Option<(Vec<usize>, usize)>,
 }
 
 impl Screen {
     pub fn title() -> Self {
         Screen::Title { frame: 0, difficulty: difficulty() }
+    }
+
+    /// Tekken Tag's CONTINUE? and GAME OVER: over the fight's scene and HUD, which keep running.
+    pub fn ttt_over_fight(&self) -> bool {
+        matches!(self, Screen::Ttt(f) if matches!(f.page, crate::ttt::Page::Continue { .. } | crate::ttt::Page::GameOver { .. }))
+    }
+
+    /// A Tekken Tag screen over the last fight's arena, its HUD not drawn: SURVIVAL RESULTS, the rankings (screen 7).
+    pub fn ttt_over_arena(&self) -> bool {
+        matches!(self, Screen::Ttt(f) if matches!(f.page, crate::ttt::Page::NameEntry { .. } | crate::ttt::Page::Records { attract: true, .. } | crate::ttt::Page::SurvivalResults { .. }))
     }
 
     /// the extra levels' list with the cursor on a stage.
@@ -1257,6 +1383,7 @@ impl Screen {
 
     /// Handle a key of `player` (0 = P1, 1 = P2).
     pub fn key(&mut self, player: usize, key: Key, roster: &Roster, seed: &mut u32) -> Outcome {
+        self.own_front(roster);
         match self {
             // START (only) goes to the main menu from any part of the title (0x800DB528)
             Screen::Title { difficulty, .. } => match key {
@@ -1307,7 +1434,7 @@ impl Screen {
                             // VS MODE has its own grid select (screen B), with a fresh win tally
                             Entry::Mode(Mode::Versus) => Screen::Grid(Box::new(crate::grid::GridSelect::new(roster.grid.clone(), m.difficulty, Default::default()))),
                             // Team Battle picks its teams on the grid too
-                            Entry::Mode(Mode::TeamBattle) => Screen::Grid(Box::new(crate::grid::GridSelect::team(roster, m.difficulty))),
+                            Entry::Mode(Mode::TeamBattle) => Screen::Grid(Box::new(crate::grid::GridSelect::team(roster, m.difficulty, 0, None))),
                             Entry::Mode(Mode::Ball) => Screen::BallModes { frame: 0, cursor: 0, difficulty: m.difficulty },
                             Entry::Mode(mode) => Screen::Select(Box::new(Select::new(mode, m.difficulty, roster, *seed))),
                             Entry::Tag => Screen::TagModes { frame: 0, cursor: 1, difficulty: m.difficulty },
@@ -1405,8 +1532,7 @@ impl Screen {
                     return o;
                 }
                 if g.done {
-                    let d = g.difficulty;
-                    *self = Screen::Options { frame: 0, cursor: 1, difficulty: d };
+                    *self = options_back(roster, 1, g.difficulty);
                 }
             }
             Screen::KeyConfig(k) => {
@@ -1414,10 +1540,14 @@ impl Screen {
                     return o;
                 }
                 if k.done {
-                    let d = k.difficulty;
-                    *self = Screen::Options { frame: 0, cursor: 2, difficulty: d };
+                    *self = options_back(roster, 2, k.difficulty);
                 }
             }
+            Screen::Ttt(f) => match f.key(player, key, roster, seed) {
+                Outcome::TagBrawl => *self = Screen::TagModes { frame: 0, cursor: 1, difficulty: difficulty() },
+                Outcome::TttOnline => *self = Screen::Online(Box::new(crate::onlinemenu::OnlineMenu::new(*seed, difficulty()))),
+                o => return o,
+            },
             Screen::Keyboard(k) => {
                 if let Some(o) = k.key(key) {
                     return o;
@@ -1428,9 +1558,13 @@ impl Screen {
                 }
             }
             Screen::Tag(t) => match t.key(player, key, roster) {
+                // (Tekken Tag's: back to its main menu on TEKKEN BALL)
+                Outcome::Quit if t.mode == crate::tagrun::TagMode::Ball && roster.ttt.is_some() => *self = Screen::Ttt(Box::new(crate::ttt::Front::menu_on(roster, crate::ttt::BALL))),
                 Outcome::Quit if t.mode == crate::tagrun::TagMode::Ball => {
                     *self = Screen::BallModes { frame: 0, cursor: 1, difficulty: t.difficulty };
                 }
+                // (Force's setup for more than two: back to the main menu)
+                Outcome::Quit if t.mode == crate::tagrun::TagMode::Force => *self = Screen::menu(t.difficulty),
                 Outcome::Quit => {
                     let (d, mode) = (t.difficulty, t.mode);
                     let cursor = crate::tagrun::TagMode::ALL.iter().position(|&m| m == mode).unwrap_or(0);
@@ -1444,6 +1578,9 @@ impl Screen {
                     *self = Screen::menu(d);
                     if let Screen::Menu(m) = self {
                         m.cursor = shown_items(roster).iter().position(|i| i.1 == Entry::Online).unwrap_or(0);
+                    }
+                    if roster.ttt.is_some() {
+                        *self = Screen::Ttt(Box::new(crate::ttt::Front::menu_on(roster, crate::ttt::ONLINE)));
                     }
                 }
                 o => return o,
@@ -1503,6 +1640,9 @@ impl Screen {
                         if let Screen::Menu(m) = self {
                             m.cursor = shown_items(roster).iter().position(|i| i.1 == Entry::Tag).unwrap_or(0);
                         }
+                        if roster.ttt.is_some() {
+                            *self = Screen::Ttt(Box::new(crate::ttt::Front::menu_on(roster, crate::ttt::TAG_BRAWL)));
+                        }
                     }
                     _ => {}
                 }
@@ -1517,6 +1657,11 @@ impl Screen {
             },
             Screen::Results(r) => {
                 if key == Key::Start {
+                    // Team Battle (0x800EF4AC): START once faded in opens TEAM BATTLE SELECT at once, its pad joined
+                    if let (crate::modes::ResultKind::Team { run }, true) = (&r.kind, r.fade >= 256 || r.leaving) {
+                        *self = Screen::Grid(Box::new(crate::grid::GridSelect::team(roster, run.difficulty, player, Some(run.teams.each_ref().map(|t| t.members.len())))));
+                        return Outcome::None;
+                    }
                     r.skip();
                 }
             }
@@ -1530,6 +1675,9 @@ impl Screen {
             // START skips a movie
             Screen::Movie(_, next) => {
                 if key == Key::Start {
+                    if let AfterMovie::TttRoll(p) = next {
+                        return Outcome::TttRoll(p.clone());
+                    }
                     *self = after_movie(next.clone(), roster);
                 }
             }
@@ -1550,7 +1698,7 @@ impl Screen {
                     return Outcome::Fight(setup.clone(), ladder.clone());
                 }
                 Key::Button(_) => *countdown = countdown.saturating_sub(CONTINUE_STEP).max(1),
-                Key::Back => *self = Screen::GameOver { frames: 0 },
+                Key::Back => *self = Screen::GameOver { frames: 0, records: false },
                 _ => {}
             },
             Screen::GameOver { .. } | Screen::Versus { .. } => {}
@@ -1560,9 +1708,20 @@ impl Screen {
         Outcome::None
     }
 
+    /// Tekken Tag: its own front end for the title and the main menu (wherever the app asks for them).
+    fn own_front(&mut self, roster: &Roster) {
+        match self {
+            Screen::Title { .. } | Screen::Presents { .. } if roster.ttt.is_some() => *self = Screen::Ttt(Box::new(crate::ttt::Front::title())),
+            Screen::Menu(_) if roster.ttt.is_some() => *self = Screen::Ttt(Box::new(crate::ttt::Front::menu())),
+            _ => {}
+        }
+    }
+
     /// Per 60 Hz frame: animations, countdowns, and the select screen's start of the fight.
     pub fn tick(&mut self, roster: &Roster, seed: &mut u32) -> Outcome {
+        self.own_front(roster);
         match self {
+            Screen::Ttt(f) => return f.tick(roster, seed),
             Screen::Title { frame, .. } => {
                 *frame += 1;
                 if *frame >= TITLE_END {
@@ -1601,19 +1760,20 @@ impl Screen {
             Screen::Continue { countdown, .. } => {
                 *countdown = countdown.saturating_sub(1);
                 if *countdown == 0 {
-                    *self = Screen::GameOver { frames: 0 };
+                    *self = Screen::GameOver { frames: 0, records: false };
                 }
             }
             // the VS screen: 8 frames of slide, then it stays until 60 frames have passed (and the fight loads)
             Screen::Versus { setup, ladder, frame, .. } => {
                 *frame += 1;
-                if *frame >= roster.ui.vs.hold {
+                if *frame >= if roster.ttt.is_some() { crate::ttt::VS_FRAMES } else { roster.ui.vs.hold } {
                     return Outcome::Load(setup.clone(), ladder.clone());
                 }
             }
-            Screen::GameOver { frames } => {
+            Screen::GameOver { frames, records } => {
                 *frames += 1;
-                if *frames >= GAME_OVER_FRAMES {
+                // (Force's: the app opens the ranking)
+                if *frames >= GAME_OVER_FRAMES && !*records {
                     *self = Screen::title();
                 }
             }
@@ -1624,6 +1784,9 @@ impl Screen {
             Screen::Results(_) | Screen::ForceResults(_) | Screen::Records(_) => {}
             Screen::Movie(m, next) => {
                 if m.tick() {
+                    if let AfterMovie::TttRoll(p) = next {
+                        return Outcome::TttRoll(p.clone());
+                    }
                     *self = after_movie(next.clone(), roster);
                 }
             }
@@ -1632,10 +1795,10 @@ impl Screen {
     }
 
     pub fn draw(&self, ctx: &egui::Context, art: &Art, roster: &Roster) {
-        let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Background, egui::Id::new("menu")));
+        let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Background, egui::Id::unique("menu")));
         let window = ctx.content_rect();
-        // CONTINUE? and GAME OVER draw over the fight's loser shot
-        if !matches!(self, Screen::Continue { .. } | Screen::GameOver { .. } | Screen::Records(_)) {
+        // CONTINUE? and GAME OVER draw over the fight's loser shot, Tekken Tag's ranking over the arena
+        if !matches!(self, Screen::Continue { .. } | Screen::GameOver { .. } | Screen::Records(_)) && !self.ttt_over_fight() && !self.ttt_over_arena() {
             painter.rect_filled(window, 0.0, Color32::BLACK);
         }
         let v = View::fit(window);
@@ -1652,9 +1815,12 @@ impl Screen {
                 let names: Vec<String> = roster.extra_levels.iter().map(|(_, n)| level_title(n)).collect();
                 draw_list(&painter, &v, art, &roster.extra_levels_title, &names, *frame, *cursor);
             }
-            Screen::Online(o) => o.draw(&painter, &v, art),
-            Screen::Room(r) => r.draw(&painter, &v, art),
+            // (Tekken Tag: Tekken 3's screens from its extras)
+            Screen::Online(o) => o.draw(&painter, &v, roster.ttt.as_ref().and(art.t3.as_deref()).unwrap_or(art)),
+            Screen::Room(r) => r.draw(&painter, &v, roster.ttt.as_ref().and(art.t3.as_deref()).unwrap_or(art)),
             Screen::TagModes { frame, cursor, .. } => {
+                // (Tekken Tag: Tekken 3's list from its extras)
+                let art = roster.ttt.as_ref().and(art.t3.as_deref()).unwrap_or(art);
                 let names: Vec<String> = crate::tagrun::TagMode::ALL.iter().map(|m| m.name(&art.screens)).collect();
                 draw_list(&painter, &v, art, "TAG BRAWL", &names, *frame, *cursor);
             }
@@ -1662,9 +1828,14 @@ impl Screen {
                 let ball = art.screens["menu"]["ball"].as_str().unwrap_or_default();
                 draw_list(&painter, &v, art, ball, &["1 ON 1".to_string(), "2 ON 2".to_string()], *frame, *cursor);
             }
-            Screen::Graphics(g) => g.draw(&painter, &v, art),
-            Screen::KeyConfig(k) => k.draw(&painter, &v, art),
-            Screen::Keyboard(k) => k.draw(&painter, &v, art),
+            // (Tekken Tag: in its GAME OPTIONS' look; the key pages Tekken 3's from its extras)
+            Screen::Graphics(g) => match roster.ttt.as_deref() {
+                Some(d) => crate::ttt::draw_graphics(&painter, &v, art, d, &g.rows(), &GraphicsMenu::new(g.display.defaults(), g.display.clone(), 0).rows(), g.cursor),
+                None => g.draw(&painter, &v, art),
+            },
+            Screen::KeyConfig(k) => k.draw(&painter, &v, roster.ttt.as_ref().and(art.t3.as_deref()).unwrap_or(art)),
+            Screen::Keyboard(k) => k.draw(&painter, &v, roster.ttt.as_ref().and(art.t3.as_deref()).unwrap_or(art)),
+            Screen::Ttt(f) => f.draw(&painter, &v, art, roster),
             // "CONTINUE? n" (0x8004FFF0, printf 0x80050168) and GAME OVER (0x80050BDC, of 0x80050428) in the big font
             Screen::Continue { countdown, .. } => {
                 let text = roster.ui.continue_text.replace("%d", &countdown.div_ceil(CONTINUE_STEP).to_string());
@@ -1675,6 +1846,7 @@ impl Screen {
                 let t = crate::modes::Text::from(&art.screens["hud"]["continue"]["game_over"]);
                 art.text(&painter, &v, t.font, t.colour, t.x, t.y, &roster.ui.game_over, Color32::WHITE)
             }
+            Screen::Versus { setup, frame, extra, .. } if roster.ttt.is_some() => crate::ttt::draw_vs(&painter, &v, art, roster, setup, extra, *frame),
             Screen::Versus { setup, frame, number, extra, .. } => draw_versus(&painter, &v, art, roster, setup, *frame, *number, extra),
             Screen::Results(r) => r.draw(&painter, &v, art, roster),
             Screen::ForceResults(r) => r.draw(&painter, &v, art, roster),
@@ -1695,6 +1867,7 @@ fn after_movie(next: AfterMovie, roster: &Roster) -> Screen {
             None => Screen::title(),
         },
         AfterMovie::Theater(t) => Screen::Theater(t),
+        AfterMovie::Ttt(page) | AfterMovie::TttRoll(page) => Screen::Ttt(Box::new(crate::ttt::Front { page: *page, frame: 0 })),
     }
 }
 
@@ -1751,13 +1924,13 @@ fn draw_title(painter: &egui::Painter, v: &View, art: &Art, roster: &Roster, fra
     let full = crate::art::FULL;
     if frame < WHITE_HOLD {
         let level = (frame * 10).min(255) as u8;
-        Art::shade(painter, v, full, [Color32::from_gray(level); 4]);
+        Art::fade(painter, Color32::from_gray(level));
         return;
     }
     title_picture(painter, v, art, false);
     if frame < WHITE_OUT {
         let level = 255 - (frame - WHITE_HOLD) * 3;
-        Art::shade(painter, v, full, [additive(Color32::from_gray(level.min(255) as u8)); 4]);
+        Art::fade(painter, additive(Color32::from_gray(level.min(255) as u8)));
         return;
     }
     // the publisher's logo, copyright, PUSH START (48 frames on, 16 off)
@@ -1849,8 +2022,8 @@ fn draw_list(painter: &egui::Painter, v: &View, art: &Art, head: &str, entries: 
     }
 }
 
-/// OPTION > GRAPHICS: display mode, resolution, render scale, vsync, textures; Left / Right change the row's
-/// value (applied at once), EXIT or BACK go back to OPTION.
+/// OPTION > GRAPHICS: display mode, resolution, render scale, vsync, the LOOK and its rows; Left / Right change the
+/// row's value (applied at once; a LOOK row's makes it CUSTOM), EXIT or BACK go back to OPTION. The rows scroll.
 pub struct GraphicsMenu {
     pub frame: u32,
     pub cursor: usize,
@@ -1861,14 +2034,27 @@ pub struct GraphicsMenu {
     done: bool,
 }
 
-const GRAPHICS_ROWS: usize = 9;
+const GRAPHICS_ROWS: usize = 16;
+/// The rows shown at once.
+const GRAPHICS_SHOWN: usize = 10;
+/// The TEXTURES row's values.
+const TEXTURES: [&str; 3] = ["SHARP", "SMOOTH", "FILTERED"];
+
+/// The texture filter (a [`TEXTURES`] index).
+fn texture_filter(g: &crate::graphics::Graphics) -> usize {
+    if g.enhance.mipmaps {
+        2
+    } else {
+        usize::from(g.smooth_textures)
+    }
+}
 
 impl GraphicsMenu {
     pub fn new(settings: crate::graphics::Graphics, display: crate::graphics::Display, difficulty: usize) -> Self {
         Self { frame: 0, cursor: 0, settings, display, difficulty, done: false }
     }
 
-    fn rows(&self) -> [(&'static str, Option<String>); GRAPHICS_ROWS] {
+    pub fn rows(&self) -> [(&'static str, Option<String>); GRAPHICS_ROWS] {
         use crate::graphics::DisplayMode;
         let g = &self.settings;
         let res = match (g.display, self.display.screen) {
@@ -1889,8 +2075,16 @@ impl GraphicsMenu {
             ("RESOLUTION", Some(res)),
             ("3D SCALE", Some(format!("{}X", g.scale))),
             ("VSYNC", Some(vsync.to_string())),
-            ("TEXTURES", Some(if g.smooth_textures { "SMOOTH" } else { "SHARP" }.to_string())),
+            // (the arcade game's stages, where the Game data has them)
+            ("STAGES", Some(if g.arcade_stages { "ARCADE" } else { "PLAYSTATION" }.to_string())),
             ("STATS", Some(if g.stats { "ON" } else { "OFF" }.to_string())),
+            ("LOOK", Some(g.enhance.look(self.display.gpu.enhanced()).label().to_string())),
+            ("ANTI-ALIASING", Some(if g.enhance.msaa > 1 { format!("{}X", g.enhance.msaa) } else { "OFF".to_string() })),
+            ("TEXTURES", Some(TEXTURES[texture_filter(g)].to_string())),
+            ("SHADOWS", Some(if g.enhance.soft_shadows { "SOFT" } else { "ORIGINAL" }.to_string())),
+            ("GLOW", Some(if g.enhance.glow { "ON" } else { "OFF" }.to_string())),
+            ("MOTION", Some(if g.enhance.smooth_motion { "SMOOTH" } else { "ORIGINAL" }.to_string())),
+            ("HUD", Some(if g.enhance.wide_hud { "WIDE" } else { "4:3" }.to_string())),
             ("RECOMMENDED", None),
             ("DEFAULT", None),
             ("EXIT", None),
@@ -1919,13 +2113,14 @@ impl GraphicsMenu {
                 self.done = true;
             }
             // RECOMMENDED / DEFAULT: the settings chosen for the screen and the GPU, or the defaults
-            Key::Start | Key::Button(_) if matches!(self.cursor, 6 | 7) => {
-                let p = if self.cursor == 6 { crate::graphics::Preset::Recommended } else { crate::graphics::Preset::Default };
+            Key::Start | Key::Button(_) if matches!(self.cursor, 13 | 14) => {
+                let p = if self.cursor == 13 { crate::graphics::Preset::Recommended } else { crate::graphics::Preset::Default };
                 self.settings = self.display.preset_over(p, &self.settings);
                 sfx::play(sfx::confirm());
                 return Some(Outcome::Graphics(self.settings.clone()));
             }
             Key::Left | Key::Right | Key::Start | Key::Button(_) => {
+                use crate::graphics::Enhance;
                 let right = key != Key::Left;
                 let g = &mut self.settings;
                 match self.cursor {
@@ -1955,8 +2150,20 @@ impl GraphicsMenu {
                     }
                     3 if cfg!(target_arch = "wasm32") => return None,
                     3 => g.vsync = !g.vsync,
-                    4 => g.smooth_textures = !g.smooth_textures,
+                    4 => g.arcade_stages = !g.arcade_stages,
                     5 => g.stats = !g.stats,
+                    // (CUSTOM: from its rows)
+                    6 => g.enhance = if g.enhance == Enhance::default() { self.display.gpu.enhanced() } else { Enhance::default() },
+                    7 => {
+                        let counts = [0, 2, 4];
+                        let i = counts.iter().position(|&n| n == g.enhance.msaa).unwrap_or(0);
+                        g.enhance.msaa = counts[step(i, counts.len(), right)];
+                    }
+                    8 => (g.smooth_textures, g.enhance.mipmaps) = [(false, false), (true, false), (false, true)][step(texture_filter(g), 3, right)],
+                    9 => g.enhance.soft_shadows = !g.enhance.soft_shadows,
+                    10 => g.enhance.glow = !g.enhance.glow,
+                    11 => g.enhance.smooth_motion = !g.enhance.smooth_motion,
+                    12 => g.enhance.wide_hud = !g.enhance.wide_hud,
                     _ => return None,
                 }
                 sfx::play(sfx::cursor());
@@ -1969,9 +2176,10 @@ impl GraphicsMenu {
     pub fn draw(&self, painter: &egui::Painter, v: &View, art: &Art) {
         title_picture(painter, v, art, true);
         art.text(painter, v, 1, 6, crate::art::CENTRE - art.text_w(1, "GRAPHICS") / 2.0, 84.0, "GRAPHICS", Color32::WHITE);
-        for (k, (label, value)) in self.rows().iter().enumerate() {
+        let first = self.cursor.saturating_sub(GRAPHICS_SHOWN / 2).min(GRAPHICS_ROWS - GRAPHICS_SHOWN);
+        for (k, (label, value)) in self.rows().iter().enumerate().skip(first).take(GRAPHICS_SHOWN) {
             // (the actions a little apart from the settings)
-            let y = 136.0 + 32.0 * k as f32 + if k >= 6 { 10.0 } else { 0.0 };
+            let y = 136.0 + 32.0 * (k - first) as f32 + if k >= GRAPHICS_ROWS - 3 { 10.0 } else { 0.0 };
             let colour = if k == self.cursor { 5 } else { 6 };
             match value {
                 Some(val) => {
@@ -2046,10 +2254,26 @@ impl Select {
             stage: None,
             label: String::new(),
             page: 0,
+            joined: None,
+            challenge: None,
         };
         for k in 0..2 {
             s.sides[k].slot = s.valid_slot(roster, s.sides[k].slot);
         }
+        s
+    }
+
+    /// A NEW CHALLENGER's select (0x80050710 -> sub-state 0): the challenger on side `side` chooses, the run's
+    /// player keeps its fighter (0x800AE484), the run goes on with `ladder` at `setup`'s stage after the match.
+    pub fn challenger(roster: &Roster, setup: &FightSetup, ladder: Vec<usize>, side: usize, seed: u32) -> Self {
+        let mut s = Self::new(Mode::Arcade, setup.difficulty, roster, seed);
+        let (c, costume) = setup.players[1 - side];
+        let id = roster.characters.get(c).map(|c| c.id);
+        let kept = &mut s.sides[1 - side];
+        kept.slot = roster.ui.slots.iter().position(|&x| Some(x) == id).unwrap_or(kept.slot);
+        (kept.costume, kept.state) = (costume, SideState::Chosen);
+        s.sides[side].state = SideState::Choosing;
+        (s.joined, s.challenge) = (Some(side), Some((ladder, setup.level)));
         s
     }
 
@@ -2153,6 +2377,16 @@ impl Select {
             return false;
         }
         match (self.sides[k].state, key) {
+            // Force's co-op (OpenKumite's own): 2P's START joins, to pick a character
+            (SideState::Label, Key::Start) if self.mode == Mode::Force && k == 1 => {
+                sfx::play(sfx::start());
+                (self.sides[1].state, self.sides[1].fade) = (SideState::Choosing, 28);
+            }
+            // arcade: START from the side nobody plays joins, a challenger (0x8010E23C)
+            (SideState::Off, Key::Start) if self.mode == Mode::Arcade => {
+                sfx::play(sfx::join());
+                (self.sides[k].state, self.sides[k].fade, self.joined) = (SideState::Choosing, 28, Some(k));
+            }
             (SideState::Choosing | SideState::CpuChoosing, Key::Left | Key::Right | Key::Up | Key::Down) => self.move_cursor(k, key, roster),
             (SideState::Choosing | SideState::CpuChoosing, Key::Button(_) | Key::Start) => {
                 if let Some(c) = self.character(roster, self.sides[k].slot).and_then(|i| roster.characters[i].costume_for(key)) {
@@ -2211,13 +2445,20 @@ impl Select {
         let pick = |k: usize| (self.character(roster, self.sides[k].slot).unwrap_or(0), self.sides[k].costume);
         let p1 = pick(0);
         if self.mode == Mode::Arcade {
-            let ladder = arcade_ladder(roster, roster.characters[p1.0].id, seed);
-            return Outcome::Fight(arcade_setup(roster, p1, self.difficulty, &ladder, 0), ladder);
+            // (a new run: the ladder of 1P's character, 0x800B0C5C; a challenger's: the run's)
+            let (p2, joined) = (pick(1), self.joined.map(pick));
+            let (ladder, level) = self.challenge.take().unwrap_or_else(|| (arcade_ladder(roster, roster.characters[p1.0].id, seed), 0));
+            let mut setup = arcade_setup(roster, p1, self.difficulty, &ladder, level);
+            // two players: on the challenger's home stage (0x8004F698, the other player's)
+            if let Some(p) = joined {
+                (setup.players, setup.stage) = ([p1, p2], roster.home_stage(roster.characters[p.0].id, p.1));
+            }
+            return Outcome::Fight(setup, ladder);
         }
         match self.mode {
             Mode::TimeAttack => return Outcome::Run(Box::new(crate::modes::Run::time_attack(roster, p1, seed))),
             Mode::Survival => return Outcome::Run(Box::new(crate::modes::Run::survival(p1))),
-            Mode::Force => return Outcome::StartForce(p1, self.difficulty),
+            Mode::Force => return Outcome::StartForce(p1, self.difficulty, (self.sides[1].state == SideState::Chosen).then(|| pick(1))),
             _ => {}
         }
         let p2 = pick(1);
@@ -2646,6 +2887,45 @@ fn draw_versus(painter: &egui::Painter, v: &View, art: &Art, roster: &Roster, se
 
 #[cfg(test)]
 mod tests {
+    /// OPTION > GRAPHICS: each setting's row changes it (the renderer's settings with it, where they draw it), the
+    /// save keeps it; a LOOK row's change makes it CUSTOM.
+    #[test]
+    fn every_graphics_row_changes_and_is_saved() {
+        use crate::graphics::{Display, Gpu, Look};
+        let display = Display { screen: Some([1920, 1080]), room: Some([1920, 984]), scale_factor: 1.0, modes: vec![[1280, 720], [1920, 1080]], max_texture: 16384, gpu: Gpu::Discrete };
+        for row in 0..13 {
+            let mut m = GraphicsMenu::new(display.defaults(), display.clone(), 1);
+            m.cursor = row;
+            let Some(Outcome::Graphics(g)) = m.key(Key::Right) else { panic!("row {row}: unchanged") };
+            let before = display.defaults();
+            assert_ne!(g, before, "row {row}");
+            // (DISPLAY, RESOLUTION: the window's; STAGES, STATS, HUD: not the renderer's)
+            if !matches!(row, 0 | 1 | 4 | 5 | 12) {
+                assert_ne!(g.render(), before.render(), "row {row}");
+            }
+            let saved = serde_json::to_string(&crate::save::Records { graphics: g.clone(), ..Default::default() }).unwrap();
+            assert_eq!(serde_json::from_str::<crate::save::Records>(&saved).unwrap().graphics, g, "row {row}");
+        }
+        let mut m = GraphicsMenu::new(display.defaults(), display.clone(), 1);
+        m.cursor = 6;
+        m.key(Key::Right);
+        assert_eq!(m.settings.enhance.look(Gpu::Discrete.enhanced()), Look::Enhanced);
+        m.cursor = 7;
+        m.key(Key::Right);
+        assert_eq!(m.settings.enhance.look(Gpu::Discrete.enhanced()), Look::Custom);
+    }
+
+    /// The PS1 speaks every number from 8 down (t3sim47's arcade CONTINUE?: 8 at +88, 1 at +718, the end at +807).
+    #[test]
+    fn the_continue_count_speaks_8_to_1() {
+        use kumite_game::sound::Call;
+        let calls: Vec<(u32, Call)> = (1..=CONTINUE_FRAMES).rev().filter_map(|c| continue_call(c).map(|k| (CONTINUE_FRAMES - c, k))).collect();
+        let mut want = vec![(0, Call::ContinueStart)];
+        want.extend((1..=8).rev().map(|n| (CONTINUE_FRAMES - n * CONTINUE_STEP, Call::Count(n))));
+        want.push((CONTINUE_FRAMES - 1, Call::ContinueZero));
+        assert_eq!(calls, want);
+    }
+
     use super::*;
 
     fn roster() -> Option<Roster> {
@@ -2678,6 +2958,43 @@ mod tests {
         assert_eq!(r.portrait(5, 2).portrait, 18, "Character 5's third costume shows character 18's portrait");
         assert_eq!(r.portrait(0, 0).glow, [0xD9, 0, 0x1C], "Character 0's red glow");
         assert!(!r.ui.items[0].name.is_empty());
+    }
+
+    // an arcade opponent (costume 0): its home stage and fight music, the selection descriptor's (0x80097D40 +10,
+    // +11), the BGM SELECT's arranged and arcade columns (0x80024FD0)
+    #[test]
+    fn arcade_opponents_play_their_stage_and_music() {
+        let (Some(r), Ok(a)) = (roster(), kumite_assets::Assets::new(crate::test_assets())) else { return };
+        let Ok(sound) = kumite_game::sound::SoundData::load(&a) else { return };
+        #[rustfmt::skip]
+        let table = [
+            (0, 0, 7, "42", "16"), (1, 1, 8, "35", "10"), (2, 5, 9, "36", "11"), (3, 11, 10, "33", "09"), (4, 2, 11, "46", "20"),
+            (5, 9, 12, "38", "12"), (6, 4, 13, "30", "07"), (7, 3, 14, "45", "19"), (8, 10, 15, "25", "02"), (9, 8, 16, "31", "08"),
+            (10, 12, 17, "32", "06"), (11, 1, 18, "34", "06"), (12, 0, 19, "23", "06"), (13, 12, 20, "29", "05"), (14, 6, 21, "39", "13"),
+            (15, 2, 22, "37", "06"), (16, 9, 23, "27", "06"), (17, 13, 26, "26", "06"), (18, 9, 24, "21", "06"), (19, 14, 25, "22", "06"),
+            (20, 6, 27, "41", "15"),
+        ];
+        for (id, stage, bgm, arranged, arcade) in table {
+            let opp = arcade_setup(&r, (0, 0), 1, &[id], 0);
+            assert_eq!((opp.stage, r.music_of(id, 0)), (stage, Some(bgm)), "character {id}");
+            let file = |column| sound.music_column(bgm, column).and_then(|t| t.file.file_stem()?.to_str().map(String::from));
+            assert_eq!((file(0).as_deref(), file(1).as_deref()), (Some(arranged), Some(arcade)), "BGM {bgm}");
+        }
+        assert_eq!(r.costume_of.get(&71), Some(&0), "character 0's first model is his costume 0");
+        // (replays and records: Kuma's costume 1 by its selection's name)
+        assert_eq!([159, 163, 71].map(|m| r.model_name(m)), ["Kuma", "Panda", "Paul"]);
+    }
+
+    /// Arcade opponents wear costume 1 when the player's isn't 0, Ogre (the last stage) 0 (0x800B1FCC; PS1 t3sim47:
+    /// Xiaoyu's second costume met Heihachi in his suit, model 179).
+    #[test]
+    fn arcade_opponents_dress_by_the_players_costume() {
+        let Some(r) = roster() else { return };
+        let ladder = [1, 13, 14];
+        let costumes = |c| [0, 1, 2].map(|level| arcade_setup(&r, (0, c), 1, &ladder, level).players[1].1);
+        assert_eq!((costumes(0), costumes(1)), ([0, 0, 0], [1, 1, 0]));
+        let heihachi = arcade_setup(&r, (0, 1), 1, &ladder, 1).players[1];
+        assert_eq!(r.characters[heihachi.0].costumes[heihachi.1], 179);
     }
 
     #[test]
@@ -2958,6 +3275,19 @@ mod tests {
             assert!(frames < 20 * 60 + 100);
         }
         assert!(frames >= 20 * 60);
+    }
+
+    /// GAME OVER goes to the title; a lost Force run's waits for the ranking (PS1: GAME OVER, the CHARACTERS
+    /// ranking, the title).
+    #[test]
+    fn force_game_over_waits_for_the_ranking() {
+        let Some(r) = roster() else { return };
+        let mut seed = 5;
+        for records in [false, true] {
+            let mut s = Screen::GameOver { frames: 0, records };
+            (0..GAME_OVER_FRAMES + 5).for_each(|_| _ = s.tick(&r, &mut seed));
+            assert_eq!(matches!(s, Screen::GameOver { .. }), records);
+        }
     }
 
     #[test]

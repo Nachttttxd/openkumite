@@ -24,9 +24,10 @@ import java.util.zip.ZipInputStream;
 
 /**
  * The game's activity: Android's NativeActivity (the game is libopenkumite.so: lib.rs android_main) with what native
- * code cannot do. The system's pickers for the converted game data (a folder, or a .zip of it), copied on a thread of
- * its own into the app's files folder as assets.part (android.rs reads the progress below, checks the copy and makes
- * it assets/); and the system bars hidden (immersive full screen).
+ * code cannot do. The system's pickers for the player's game files (a disc image's folder, the Half-Life folder, a
+ * folder kumite_converter wrote, or a .zip of any), copied on a thread of their own into the app's files folder as
+ * assets.part (android.rs reads the progress below and converts the copy, or checks and keeps a converted one); and
+ * the system bars hidden (immersive full screen).
  */
 public class OpenKumiteActivity extends NativeActivity {
     /** The copy, read by android.rs: 0 none, 1 copying, 2 done, 3 failed (importError says why). */
@@ -35,7 +36,13 @@ public class OpenKumiteActivity extends NativeActivity {
     public volatile long importDone, importTotal;
     public volatile String importError;
 
-    private static final int PICK_FOLDER = 1, PICK_ZIP = 2;
+    /** What pick() picks: a folder kumite_converter wrote (manifest.json), a .zip, the folder of a disc image (its
+     *  files: DISC_FILES), the Half-Life folder (its levels and textures: .bsp, .wad). */
+    public static final int CONVERTED = 0, ZIP = 1, DISC = 2, GAME = 3;
+    /** A disc image's files, in every format the converters read (ok_converter_common's disc module). */
+    private static final String[] DISC_FILES = {".cue", ".bin", ".iso", ".chd", ".ccd", ".img", ".mds", ".mdf", ".ecm", ".pbp", ".wav",
+        ".zip", ".7z", ".tar", ".gz", ".tgz", ".xz", ".txz", ".zst", ".tzst"};
+    private static final int PICK = 0x4F4B;
 
     @Override
     protected void onCreate(Bundle saved) {
@@ -57,13 +64,16 @@ public class OpenKumiteActivity extends NativeActivity {
             | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN);
     }
 
-    /** From the game (any thread): the system's folder picker, or its file picker for a .zip. */
-    public void pick(final boolean zip) {
+    private volatile int picking;
+
+    /** From the game (any thread): the system's folder picker, or its file picker for a .zip (`what`: CONVERTED ...). */
+    public void pick(final int what) {
         runOnUiThread(() -> {
-            Intent i = zip ? new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("application/zip")
+            picking = what;
+            Intent i = what == ZIP ? new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("application/zip")
                 : new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
             try {
-                startActivityForResult(i, zip ? PICK_ZIP : PICK_FOLDER);
+                startActivityForResult(i, PICK);
             } catch (ActivityNotFoundException e) {
                 fail("This device has no file picker.");
             }
@@ -78,7 +88,8 @@ public class OpenKumiteActivity extends NativeActivity {
     @Override
     protected void onActivityResult(final int request, int result, Intent data) {
         super.onActivityResult(request, result, data);
-        if (result != RESULT_OK || data == null || data.getData() == null || importState == 1) return;
+        if (request != PICK || result != RESULT_OK || data == null || data.getData() == null || importState == 1) return;
+        final int what = picking;
         final Uri uri = data.getData();
         importDone = 0;
         importTotal = 0;
@@ -88,7 +99,7 @@ public class OpenKumiteActivity extends NativeActivity {
             File out = new File(getExternalFilesDir(null), "assets.part");
             try {
                 delete(out);
-                if (request == PICK_ZIP) unzip(uri, out); else copyTree(uri, out);
+                if (what == ZIP) unzip(uri, out); else copyTree(uri, out, what);
                 importState = 2;
             } catch (Exception e) {
                 delete(out);
@@ -98,31 +109,49 @@ public class OpenKumiteActivity extends NativeActivity {
         }, "import").start();
     }
 
+    private static boolean isDiscFile(String lower) {
+        for (String e : DISC_FILES) {
+            if (lower.endsWith(e)) return true;
+        }
+        return false;
+    }
+
     private void fail(String message) {
         importError = message;
         importState = 3;
     }
 
-    /** The picked folder's files below its shallowest manifest.json (hidden ones left out), copied into `out`. */
-    private void copyTree(Uri tree, File out) throws IOException {
+    /** The picked folder's files (hidden ones left out) copied into `out`: a converted game's below its shallowest
+     *  manifest.json; a disc image's files (DISC_FILES) in the folder itself; the game's levels and textures. */
+    private void copyTree(Uri tree, File out, int what) throws IOException {
         ContentResolver cr = getContentResolver();
         List<Object[]> all = new ArrayList<>();
         list(cr, tree, DocumentsContract.getTreeDocumentId(tree), "", all);
-        String base = null;
-        for (Object[] f : all) {
-            String p = (String) f[1];
-            if ((p.equals("manifest.json") || p.endsWith("/manifest.json")) && (base == null || p.length() - p.replace("/", "").length() < base.length() - base.replace("/", "").length())) {
-                base = p.substring(0, p.length() - "manifest.json".length());
+        String base = "";
+        if (what == CONVERTED) {
+            base = null;
+            for (Object[] f : all) {
+                String p = (String) f[1];
+                if ((p.equals("manifest.json") || p.endsWith("/manifest.json")) && (base == null || p.length() - p.replace("/", "").length() < base.length() - base.replace("/", "").length())) {
+                    base = p.substring(0, p.length() - "manifest.json".length());
+                }
             }
+            if (base == null) throw new IOException("That folder has no manifest.json, so it isn’t a converted game. Choose the folder kumite_converter wrote.");
         }
-        if (base == null) throw new IOException("That folder has no manifest.json, so it isn’t a converted game. Choose the folder kumite_converter wrote.");
         List<Object[]> files = new ArrayList<>();
         long need = 0;
         for (Object[] f : all) {
-            if (((String) f[1]).startsWith(base)) {
+            String p = ((String) f[1]).toLowerCase(java.util.Locale.ROOT);
+            boolean wanted = what == DISC ? !p.contains("/") && isDiscFile(p)
+                : what == GAME ? p.endsWith(".bsp") || p.endsWith(".wad") : true;
+            if (wanted && ((String) f[1]).startsWith(base)) {
                 files.add(f);
                 need += (Long) f[2];
             }
+        }
+        if (files.isEmpty()) {
+            throw new IOException(what == DISC ? "That folder has no disc image in it (.cue, .bin, .chd, .iso, .ccd, .mds, .ecm, .pbp, or a .zip or .7z of it). Choose the folder that holds the disc image's files."
+                : "That folder has no levels (.bsp). Choose the Half-Life folder, with cstrike/ and valve/.");
         }
         File dir = out.getParentFile();
         if (dir.getUsableSpace() < need) {

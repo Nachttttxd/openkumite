@@ -106,6 +106,7 @@ fn every_stage_loads() {
             15..=18 => {
                 assert!(s.placements.iter().any(|p| p.extras["type"] == "enemy"), "force stage {id}: no enemies");
                 assert!(s.item_mesh.is_some(), "force stage {id}: no pickup sprite");
+                assert!(s.backdrop_wall && !s.sky.is_empty(), "force stage {id}: no backdrop wall");
             }
             _ => {}
         }
@@ -347,8 +348,9 @@ fn tapping_up_or_down_sidesteps_into_or_out_of_the_screen() {
     assert!(anims_seen(&a, "n*5,d*2,n*40", "", 0).contains(&anim(285)), "d tap should play {}", anim(285));
     let up = run2(&a, "n*5,u*2,n*60", "").fight.fighters[0].root();
     let down = run2(&a, "n*5,d*2,n*60", "").fight.fighters[0].root();
-    assert!(up.z < -500.0 && (up.x - START_X).abs() < 150.0, "u sidestep went to {up}");
-    assert!(down.z > 500.0 && (down.x - START_X).abs() < 150.0, "d sidestep went to {down}");
+    // (its path follows the facing round the opponent, as on the PS1: toward it)
+    assert!(up.z < -500.0 && (0.0..500.0).contains(&(up.x - START_X)), "u sidestep went to {up}");
+    assert!(down.z > 500.0 && (0.0..500.0).contains(&(down.x - START_X)), "d sidestep went to {down}");
     // P2 (start side right) uses the mirrored entries and also steps into the background on u
     let p2 = run2(&a, "", "n*5,u*2,n*60").fight.fighters[1].root();
     assert!(p2.z < -500.0, "P2 u sidestep went to {p2}");
@@ -377,12 +379,13 @@ fn after_a_sidestep_both_fighters_face_each_other_and_the_camera_turns() {
     let axis = f2.root() - f1.root();
     assert!(facing(f1.yaw).dot(axis.normalize()) > 0.99, "P1 yaw {} vs axis {axis}", f1.yaw.to_degrees());
     assert!(facing(f2.yaw).dot(-axis.normalize()) > 0.99, "P2 yaw {} vs axis {axis}", f2.yaw.to_degrees());
-    // camera yaw follows the P1->P2 axis (game space: z flipped), 4096 units per turn
+    // camera yaw turns with the P1->P2 axis (game space: z flipped), 4096 units per turn; it lags the swaying stances
+    // by up to 11° on the PS1 too, whose yaw it is step for step (kumite_sim's the_yaw_follows_a_sidestep_as_on_the_ps1)
     let [s1, s2] = g.camera_samples();
     let want = ((s2.z - s1.z) as f64).atan2((s2.x - s1.x) as f64).to_degrees();
     let got = g.camera.view.yaw as f64 * 360.0 / 4096.0;
     assert!(want.abs() > 20.0, "the sidesteps should turn the axis ({want:.1}°)");
-    assert!((got - want).abs() < 6.0, "camera yaw {got:.1}° vs fighters' axis {want:.1}°");
+    assert!(got * want > 0.0 && got.abs() > 20.0, "camera yaw {got:.1}° vs fighters' axis {want:.1}°");
     // and both are still on screen
     for s in [s1, s2] {
         let (x, _, z) = project(&g.camera.view, &s);
@@ -395,14 +398,15 @@ fn forward_still_walks_towards_the_opponent_after_the_camera_turned() {
     let Some(a) = assets() else { return };
     let before = run2(&a, "n*5,u*2,n*60,u*2,n*240", "");
     let after = run2(&a, "n*5,u*2,n*60,u*2,n*240,f*60", "");
-    let d = |g: &Game| g.fight.fighters[0].position.distance(g.fight.fighters[1].position);
+    let d = |g: &Game| g.fight.fighters[0].root().distance(g.fight.fighters[1].root());
     assert!(d(&after) < d(&before) - 200.0, "walking forward: {:.0} -> {:.0}", d(&before), d(&after));
 }
 
 #[test]
 fn a_jab_connects_on_a_turned_axis() {
     let Some(a) = assets() else { return };
-    let g = run2(&a, "n*5,u*2,n*60,u*2,n*240,f*120,n*18,1,n*42,1,n*42,1,n*30", "");
+    // (f*60: held longer, Paul's run shoves the dummy away, 0x80046D34)
+    let g = run2(&a, "n*5,u*2,n*60,u*2,n*240,f*60,n*18,1,n*42,1,n*42,1,n*30", "");
     let p = g.fight.fighters[1].position - g.fight.fighters[0].position;
     assert!(p.z.abs() > 500.0, "the axis should be turned: {p}");
     assert!(hp(&g, 1) < 130, "no jab connected (P2 health {})", hp(&g, 1));
@@ -568,6 +572,17 @@ fn play_out(b: &mut Bout, limit: u32) -> Vec<(u32, Announcement)> {
     events
 }
 
+/// Round 1's intros with no button held (0x8002D31C): libc rand() & 1, odd alias 0. The PS1 seeds rand() at boot
+/// (0x800B07E4: 0x800B0000 on an emulator) and draws none through the menus, so the first fight's P1 and P2 both
+/// take alias 0, as in all five PS1 recordings (PCSX-Redux, rand() traced at 0x8007A318).
+#[test]
+fn the_first_fights_intros_are_the_ps1s() {
+    let Some(a) = assets() else { return };
+    let mut b = bout(&a, [MODEL_71, MODEL_79], [None, Some((0, 0))], true);
+    b.step([Pad::default(); 2]);
+    assert_eq!(b.game.fight.fighters.each_ref().map(|f| f.alias), [0, 0]);
+}
+
 #[test]
 fn a_round_starts_with_the_fly_in_and_the_call_and_holds_the_fighters() {
     let Some(a) = assets() else { return };
@@ -671,6 +686,182 @@ fn the_cpu_beats_an_idle_player_and_poses() {
     assert!(down_after_ko, "a KO'd player should lie on the floor at the end of the round ({knockouts} KOs)");
 }
 
+/// #347: every fighter's every win pose (□ △ × ○ held) plays on its own motion to its last frame, never into its stance,
+/// and the result ends there, as the PS1's 0x8003D30C (+0x58 >= the motion's length - 1; PCSX-Redux, Heihachi's
+/// motion_137 and motion_136); the Tekken 2 fighters too. The loser never holds it, even with a round won before
+/// (+0x48 is the win pose's variant, 0 for the loser; the remake's round_flow `_win_wait`, PCSX-Redux): rounds 0-1, 1-1
+/// and 1-2, the last two on time, so the winner of rounds 2 and 3 poses beside a standing loser with a round.
+#[test]
+fn every_win_pose_holds_to_its_last_frame_and_ends_the_result() {
+    let Some(a) = assets() else { return };
+    let index: MovesetIndex = kumite_sim::data::load(&a.root.join("gamedata/movesets/index.json")).unwrap();
+    let mut files = std::collections::BTreeSet::new();
+    for m in index.models.iter().filter(|m| files.insert(m.moveset_file.clone())) {
+        for pick in 0..4 {
+            let other = if m.model_record == MODEL_71 { MODEL_79 } else { MODEL_71 };
+            let mut b = Bout::new(Game::load(&a, [other, m.model_record]).unwrap(), kumite_game::ai_data(&a).unwrap(), 2, false);
+            let pad = Pad { buttons: 1 << pick, ..Pad::default() };
+            let (mut pose, mut posed, mut left) = (None, 0, 0);
+            for _ in 0..60 * 60 * 6 {
+                if b.finished() {
+                    break;
+                }
+                if b.phase == Phase::Fight {
+                    // fighter 1 (the one under test) takes round 1 by a K.O., then loses round 2 and wins round 3 on
+                    // time (the loser stands, on its stance's loop)
+                    let fs = &mut b.game.fight.fighters;
+                    match b.wins {
+                        [0, 0] => fs[0].health = 0,
+                        [0, 1] => fs[1].health = 1,
+                        _ => fs[0].health = 1,
+                    }
+                }
+                let before = b.phase;
+                b.step([pad; 2]);
+                let Phase::Result { winner: Some(w) } = before else { continue };
+                let f = &b.game.fight.fighters[w];
+                let what = format!("model {} pick {pick} wins {:?}: {:?} at {:?}", m.model_record, b.wins, f.animation(&b.game.fight.data), b.phase);
+                if let Phase::Result { .. } = b.phase {
+                    assert_eq!(*pose.get_or_insert(f.current), f.current, "{what}: left the pose");
+                    left = f.current_move(&b.game.fight.data).frames - f.frame - 1;
+                } else {
+                    // (a next round has placed the fighters on this step already: the pose's frame one step before)
+                    assert_eq!(left, 1, "{what}: the result ends on the pose's last frame");
+                    pose = None;
+                    posed += 1;
+                }
+            }
+            assert!(b.finished(), "model {}: no result", m.model_record);
+            assert_eq!(posed, 3, "model {}: a pose per round", m.model_record);
+        }
+    }
+}
+
+/// #347: START during every fighter's every win pose ends the result on that step (round state 6 -> 9 at once,
+/// 0x8003D3C8; the remake's round_flow `_win_wait`), on the pose's own frame, and keys the voices off; nothing runs on.
+#[test]
+fn start_ends_every_win_pose_at_once() {
+    let Some(a) = assets() else { return };
+    let index: MovesetIndex = kumite_sim::data::load(&a.root.join("gamedata/movesets/index.json")).unwrap();
+    let mut files = std::collections::BTreeSet::new();
+    let start = Pad { start: true, ..Pad::default() };
+    for m in index.models.iter().filter(|m| files.insert(m.moveset_file.clone())) {
+        for pick in 0..4 {
+            let other = if m.model_record == MODEL_71 { MODEL_79 } else { MODEL_71 };
+            let mut b = Bout::new(Game::load(&a, [m.model_record, other]).unwrap(), kumite_game::ai_data(&a).unwrap(), 1, false);
+            let pad = Pad { buttons: 1 << pick, ..Pad::default() };
+            for _ in 0..60 * 60 {
+                if b.phase == Phase::Fight {
+                    b.game.fight.fighters[1].health = 0;
+                }
+                if matches!(b.phase, Phase::Result { .. }) && b.phase_frame == 20 {
+                    let pose = b.game.fight.fighters[0].current;
+                    b.step([start, pad]);
+                    let f = &b.game.fight.fighters[0];
+                    let what = format!("model {} pick {pick}: {:?}", m.model_record, f.animation(&b.game.fight.data));
+                    assert!(b.finished(), "{what}: START did not end the result");
+                    assert!(b.start_ended, "{what}: the voices go on");
+                    assert_eq!(f.current, pose, "{what}: left the pose");
+                    assert!(f.frame + 1 < f.current_move(&b.game.fight.data).frames, "{what}: the pose ran on");
+                    break;
+                }
+                b.step([pad, Pad::default()]);
+            }
+            assert!(b.finished(), "model {}: no result", m.model_record);
+        }
+    }
+}
+
+/// A CPU that knocks out the human for the match: the loser shot, but in Team Battle and Survival (ctx+0xA) the
+/// CPU's win pose (PS1, t3sim45: GON WINS! after Yoshimitsu's K.O. in Team Battle).
+#[test]
+fn a_cpu_winner_poses_in_team_battle_and_survival() {
+    let Some(a) = assets() else { return };
+    for cpu_poses in [false, true] {
+        let mut b = Bout::new(Game::load(&a, [MODEL_71, MODEL_79]).unwrap(), kumite_game::ai_data(&a).unwrap(), 1, false);
+        b.set_cpu(1, Some((2, 9)));
+        b.cpu_poses = cpu_poses;
+        let mut shown = None;
+        for _ in 0..60 * 60 {
+            if b.phase == Phase::Fight {
+                b.game.fight.fighters[0].health = 0;
+            }
+            b.step([Pad::default(); 2]);
+            if let Phase::Result { winner: Some(1) } = b.phase {
+                shown = Some(b.game.visible);
+                break;
+            }
+        }
+        assert_eq!(shown, Some(if cpu_poses { [false, true] } else { [true, false] }), "cpu_poses {cpu_poses}");
+    }
+}
+
+/// The match's call comes as its result shows (PS1, t3sim46: Survival's YOU WIN with the pose's first frame, not after
+/// it); in VS between two humans the winner calls its own name (0xC640 of its bank: Xiaoyu's after her time-up win).
+#[test]
+fn the_match_call_comes_as_the_result_shows() {
+    use kumite_game::bout::Announcement;
+    let Some(a) = assets() else { return };
+    let mut b = Bout::new(Game::load(&a, [MODEL_71, MODEL_79]).unwrap(), kumite_game::ai_data(&a).unwrap(), 1, false);
+    let mut called = None;
+    for _ in 0..60 * 60 {
+        if b.phase == Phase::Fight {
+            b.game.fight.fighters[1].health = 0;
+        }
+        b.step([Pad::default(); 2]);
+        if b.events.contains(&Announcement::Wins(0)) {
+            called = Some(b.phase);
+            break;
+        }
+    }
+    assert_eq!(called, Some(Phase::Result { winner: Some(0) }));
+    let s = kumite_game::sound::SoundData::load(&a).unwrap();
+    let file = s.winner_voice("m127", 7).map(|v| v.file);
+    assert_eq!(file.as_deref(), s.file(0xC640, "m127"));
+    assert!(file.is_some());
+}
+
+/// WINS follows the winner's own call once its name has ended (PS1 t3sim46 / t3sim47: 0x86DA 73 steps after
+/// Xiaoyu's 0xC640, 72 after Jin's, 48 after Gon's).
+#[test]
+fn wins_follows_the_winners_name_as_on_the_ps1() {
+    let Some(a) = assets() else { return };
+    let s = kumite_game::sound::SoundData::load(&a).unwrap();
+    for (bank, steps) in [("m127", 73), ("m143", 72), ("m239", 48)] {
+        let (after, wins) = s.winner_voice(bank, 0).and_then(|n| s.wins_after(&n)).unwrap();
+        assert_eq!(after, steps, "{bank}");
+        assert_eq!(Some(wins.file.as_path()), s.file(0x86DA, ""));
+    }
+}
+
+/// The round's winner is called after every round, not only the match's (PS1, t3sim47: VS 2P XIAOYU WINS!, JIN WINS!
+/// at 1-1, XIAOYU WINS!, each in its own voice; ARCADE's YOU WIN after round 1; 0x8003D7EC); START's skip mutes it.
+#[test]
+fn the_round_winner_is_called_after_every_round() {
+    use kumite_game::bout::Announcement;
+    let Some(a) = assets() else { return };
+    for (cpu, skip) in [(None, false), (Some((1, 6)), false), (None, true)] {
+        let mut b = bout(&a, [MODEL_71, MODEL_79], [None, cpu], false);
+        let mut calls = Vec::new();
+        for _ in 0..60 * 120 {
+            if b.phase == Phase::Fight {
+                // P2 loses round 1, P1 round 2
+                b.game.fight.fighters[if b.wins == [0, 0] { 1 } else { 0 }].health = 0;
+            }
+            if skip && matches!(b.phase, Phase::Replay { .. }) {
+                b.skip();
+            }
+            b.step([Pad::default(); 2]);
+            calls.extend(b.events.iter().filter(|e| matches!(e, Announcement::Wins(_) | Announcement::Draw)).map(|&e| (b.wins, e)));
+            if b.wins == [1, 1] && b.phase == Phase::Fight {
+                break;
+            }
+        }
+        let want = if skip { vec![] } else { vec![([1, 0], Announcement::Wins(0)), ([1, 1], Announcement::Wins(1))] };
+        assert_eq!(calls, want, "cpu {cpu:?} skip {skip}");
+    }
+}
+
 #[test]
 fn cpu_matches_are_deterministic() {
     let Some(a) = assets() else { return };
@@ -703,7 +894,7 @@ fn every_sound_code_in_the_table_has_a_sample() {
     // (music by character name: characters 0 and 20, roster.json's)
     let roster: serde_json::Value = kumite_sim::data::load(&a.root.join("gamedata/roster.json")).unwrap();
     let name = |id: usize| roster["characters"][id]["name"].as_str().unwrap().to_string();
-    assert!(s.music_for(&name(0)).is_some_and(|p| p.0.exists()) && s.music_for(&name(20)).is_some());
+    assert!(s.music_for(&name(0)).is_some_and(|p| p.file.exists()) && s.music_for(&name(20)).is_some());
 }
 
 fn sounds_of(a: &Assets, p1: &str, p2_human: bool) -> Vec<String> {
@@ -714,7 +905,8 @@ fn sounds_of(a: &Assets, p1: &str, p2_human: bool) -> Vec<String> {
     let mut out = Vec::new();
     for pad in parse_script(p1).unwrap() {
         b.step([pad, Pad::default()]);
-        for snd in s.step(&b, &mut last, ["m071", "m071"], [0, 0]) {
+        // (a voice keyed off has no file)
+        for snd in s.step(&b, &mut last, ["m071", "m071"], [0, 0]).into_iter().filter(|s| !s.file.as_os_str().is_empty()) {
             assert!(snd.file.exists(), "{}", snd.file.display());
             out.push(snd.file.file_name().unwrap().to_string_lossy().to_string() + "@" + &snd.file.parent().unwrap().file_name().unwrap().to_string_lossy());
         }
@@ -867,13 +1059,14 @@ fn duel(a: &Assets, models: [usize; 2], p1: &str, p2: &str, p2_human: bool, mut 
 fn hitting_an_attack_in_its_start_up_is_a_counter_hit() {
     let Some(a) = assets() else { return };
     // P2 starts d+4 (first active frame 14) just after P1's jab (active 8): the jab lands in its start-up
-    let (_, hits) = duel(&a, [MODEL_71, MODEL_71], "f*40,n*4,1,n*40", "n*46,d+4,n*40", false, |_, _| {});
+    let (g, hits) = duel(&a, [MODEL_71, MODEL_71], "f*40,n*4,1,n*40", "n*44,d+4,n*42", false, |_, _| {});
     let jab = hits.iter().find(|h| h.attacker == 0).expect("the jab lands");
     assert!(jab.counter, "{hits:?}");
-    assert!(jab.damage >= 7, "counter hits do 12/10 + a bonus: {hits:?}");
+    let zoned = jab.base_damage * g.fight.data.zone_percent.get(jab.zone).copied().unwrap_or(100) / 100;
+    assert!(jab.damage > zoned, "counter hits do 12/10 + a bonus: {hits:?}");
     // the same jab on an idle dummy is a normal hit
     let (_, normal) = duel(&a, [MODEL_71, MODEL_71], "f*40,n*4,1,n*40", "", false, |_, _| {});
-    assert!(!normal[0].counter && normal[0].damage < jab.damage, "{normal:?}");
+    assert!(!normal[0].counter, "{normal:?}");
 }
 
 #[test]
@@ -984,6 +1177,29 @@ fn a_hit_throws_the_red_spark_and_a_block_shows_the_blue_one() {
     assert!(most <= 3);
 }
 
+/// A throw's sparks as on the PS1 (#383): the attempt's contact is a hit without damage, its pink spark (0x800442DC sets
+/// +0xCE, 0x8004497C -> 0x80076BD0 index 1: as on the PS1's King 1+3, g1throw f01780); the throw's damage (0x800449B4)
+/// is not a hit slot's and shows nothing, not the red spark nor a heavy hit's character spark and light (35 here).
+#[test]
+fn a_throw_shows_the_pink_spark_at_its_grab_and_none_at_its_damage() {
+    let Some(a) = assets() else { return };
+    let data = Vfx::new(&a).data.expect("effects.json");
+    let (mut grab, mut damage, mut shown) = (false, false, false);
+    // (King's 1+3 on Paul: 35 damage on its frame 61)
+    with_vfx(&a, [95, MODEL_71], "f*20,1+3,n*120", "", |_, g, v| {
+        if g.fight.link.is_some() && !grab {
+            grab = v.slots.iter().flatten().any(|s| *s.strip.cells == *data.zero.cells);
+        }
+        if g.fight.hits.iter().any(|h| h.throw && h.damage >= 21) {
+            damage = true;
+            shown |= v.slots.iter().flatten().any(|s| s.age == 1) || v.hit_light().is_some();
+        }
+    });
+    assert!(damage, "the throw's damage");
+    assert!(grab, "the grab's pink spark");
+    assert!(!shown, "the throw's damage showed a spark or lit the fighters");
+}
+
 #[test]
 fn a_heavy_hit_adds_the_character_spark_its_light_and_flying_sparks() {
     let Some(a) = assets() else { return };
@@ -1006,7 +1222,10 @@ fn a_heavy_hit_adds_the_character_spark_its_light_and_flying_sparks() {
             if g.fight.hits.iter().any(|h| h.damage >= 21) {
                 lit = v.hit_light();
             }
-            particles = particles.max(v.particles.len());
+            // (the sim's objects, types 1 and 2, drawn from it)
+            let heavy = |o: &&kumite_sim::objects::Object| matches!(o.kind, kumite_sim::objects::Kind::Particle { .. } | kumite_sim::objects::Kind::Streak { .. });
+            particles = particles.max(g.fight.objects.list.iter().filter(heavy).count());
+            assert!(v.sprites().len() >= g.fight.objects.list.iter().filter(heavy).filter(|o| o.state == 1).count());
             charspark |= v.slots.iter().flatten().any(|s| *s.strip.cells == *own.strip.cells);
         }
         if lit.is_some() {
@@ -1087,6 +1306,42 @@ fn the_effect_atlas_has_the_game_palettes() {
     assert!(blue[2] > blue[0], "the block spark is blue: {blue:?}");
     let grey = avg(data.dust.cells[6]);
     assert!(grey[0].abs_diff(grey[2]) < 20, "the dust is grey: {grey:?}");
+}
+
+/// The K.O. replay shows the fight's effects as the PS1's does (#384, its effect log 0x8004A468 replayed by 0x8004A6BC):
+/// the lethal hit's red spark comes again, a heavy one's character spark, light and particles with it; it had none.
+#[test]
+fn the_ko_replay_shows_the_hits_effects_again() {
+    let Some(a) = assets() else { return };
+    let data = Vfx::new(&a).data.expect("effects.json");
+    let mut b = bout(&a, [MODEL_71, MODEL_79], [Some((2, 9)), Some((2, 9))], false);
+    let mut v = Vfx::new(&a);
+    // (a round won by a strike: a throw's lethal damage shows nothing, #383)
+    let (mut lethal, mut red, mut lit, mut particles) = (None, false, false, false);
+    for _ in 0..60 * 60 * 20 {
+        b.step([Pad::default(); 2]);
+        match b.replay_frame() {
+            Some(r) => v.replay(&b.game, r),
+            None => v.step(&b.game),
+        }
+        if let Some(h) = b.game.fight.hits.iter().find(|h| h.health <= 0 && !h.blocked).filter(|_| lethal.is_none()) {
+            lethal = Some((h.damage, h.throw));
+        }
+        if matches!(b.phase, Phase::Replay { .. }) {
+            red |= v.slots.iter().flatten().any(|s| s.age == 1 && *s.strip.cells == *data.spark.cells);
+            lit |= v.hit_light().is_some();
+            particles |= v.sprites().len() > v.slots.iter().flatten().count() + v.grounds.iter().flatten().map(|g| g.puffs.len()).sum::<usize>();
+        }
+        if matches!(b.phase, Phase::Result { .. }) && lethal.is_some_and(|l| !l.1) {
+            break;
+        }
+        if matches!(b.phase, Phase::Call) {
+            (lethal, red, lit, particles) = (None, false, false, false);
+        }
+    }
+    let (damage, _) = lethal.expect("a K.O. by a strike");
+    assert!(red, "the replay's red sparks");
+    assert_eq!((lit, particles), (damage >= 21, damage >= 21), "a heavy lethal hit's light and particles ({damage})");
 }
 
 /// After a K.O.: 90 frames, the half-speed replay of at least 150 frames on the replay camera, then the win pose
@@ -1188,7 +1443,7 @@ fn end_cameras_aim_at_the_fighter() {
         (seed >> 16) % n.max(1)
     };
     for b_variant in [false, true] {
-        let mut cam = kumite_sim::camera::EndCam::winner(&data, &p, b_variant, &mut random);
+        let mut cam = kumite_sim::camera::EndCam::winner(&data, &p, b_variant, 0, &mut random);
         let v = cam.step(&data, &p);
         let (eye, fwd, _) = kumite_game::view_camera(&v);
         let root = glam::Vec3::new(p.root[0] as f32, -p.root[1] as f32, -p.root[2] as f32) / kumite_game::UNITS;
@@ -1207,11 +1462,11 @@ fn end_cameras_aim_at_the_fighter() {
 #[test]
 fn render_camera_pitch_wraps() {
     use kumite_sim::camera::View;
-    let up = kumite_game::view_camera(&View { eye: [0, -737, -11517], pitch: 4075, yaw: 0, h: 500 }).1;
+    let up = kumite_game::view_camera(&View { eye: [0, -737, -11517], pitch: 4075, yaw: 0, h: 500, roll: 0 }).1;
     assert!(up.y > 0.0 && up.y < 0.1 && up.z < -0.99, "looks ahead and a little up: {up:?}");
-    let down = kumite_game::view_camera(&View { eye: [0, -7853, 0], pitch: 0x400, yaw: 0, h: 500 }).1;
+    let down = kumite_game::view_camera(&View { eye: [0, -7853, 0], pitch: 0x400, yaw: 0, h: 500, roll: 0 }).1;
     assert!(down.y < -0.99 && down.is_finite(), "straight down: {down:?}");
-    let level = kumite_game::view_camera(&View { eye: [0, -1000, -5000], pitch: 0, yaw: 0, h: 500 }).1;
+    let level = kumite_game::view_camera(&View { eye: [0, -1000, -5000], pitch: 0, yaw: 0, h: 500, roll: 0 }).1;
     assert!(level.y.abs() < 1e-6);
 }
 
@@ -1250,6 +1505,26 @@ fn win_poses_play_their_sound_scripts() {
     eprintln!("{heard:?}");
     assert!(heard.iter().any(|(f, p)| (100..115).contains(f) && p.contains("m071")), "Character 0's win voice: {heard:?}");
     assert!(heard.iter().any(|(f, _)| (30..45).contains(f)), "the whoosh: {heard:?}");
+}
+
+/// Gun Jack's intro (script 386, PCSX-Redux): his motor hum (0xC010, voice 0) loops from frame 20 until the script's
+/// type-0 entry keys it off at frame 100, then the pistons (0x60C4) each cut the last on voice 8.
+#[test]
+fn gun_jacks_intro_hum_loops_until_keyed_off() {
+    let Some(a) = assets() else { return };
+    let sound = kumite_game::sound::SoundData::load(&a).unwrap();
+    let mut b = bout(&a, [207, MODEL_71], [None, None], true);
+    let mut last = kumite_game::sound::SoundState::default();
+    let mut heard = Vec::new();
+    for f in 0..200 {
+        b.step([Pad::default(); 2]);
+        heard.extend(sound.step(&b, &mut last, ["m207", "m071"], [17, 0]).into_iter().map(|s| (f, s)));
+    }
+    let hum: Vec<_> = heard.iter().filter(|(_, s)| s.file.ends_with("m207/16.wav")).collect();
+    assert!(hum.len() == 1 && hum[0].1.voice == Some(0) && hum[0].1.loop_at.is_some(), "one looping hum: {hum:?}");
+    let off = heard.iter().find(|(_, s)| s.file.as_os_str().is_empty() && s.voice == Some(0)).map(|h| h.0);
+    assert_eq!(off.map(|f| f - hum[0].0), Some(80), "keyed off 80 frames on: {heard:?}");
+    assert!(heard.iter().filter(|(_, s)| s.file.ends_with("sys/05.wav")).all(|(_, s)| s.voice == Some(8)), "{heard:?}");
 }
 
 /// No hit leaves the victim stuck: every damaging move of two characters lands on a walking opponent, who must
@@ -1476,7 +1751,7 @@ fn two_throws_on_the_same_frame_go_to_the_frame_parity() {
     // both Pauls press 1+3 together, close: one throws the other; one frame later the other one wins
     let winner = |wait: usize| {
         let (g, _) = duel(&a, [MODEL_71, MODEL_71], &format!("f*30,n*{wait},1+3,n*200"), &format!("n*30,n*{wait},1+3,n*200"), true, |_, _| {});
-        let thrown: Vec<bool> = g.fight.fighters.iter().map(|f| f.health < f.max_health * ONE).collect();
+        let thrown: Vec<bool> = g.fight.fighters.iter().map(|f| f.health < f.max_health).collect();
         thrown
     };
     let (w1, w2) = (winner(14), winner(15));
@@ -1577,7 +1852,8 @@ fn heads_follow_the_opponent() {
 }
 
 /// Jumps and hops drift along the facing over their jump window (record +0x16, 0x8003F3A8): Character 0's held u/f
-/// jump goes 7.2 units a frame forward, u/b 5.4 back, u straight up; a tapped u/f hops forward.
+/// jump goes 57.6 units a frame forward, u/b 43.2 back, u straight up; a tapped u/f hops forward (the scale of Jin's
+/// jump on the PS1, tests/ball.rs).
 #[test]
 fn jumps_drift_forward_and_back() {
     let Some(a) = assets() else { return };
@@ -1592,10 +1868,10 @@ fn jumps_drift_forward_and_back() {
     };
     let (f, b, u, hop) = (travel("n*60,u/f*40,n*30"), travel("n*60,u/b*40,n*30"), travel("n*60,u*40,n*30"), travel("n*60,u/f*3,n*60"));
     eprintln!("u/f {f}, u/b {b}, u {u}, hop {hop}");
-    assert!((200.0..250.0).contains(&f), "forward jump {f}");
-    assert!((-190.0..-150.0).contains(&b), "back jump {b}");
+    assert!((1700.0..1850.0).contains(&f), "forward jump {f}");
+    assert!((-1420.0..-1280.0).contains(&b), "back jump {b}");
     assert!(u.abs() < 10.0, "neutral jump {u}");
-    assert!((100.0..150.0).contains(&hop), "forward hop {hop}");
+    assert!((950.0..1050.0).contains(&hop), "forward hop {hop}");
 }
 
 /// Fighters blink (faces.json, 0x80034100): shut 4 frames at a time, open (rand & 0xFE) + 1 frames.
@@ -1753,7 +2029,7 @@ fn jump_and_landing_sounds() {
     let mut out = Vec::new();
     for (k, pad) in p1.into_iter().enumerate() {
         b.step([pad, p2.get(k).copied().unwrap_or_default()]);
-        for snd in s.step(&b, &mut last, ["m071", "m079"], [0, 1]) {
+        for snd in s.step(&b, &mut last, ["m071", "m079"], [0, 1]).into_iter().filter(|s| !s.file.as_os_str().is_empty()) {
             out.push(snd.file.file_name().unwrap().to_string_lossy().to_string() + "@" + &snd.file.parent().unwrap().file_name().unwrap().to_string_lossy());
         }
     }
@@ -1828,7 +2104,7 @@ fn extra_fighters_attacks_cry_random_voices_and_throws_play_their_scripts() {
         let mut out = Vec::new();
         for pad in parse_script(script).unwrap() {
             b.step([pad, Pad::default()]);
-            for x in s.step(&b, &mut state, ["m900", "m071"], [23, 0]) {
+            for x in s.step(&b, &mut state, ["m900", "m071"], [23, 0]).into_iter().filter(|x| !x.file.as_os_str().is_empty()) {
                 out.push(x.file.strip_prefix(a.root.join("audio/sfx")).unwrap().to_string_lossy().to_string());
             }
         }
@@ -1842,6 +2118,283 @@ fn extra_fighters_attacks_cry_random_voices_and_throws_play_their_scripts() {
     let throw = run("f*40,n*2,1+3,n*150");
     assert!(throw.iter().any(|f| f.starts_with("m900/s")), "throw: {throw:?}");
     assert!(throw.iter().any(|f| f.starts_with("m071/")), "victim's voice: {throw:?}");
+}
+
+/// The Tekken 2 fighters' throws (Kazuya's, Jun's) from either side: the victim plays the move of the thrower's
+/// install entry (throw_victims, kept in install order: it once played another fighter's alias and was never let go),
+/// loses health and is let go. And out of their own walks they throw, guard walking back and sidestep, as out of
+/// Tekken 3's.
+#[test]
+fn extra_fighters_throw_guard_and_sidestep_out_of_a_walk() {
+    let Some(a) = assets() else { return };
+    let index: MovesetIndex = kumite_sim::data::load(&a.root.join("gamedata/movesets/index.json")).unwrap();
+    for model in [900, 938].into_iter().filter(|m| index.models.iter().any(|x| x.model_record == *m)) {
+        for (seat, throw) in [(0, "1+3"), (1, "1+3"), (0, "2+4"), (1, "2+4")] {
+            let mut g = Game::load(&a, if seat == 0 { [model, MODEL_71] } else { [MODEL_71, model] }).unwrap();
+            g.fight.fighters[1 - seat].guard_input = false;
+            // (in throwing range: 1000 apart)
+            let to = g.fight.fighters[1 - seat].position;
+            g.fight.fighters[seat].position = to + (g.fight.fighters[seat].position - to).normalize() * 1000.0;
+            let (mut linked, hp) = (false, g.fight.fighters[1 - seat].health);
+            for pad in parse_script(&format!("n*2,{throw},n*400")).unwrap() {
+                let mut pads = [Pad::default(); 2];
+                pads[seat] = pad;
+                g.step(pads);
+                linked |= g.fight.link.is_some();
+            }
+            let victim = &g.fight.fighters[1 - seat];
+            assert!(
+                linked && g.fight.link.is_none() && victim.health < hp,
+                "model {model} {throw} from P{}: linked {linked}, let go {}, health {} of {hp}",
+                seat + 1,
+                g.fight.link.is_none(),
+                victim.health
+            );
+        }
+        let walk = |script: &str, p2: &str| {
+            let mut g = Game::load(&a, [model, MODEL_71]).unwrap();
+            let (pads, p2) = (parse_script(script).unwrap(), parse_script(p2).unwrap());
+            let mut anims = Vec::new();
+            for (k, &pad) in pads.iter().enumerate() {
+                g.step([pad, p2.get(k).copied().unwrap_or_default()]);
+                anims.push(g.fight.fighters[0].animation(&g.fight.data).0.to_string());
+            }
+            (g, anims)
+        };
+        let (g, _) = walk("f*30,b*60", "n*40,1,n*14,1,n*14,1,n*30");
+        assert_eq!(g.fight.fighters[0].health, g.fight.fighters[0].max_health, "model {model}: walking back guards");
+        let (g, _) = walk("f*30,1+3,n*200", "");
+        assert!(g.fight.fighters[1].health < g.fight.fighters[1].max_health, "model {model}: a throw out of the walk");
+        let (_, anims) = walk("f*12,u,n*30", "");
+        assert!(anims.iter().any(|a| a == "common_313"), "model {model}: a sidestep out of the walk: {anims:?}");
+    }
+}
+
+/// The extra fighters pose as in Tekken 2: their own win poses (its slots 0x19B..0x19E, Tekken 2 motions), and no
+/// intro (a round starts in the stance), not their donor's.
+#[test]
+fn extra_fighters_win_with_their_own_poses_and_start_in_the_stance() {
+    let Some(a) = assets() else { return };
+    let index: MovesetIndex = kumite_sim::data::load(&a.root.join("gamedata/movesets/index.json")).unwrap();
+    for model in [900, 938].into_iter().filter(|m| index.models.iter().any(|x| x.model_record == *m)) {
+        let mut g = Game::load(&a, [model, MODEL_71]).unwrap();
+        let mut anim = |alias: usize| {
+            let f = &mut g.fight.fighters[0];
+            assert!(f.play_alias(alias), "model {model}: alias {alias:#x}");
+            f.animation(&g.fight.data).0.to_string()
+        };
+        let stance = anim(3);
+        for alias in [0, 1, 2] {
+            assert_eq!(anim(alias), stance, "model {model}: intro alias {alias}");
+        }
+        for alias in kumite_game::bout::WIN_POSES {
+            assert!(anim(alias).starts_with("t2m_"), "model {model}: win pose {alias:#x} is Tekken 2's");
+        }
+    }
+}
+
+/// The Tekken 2 fighters (Kazuya's, Jun's) move as Tekken 3's: a dash held on runs into the Ultimate Tackle (it had
+/// stopped in a walk), a backdash held back goes on backdashing (it had cut into a walk back), and walking at an
+/// opponent who stepped aside turns to face him (it had walked on askew).
+#[test]
+fn extra_fighters_run_into_the_tackle_backdash_and_face_as_they_walk() {
+    let Some(a) = assets() else { return };
+    let index: MovesetIndex = kumite_sim::data::load(&a.root.join("gamedata/movesets/index.json")).unwrap();
+    for model in [900, 938].into_iter().filter(|m| index.models.iter().any(|x| x.model_record == *m)) {
+        let run = |p1: &str, p2: &str, apart: f32| {
+            let mut g = load_vs_dummy(&a, [model, MODEL_71]);
+            let to = g.fight.fighters[1].position;
+            g.fight.fighters[0].position = to + (g.fight.fighters[0].position - to).normalize() * apart;
+            let (p1, p2) = (parse_script(p1).unwrap(), parse_script(p2).unwrap());
+            let mut anims = Vec::new();
+            for (k, &pad) in p1.iter().enumerate() {
+                g.step([pad, p2.get(k).copied().unwrap_or_default()]);
+                anims.push(g.fight.fighters[0].animation(&g.fight.data).0.to_string());
+            }
+            (g, anims)
+        };
+        // (common_270: Tekken 3's Ultimate Tackle, as Law's run ends in it; common_231: the walk back)
+        let (g, anims) = run("n*2,f,n,f*90", "", 4000.0);
+        assert!(anims.iter().any(|x| x == "common_270") && g.fight.fighters[1].health < g.fight.fighters[1].max_health, "model {model}: the run's tackle: {anims:?}");
+        let (_, anims) = run("n*2,b,n,b*40", "", 2000.0);
+        assert!(!anims.iter().any(|x| x == "common_231"), "model {model}: the held backdash: {anims:?}");
+        let (g, _) = run("n*70,f*40", "n*2,u,n*60", 2000.0);
+        let (f, o) = (&g.fight.fighters[0], &g.fight.fighters[1]);
+        let d = o.root() - f.root();
+        let off = (f.yaw - d.x.atan2(d.z)).to_degrees().rem_euclid(360.0);
+        assert!(off.min(360.0 - off) < 5.0, "model {model}: {off} degrees off the opponent after walking at him");
+    }
+}
+
+/// The Tekken 2 fighters' heavy hits (21 or more) show a character spark and light the fighters, as Tekken 3's do:
+/// their donor's (Kazuya's Jin's, Jun's Julia's). They had the red spark and the particles alone.
+#[test]
+fn extra_fighters_heavy_hits_show_a_character_spark_and_its_light() {
+    let Some(a) = assets() else { return };
+    let index: MovesetIndex = kumite_sim::data::load(&a.root.join("gamedata/movesets/index.json")).unwrap();
+    let data = Vfx::new(&a).data.expect("effects.json");
+    for m in index.models.iter().filter(|m| [900, 938].contains(&m.model_record)) {
+        let spark = data.characters.get(&m.model_record).unwrap_or_else(|| panic!("model {}: no character spark", m.model_record));
+        let ms = moveset(&a, &m.moveset_file);
+        let heavy: Vec<usize> = (0..ms.moves.len()).filter(|&i| ms.moves[i].damage >= 21 && ms.moves[i].damage_type != 1 && ms.moves[i].anim.starts_with("t2m_")).collect();
+        let mut lit = None;
+        'out: for &index in heavy.iter().take(12) {
+            for walk in (10..60).step_by(10) {
+                let mut g = load_vs_dummy(&a, [m.model_record, MODEL_71]);
+                let mut v = Vfx::new(&a);
+                for pad in parse_script(&format!("f*{walk}")).unwrap() {
+                    g.step([pad, Pad::default()]);
+                }
+                g.fight.fighters[0].play(kumite_sim::Current { bank: Bank::Own, index });
+                for _ in 0..120 {
+                    g.step([Pad::default(); 2]);
+                    v.step(&g);
+                    if g.fight.hits.iter().any(|h| h.attacker == 0 && !h.blocked && h.damage.max(h.base_damage) >= 21) {
+                        lit = v.hit_light().map(|l| (l, v.slots.iter().flatten().any(|s| *s.strip.cells == *spark.strip.cells)));
+                        break 'out;
+                    }
+                }
+            }
+        }
+        let ((colour, _, _), shown) = lit.unwrap_or_else(|| panic!("model {}: no heavy hit lit the fighters", m.model_record));
+        assert!(colour == spark.light && shown, "model {}: the character spark and its light", m.model_record);
+    }
+}
+
+/// Tekken 2 Kuma's Double Hammer (1+2) knocks its victim down as in Tekken 2 (its victim's root rises 46 mm, then
+/// falls), not up into the air: it once took a Tekken 3 Kuma launcher's reaction (Paul flew 4.3 m high).
+#[test]
+fn tekken_2_kumas_double_hammer_knocks_down_without_a_launch() {
+    let Some(a) = assets() else { return };
+    let index: MovesetIndex = kumite_sim::data::load(&a.root.join("gamedata/movesets/index.json")).unwrap();
+    let Some(m) = index.models.iter().find(|m| m.model_record == 930) else { return };
+    let ms = moveset(&a, &m.moveset_file);
+    let aliases = ms.aliases.as_ref().unwrap();
+    let hammer = (0..aliases.len()).find(|&k| aliases[k].bank == Bank::Own && aliases[k].index.is_some_and(|i| ms.moves[i].anim == "t2m_071")).expect("the Double Hammer");
+    // (the victim's clips after the hit, Paul's: the highest their root goes, metres)
+    let paul = a.character(MODEL_71).unwrap();
+    let (mut hit, mut high) = (false, 0.0f32);
+    for walk in (0..60).step_by(5) {
+        let mut g = load_vs_dummy(&a, [930, MODEL_71]);
+        for pad in parse_script(&format!("n*2,f*{walk}")).unwrap() {
+            g.step([pad, Pad::default()]);
+        }
+        assert!(g.fight.fighters[0].play_alias(hammer));
+        for _ in 0..150 {
+            g.step([Pad::default(); 2]);
+            hit |= g.fight.hits.iter().any(|h| h.attacker == 0 && !h.blocked);
+            if let Some(c) = paul.clip(g.fight.fighters[1].animation(&g.fight.data).0).filter(|_| hit) {
+                high = paul.clips[c].translations.iter().flatten().flatten().fold(high, |h, t| h.max(t.y));
+            }
+        }
+        if hit {
+            break;
+        }
+    }
+    assert!(hit, "the Double Hammer hits");
+    assert!(high < 1.5, "the victim flew {high} m high");
+}
+
+/// Tekken 2's Hong Kong (Lei's stage, 65 here) animates its floor's lights: three CLUT animations as texture channels.
+#[test]
+fn the_tekken_2_hong_kong_floor_lights_animate() {
+    let Some(a) = assets() else { return };
+    let Ok(stage) = a.stage(65) else { return eprintln!("skipping: no Tekken 2 pack") };
+    assert_eq!(stage.channels.len(), 3);
+}
+
+/// Every Tekken 2 fighter's every throw (the 1+3 / 2+4 attempts and the command throws, each link of their lists:
+/// front, back, the sides, a held direction's variant) against Tekken 3's Paul and another Tekken 2 fighter: on the
+/// link frame the victim plays the thrower's victim move, and it loses health before it is let go. (Against another
+/// Tekken 2 fighter the victim once played its own set's alias of that number, free; the command throws struck.)
+#[test]
+fn extra_fighters_every_throw_links_its_victim() {
+    let Some(a) = assets() else { return };
+    let index: MovesetIndex = kumite_sim::data::load(&a.root.join("gamedata/movesets/index.json")).unwrap();
+    let mut models: Vec<(usize, String)> = Vec::new();
+    for m in index.models.iter().filter(|m| m.moveset_file.starts_with("moveset_t2_")) {
+        if !models.iter().any(|x| x.1 == m.moveset_file) {
+            models.push((m.model_record, m.moveset_file.clone()));
+        }
+    }
+    let (mut checked, mut failed) = (0, Vec::new());
+    for (model, file) in &models {
+        let ms = moveset(&a, file);
+        let aliases = ms.aliases.as_ref().unwrap();
+        let own = |alias: usize| aliases.get(alias).filter(|r| r.bank == Bank::Own).and_then(|r| r.index);
+        // the attempts (grabs, damage type 1) and their links to Tekken 2 throws
+        let mut links = Vec::new();
+        for (alias, i) in (0..aliases.len()).filter_map(|k| own(k).map(|i| (k, i))) {
+            let m = &ms.moves[i];
+            if m.damage_type != 1 || links.iter().any(|l: &(usize, usize, u32, u32, usize)| l.1 == i) {
+                continue;
+            }
+            for c in ms.cancels[m.cancel_start..].iter().take_while(|c| c.kind != kumite_sim::data::CancelKind::End) {
+                if c.transition == kumite_sim::TRANSITION_LINK && (2..=5).contains(&c.cond) && own(c.dest).is_some_and(|t| ms.moves[t].anim.starts_with("t2")) {
+                    links.push((alias, i, c.cond, c.cmd, c.dest));
+                }
+            }
+        }
+        let other = if *model == 900 { 938 } else { 900 };
+        for (k, &(attempt, _, cond, cmd, thrower)) in links.iter().enumerate() {
+            let (opp, seat) = [(MODEL_71, 0), (other, 1), (MODEL_71, 1), (other, 0)][k % 4];
+            // (Tekken 3's throw codes: 2 front, 3 back, 4 / 5 the sides)
+            let turns: &[f32] = match cond {
+                2 => &[0.0],
+                3 => &[std::f32::consts::PI],
+                _ => &[std::f32::consts::FRAC_PI_2, -std::f32::consts::FRAC_PI_2],
+            };
+            // a held direction picks a variant (the pad's: P2 faces left)
+            let mut dirs = ["d/b", "d", "d/f", "b", "n", "f", "u/b", "u", "u/f"];
+            if seat == 1 {
+                dirs = ["d/f", "d", "d/b", "f", "n", "b", "u/f", "u", "u/b"];
+            }
+            let dir = (5..14).find(|b| cmd >> b & 1 != 0).map_or("n", |b| dirs[b - 5]);
+            let mut outcome = String::from("no link");
+            for &turn in turns {
+                let mut g = Game::load(&a, if seat == 0 { [*model, opp] } else { [opp, *model] }).unwrap();
+                let v = 1 - seat;
+                g.fight.fighters[v].guard_input = false;
+                let to = g.fight.fighters[v].position;
+                g.fight.fighters[seat].position = to + (g.fight.fighters[seat].position - to).normalize() * 800.0;
+                let f = &mut g.fight.fighters[v];
+                (f.yaw, f.root_yaw) = (f.yaw + turn, f.root_yaw + turn);
+                let hp = g.fight.fighters[v].health;
+                g.step([Pad::default(); 2]);
+                assert!(g.fight.fighters[seat].play_alias(attempt));
+                let mut pads = [Pad::default(); 2];
+                pads[seat] = parse_script(dir).unwrap()[0];
+                let (mut linked, mut victim) = (false, None);
+                for _ in 0..400 {
+                    g.step(pads);
+                    if !linked && g.fight.link.is_some() {
+                        linked = true;
+                        let (t, vf, gd) = (&g.fight.fighters[seat], &g.fight.fighters[v], &g.fight.data);
+                        if t.current.index != own(thrower).unwrap() {
+                            break;
+                        }
+                        let entry = gd.reactions.throw_victims.entries[ms.moves[t.current.index].reaction.index];
+                        let want = kumite_sim::Current { bank: Bank::Partner, index: own(entry).unwrap() };
+                        victim = Some(vf.current == want);
+                    }
+                    if linked && g.fight.link.is_none() {
+                        break;
+                    }
+                }
+                let hurt = g.fight.fighters[v].health < hp;
+                outcome = format!("victim move {victim:?}, hurt {hurt}, let go {}", g.fight.link.is_none());
+                if victim == Some(true) && hurt && g.fight.link.is_none() {
+                    break;
+                }
+            }
+            checked += 1;
+            if !outcome.starts_with("victim move Some(true), hurt true, let go true") {
+                failed.push(format!("{file} alias {attempt:#x} cond {cond} {dir} (P{} vs {opp}): {outcome}", seat + 1));
+            }
+        }
+    }
+    eprintln!("{checked} throws checked");
+    assert!(failed.is_empty(), "{} of {checked}:\n{}", failed.len(), failed.join("\n"));
 }
 
 /// An extra level's walls hold the fighters: walking back stops at the wall (a blocked column 3 m behind
@@ -2024,7 +2577,7 @@ fn fighters_groan_shout_and_scream() {
             b.game.fight.fighters[1].health = 2 * ONE;
         }
         b.step([pad, Pad::default()]);
-        let out = s.step(&b, &mut state, ["m071", "m071"], [0, 0]);
+        let out: Vec<_> = s.step(&b, &mut state, ["m071", "m071"], [0, 0]).into_iter().filter(|x| !x.file.as_os_str().is_empty()).collect();
         voices += out.iter().filter(|x| x.file.parent().unwrap().ends_with("m071")).count();
         if b.game.fight.fighters[1].health <= 0 && !ko {
             ko = true;
@@ -2053,7 +2606,7 @@ fn an_extra_fighter_swings_and_lands_with_its_own_sounds() {
     let mut heard = Vec::new();
     for pad in parse_script("f*40,n*4,f+2,n*40").unwrap() {
         b.step([pad, Pad::default()]);
-        for x in s.step(&b, &mut state, ["m935", "m071"], [row, 0]) {
+        for x in s.step(&b, &mut state, ["m935", "m071"], [row, 0]).into_iter().filter(|x| !x.file.as_os_str().is_empty()) {
             heard.push(x.file.strip_prefix(a.root.join("audio/sfx")).unwrap().display().to_string());
         }
     }
@@ -2116,6 +2669,44 @@ fn a_wooden_fighter_knocks_as_wood() {
     assert!(heard, "a wood knock");
 }
 
+/// Character 15 copies (0x8004F2DC): every round it has one of fifteen fighters' movesets, never its own, each move's
+/// clip on its own skeleton; its stick (`bone_21`) is drawn only as the sword fighter (0x8003615C: moveset 4).
+#[test]
+fn the_copying_character_takes_a_fighter_each_round() {
+    let Some(a) = assets() else { return };
+    const MODEL_191: usize = 191;
+    let mut game = Game::load(&a, [MODEL_191, MODEL_71]).unwrap();
+    let own_nodes = game.bodies[0].character.nodes.len();
+    let stick = game.bodies[0].character.nodes.iter().position(|n| n.name == "bone_21").expect("the stick");
+    assert_eq!(game.fight.fighters[0].moveset.moveset_id, Some(9), "the setup's fighter before the first round");
+    assert!(game.copiers[0].is_some() && game.copiers[1].is_none());
+    let pool = game.copiers[0].as_ref().unwrap().pool.clone();
+    assert_eq!(pool.iter().map(|p| p.0).collect::<Vec<_>>(), [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 16]);
+    for (k, &(id, _)) in pool.iter().enumerate() {
+        game.copy_as(0, k);
+        game.reset_round();
+        let (f, body) = (&game.fight.fighters[0], &game.bodies[0]);
+        assert_eq!((f.moveset.moveset_id, f.character, body.model_record), (Some(id), Some(15), MODEL_191));
+        assert_eq!(body.character.nodes.len(), own_nodes);
+        for m in &f.moveset.moves {
+            assert!(m.anim.is_empty() || !m.anim.starts_with("motion_") || body.character.clip(&m.anim).is_some(), "moveset {id}: no clip {}", m.anim);
+        }
+        let (pose, _) = game.pose(0);
+        assert!(pose.iter().all(|m| m.is_finite()));
+        let shown = pose[stick].x_axis.length() > 0.5;
+        assert_eq!(shown, id == 4, "moveset {id}: the stick");
+    }
+    // a bout draws for every round, the same from the same start
+    let picks = || {
+        let mut b = Bout::new(Game::load(&a, [MODEL_191, MODEL_191]).unwrap(), kumite_game::ai_data(&a).unwrap(), 2, false);
+        b.step([Pad::default(); 2]);
+        [0, 1].map(|i| b.game.fight.fighters[i].moveset.moveset_id)
+    };
+    let first = picks();
+    assert!(first.iter().all(|id| id.is_some_and(|id| pool.iter().any(|p| p.0 == id))), "{first:?}");
+    assert_eq!(first, picks());
+}
+
 /// A huge count is an error, not terabytes asked for (found by fuzzing).
 #[test]
 fn a_script_too_long_is_an_error() {
@@ -2168,4 +2759,219 @@ fn the_rules_of_particular_moves_are_the_originals() {
     assert_eq!(b.self_charge, Some((4, 0x181)));
     let s = &b.sounds;
     assert_eq!([s.serve, s.drop, s.bounce, s.pop, s.smash, s.hit[0], s.hit[1], s.guarded, s.bump], [0x4CE8, 0x4CE9, 0x4E6E, 0x7082, 0x4DAF, 0x4DAF, 0x4E6D, 0x7043, 0x704E]);
+}
+
+/// Tekken 2's King (model 910): over a clip change his tail goes over to the new clip's swing on his hips, not where
+/// the last clip's hips were (the body snaps; before, the tail was blended in the body's space and hung in the air).
+#[test]
+fn a_tekken_2_tail_stays_on_the_hips_over_a_clip_change() {
+    let Some(a) = assets() else { return };
+    let Ok(g) = Game::load(&a, [910, MODEL_71]) else { return eprintln!("the Tekken 2 pack is not there: skipped") };
+    let c = &g.bodies[0].character;
+    let node = |name: &str| c.nodes.iter().position(|n| n.name == name).unwrap();
+    let (pelvis, tail) = (node("pelvis"), node("chain0_0"));
+    let at = |clip: usize, frame: usize| c.pose(clip, frame, true);
+    let end = at(0, c.clips[0].frames.saturating_sub(1));
+    // the clip whose first pose has the hips farthest from the stance's last
+    let moved = |clip: usize| at(clip, 0)[pelvis].w_axis.distance(end[pelvis].w_axis);
+    let b = (1..c.clips.len()).max_by(|&x, &y| moved(x).total_cmp(&moved(y))).unwrap();
+    assert!(moved(b) > 0.3, "the hips move between the clips");
+    let mut blend = kumite_game::SecondaryBlend::default();
+    blend.apply(c, Some((0, false)), 1, &mut end.clone());
+    for f in 0..kumite_game::SECONDARY_BLEND as usize {
+        let mut p = at(b, f);
+        blend.apply(c, Some((b, false)), 2 + f as u64, &mut p);
+        let off = p[tail].w_axis.distance(at(b, f)[tail].w_axis);
+        assert!(off < 0.01, "frame {f}: the tail's root {off} m off the hips");
+    }
+}
+
+/// Nina's f+1+2 knocks Paul back into common_189, an airborne state with a jump window (1..33) and no ground impact of
+/// its own: its last frame lands with the juggle landing's dust (0x8004033C -> 0x80040880), as the PS1 does
+/// (PCSX-Redux: 0x8004AC84 on P2's reaction frame 33).
+#[test]
+fn a_knockback_raises_dust_where_it_lands() {
+    let Some(a) = assets() else { return };
+    let index = moveset(&a, "moveset_05.json").moves.iter().position(|m| m.anim == "motion_070").unwrap();
+    let mut g = load_vs_dummy(&a, [111, MODEL_71]);
+    let mut v = Vfx::new(&a);
+    for pad in parse_script("f*10").unwrap() {
+        g.step([pad, Pad::default()]);
+    }
+    g.fight.fighters[0].play(kumite_sim::Current { bank: Bank::Own, index });
+    let mut dust = None;
+    for _ in 0..120 {
+        g.step([Pad::default(); 2]);
+        v.step(&g);
+        let f = &g.fight.fighters[1];
+        if dust.is_none() && v.grounds.iter().flatten().count() > 0 {
+            dust = Some((f.current_move(&g.fight.data).anim.clone(), f.frame, f.landing));
+        }
+    }
+    assert_eq!(dust, Some(("common_189".to_string(), 33, 1)), "the knockback lands with dust and the landing sound");
+}
+
+/// Angel and Alex play Devil's and Roger's Tekken 2 moves (#378: one set on the disc, its character gates testing the
+/// select slot, 0x800949B8; Angel had 86 of Devil's 103, Alex 116 of Roger's 118): the same moves and commands, only
+/// their voices, strike paths and throw victims their own.
+#[test]
+fn second_slot_costumes_play_the_first_ones_moves() {
+    let Some(a) = assets() else { return };
+    if !a.root.join("gamedata/movesets/moveset_t2_angel.json").exists() {
+        return eprintln!("the Tekken 2 pack is not there: skipped");
+    }
+    for (first, second) in [("devil", "angel"), ("roger", "alex")] {
+        let (f, s) = (moveset(&a, &format!("moveset_t2_{first}.json")), moveset(&a, &format!("moveset_t2_{second}.json")));
+        let anims = |m: &Moveset| m.moves.iter().map(|m| m.anim.clone()).collect::<Vec<_>>();
+        assert_eq!(anims(&f), anims(&s), "{second}'s moves are {first}'s");
+        let cancels = |m: &Moveset| m.cancels.iter().map(|c| format!("{c:?}")).collect::<Vec<_>>();
+        assert_eq!(cancels(&f), cancels(&s), "{second}'s commands are {first}'s");
+    }
+}
+
+/// The Tekken 2 fighters play none of their Tekken 3 donor's own moves (#302: Ganryu, on King's system, did King's
+/// chain throws): no button of any list (the set's, the common set's, the shared ones) enters a donor move (the set's
+/// moves before its first Tekken 2 one) playing one of the donor's own motions, and no throw links into the donor's own
+/// throws; the victims' moves stay. Standing up out of a crouch, f+1 is Tekken 2's (it was the donor's).
+#[test]
+fn extra_fighters_play_no_move_of_their_donor() {
+    let Some(a) = assets() else { return };
+    let index: MovesetIndex = kumite_sim::data::load(&a.root.join("gamedata/movesets/index.json")).unwrap();
+    let Some(g) = index.models.iter().find(|m| m.moveset_file == "moveset_t2_ganryu.json").map(|m| Game::load(&a, [m.model_record, MODEL_71]).unwrap()) else { return };
+    let gd = &g.fight.data;
+    // (where the common moves go on, and the throw victims' and hit reactions' moves)
+    let getups: Vec<usize> =
+        gd.common.moves.iter().map(|m| m.next.alias).chain(gd.reactions.throw_victims.entries.iter().copied()).chain(gd.reactions.entries.iter().flat_map(|e| e.victims.iter().copied())).collect();
+    let mut files: Vec<&str> = index.models.iter().map(|m| m.moveset_file.as_str()).filter(|f| f.starts_with("moveset_t2_")).collect();
+    files.sort();
+    files.dedup();
+    assert_eq!(files.len(), 25);
+    let mut found = Vec::new();
+    for file in files {
+        let ms = moveset(&a, file);
+        let aliases = ms.aliases.as_ref().unwrap();
+        // (the stance, a donor move, plays Tekken 2's motion)
+        let stance = aliases[3].index;
+        let n_donor = (0..ms.moves.len()).find(|&i| ms.moves[i].anim.starts_with("t2") && Some(i) != stance).unwrap();
+        for c in ms.cancels.iter().chain(&gd.common.cancels).chain(&gd.shared.shared_cancels.entries) {
+            if !matches!(c.kind, kumite_sim::data::CancelKind::Command | kumite_sim::data::CancelKind::Sequence) || getups.contains(&c.dest) {
+                continue;
+            }
+            let Some(m) = aliases.get(c.dest).filter(|r| r.bank == Bank::Own).and_then(|r| r.index).filter(|&m| m < n_donor) else { continue };
+            let mv = &ms.moves[m];
+            let button = c.cmd & 0xC000 == 0 && c.cmd & 0xF != 0;
+            let own_motion = mv.anim.starts_with("motion_");
+            if own_motion && (button || c.transition & 0x7F == kumite_sim::TRANSITION_LINK) {
+                found.push(format!("{file}: alias {} ({})", c.dest, mv.anim));
+            }
+        }
+    }
+    found.dedup();
+    let sets: std::collections::BTreeSet<&str> = found.iter().filter_map(|x| x.split(':').next()).collect();
+    assert!(found.is_empty(), "{} donor moves in {} sets, e.g. {:?}", found.len(), sets.len(), &found[..found.len().min(8)]);
+    for file in ["moveset_t2_ganryu.json", "moveset_t2_jun.json"] {
+        let model = index.models.iter().find(|m| m.moveset_file == file).unwrap().model_record;
+        let ms = moveset(&a, file);
+        let stance = &ms.moves[ms.aliases.as_ref().unwrap()[3].index.unwrap()].anim;
+        let mut g = load_vs_dummy(&a, [model, MODEL_71]);
+        let mut anims = Vec::new();
+        for pad in parse_script("d*20,n,f+1,n*40").unwrap() {
+            g.step([pad, Pad::default()]);
+            let anim = g.fight.fighters[0].animation(&g.fight.data).0.to_string();
+            if anims.last() != Some(&anim) {
+                anims.push(anim);
+            }
+        }
+        assert!(anims.iter().any(|x| x.starts_with("t2") && x != stance), "{file}: f+1 standing up: {anims:?}");
+    }
+}
+
+/// Every Tekken 2 fighter's basic inputs (each direction with 1, 2, 3, 4, 1+2, 3+4) from every stance (standing, a
+/// full crouch, standing up, the run, back turned, lying) start a move, unless the system does nothing there (for its
+/// Tekken 3 donor or most Tekken 3 fighters), and none is the donor's own (#302's fix left a full crouch's d+2, King's
+/// crouching 2 before, doing nothing).
+#[test]
+fn extra_fighters_have_no_dead_input() {
+    let Some(a) = assets() else { return };
+    let index: MovesetIndex = kumite_sim::data::load(&a.root.join("gamedata/movesets/index.json")).unwrap();
+    let mut files: Vec<&str> = index.models.iter().map(|m| m.moveset_file.as_str()).collect();
+    files.sort();
+    files.dedup();
+    let model = |file: &str| index.models.iter().find(|m| m.moveset_file == file).unwrap().model_record;
+    if !files.iter().any(|f| f.starts_with("moveset_t2_")) {
+        return;
+    }
+    let sets: Vec<(&str, Moveset)> = files.iter().map(|f| (*f, moveset(&a, f))).collect();
+    let dirs = ["d/b", "d", "d/f", "b", "n", "f", "u/b", "u", "u/f"];
+    let buttons = ["1", "2", "3", "4", "1+2", "3+4"];
+    // (the way in, turned round, lying)
+    let stances = [
+        ("stand", "n*40", false, false),
+        ("crouch", "d*40", false, false),
+        ("standing up", "d*40,n*2", false, false),
+        ("run", "n*2,f,n,f*20", false, false),
+        ("back turned", "n*40", true, false),
+        ("lying", "n*10", false, true),
+    ];
+    // the inputs from which nothing starts, and those that start one of `own`
+    let probe = |model: usize, own: &dyn Fn(kumite_sim::Current) -> bool| {
+        let (mut none, mut owns) = (std::collections::BTreeSet::new(), Vec::new());
+        for (name, way, back, lying) in stances {
+            let mut g = load_vs_dummy(&a, [model, MODEL_71]);
+            // (4 m apart: a run near the opponent ends)
+            let to = g.fight.fighters[1].position;
+            g.fight.fighters[0].position = to + (g.fight.fighters[0].position - to).normalize() * 4000.0;
+            for pad in parse_script(way).unwrap() {
+                g.step([pad, Pad::default()]);
+            }
+            if lying {
+                assert!(g.fight.fighters[0].play_alias(167), "model {model}: no face-up down");
+                for _ in 0..40 {
+                    g.step([Pad::default(); 2]);
+                }
+            }
+            for d in dirs {
+                for b in buttons {
+                    let run = |pads: &str| {
+                        let mut g = g.clone();
+                        let mut seen = Vec::new();
+                        for pad in parse_script(pads).unwrap() {
+                            if back {
+                                g.fight.fighters[0].yaw = g.fight.fighters[1].yaw;
+                            }
+                            g.step([pad, Pad::default()]);
+                            seen.push(g.fight.fighters[0].current);
+                        }
+                        seen
+                    };
+                    let (idle, pressed) = (run(&format!("{d}*8")), run(&format!("{d}+{b},{d}*7")));
+                    match pressed.iter().find(|c| !idle.contains(c)) {
+                        None => _ = none.insert(format!("{name} {d}+{b}")),
+                        Some(&c) if own(c) => owns.push(format!("{name} {d}+{b}")),
+                        _ => {}
+                    }
+                }
+            }
+        }
+        (none, owns)
+    };
+    // (where the system does nothing: for the donor, or for half the Tekken 3 fighters or more)
+    let t3: Vec<&(&str, Moveset)> = sets.iter().filter(|s| s.0.len() == "moveset_00.json".len()).collect();
+    let nones: Vec<_> = t3.iter().map(|s| probe(model(s.0), &|_| false).0).collect();
+    let mut counts = std::collections::BTreeMap::new();
+    for x in nones.iter().flatten() {
+        *counts.entry(x).or_insert(0) += 1;
+    }
+    let mut found = Vec::new();
+    for (file, ms) in sets.iter().filter(|s| s.0.starts_with("moveset_t2_")) {
+        // (the donor: the Tekken 3 set the Tekken 2 one starts with)
+        let same = |d: &Moveset| d.moves.len() < ms.moves.len() && d.moves.iter().zip(&ms.moves).filter(|(x, y)| x.anim == y.anim).count() * 10 > d.moves.len() * 9;
+        let donor = t3.iter().position(|(_, d)| same(d)).unwrap_or_else(|| panic!("{file}: no donor"));
+        let n_donor = t3[donor].1.moves.len();
+        let (none, owns) = probe(model(file), &|c| c.bank == Bank::Own && c.index < n_donor && ms.moves[c.index].anim.starts_with("motion_"));
+        let system = |x: &String| nones[donor].contains(x) || counts.get(x).is_some_and(|n| n * 2 >= t3.len());
+        found.extend(none.iter().filter(|x| !system(x)).map(|x| format!("{file} {x}: nothing")));
+        found.extend(owns.iter().map(|x| format!("{file} {x}: the donor's own move")));
+    }
+    assert!(found.is_empty(), "{} dead inputs:\n{}", found.len(), found.join("\n"));
 }

@@ -29,23 +29,48 @@ pub fn pair(v: &serde_json::Value) -> [u32; 2] {
 #[derive(Clone, Copy)]
 pub struct Screen {
     pub rect: Rect,
+    /// The wide HUD (OpenKumite's): the window's room beside the 4:3 area, each side (window pixels; 0: none).
+    pub wide: f32,
 }
+
+/// The wide HUD keeps what is drawn within this of the screen's middle (the timer) where it is.
+const MIDDLE: f32 = 16.0;
 
 impl Screen {
     /// The largest 4:3 area of the window, centred.
     pub fn fit(window: Rect) -> Self {
         let (w, h) = (window.width(), window.height());
         let (fw, fh) = if w / h > 4.0 / 3.0 { (h * 4.0 / 3.0, h) } else { (w, w * 3.0 / 4.0) };
-        Self { rect: Rect::from_center_size(window.center(), Vec2::new(fw, fh)) }
+        Self { rect: Rect::from_center_size(window.center(), Vec2::new(fw, fh)), wide: 0.0 }
+    }
+
+    /// The wide HUD: as [`Screen::fit`], what is drawn left or right of the middle moved out by the room beside it,
+    /// to the window's edges.
+    pub fn fit_wide(window: Rect) -> Self {
+        let s = Self::fit(window);
+        Self { wide: (window.width() - s.rect.width()) / 2.0, ..s }
+    }
+
+    /// The screen something centred at screen x is drawn on (wide: moved to its side, the middle kept).
+    pub fn side(&self, x: f32) -> Self {
+        let d = if (x - CENTRE).abs() <= MIDDLE { 0.0 } else { self.wide.copysign(x - CENTRE) };
+        Self { rect: self.rect.translate(Vec2::new(d, 0.0)), wide: 0.0 }
+    }
+
+    /// The window's area the screen draws in (wide: as wide as the window).
+    pub fn clip(&self) -> Rect {
+        self.rect.expand2(Vec2::new(self.wide, 0.0))
     }
 
     pub fn pos(&self, x: f32, y: f32) -> Pos2 {
-        Pos2::new(self.rect.left() + x / SCREEN_W * self.rect.width(), self.rect.top() + y / SCREEN_H * self.rect.height())
+        let r = if self.wide > 0.0 { self.side(x).rect } else { self.rect };
+        Pos2::new(r.left() + x / SCREEN_W * r.width(), r.top() + y / SCREEN_H * r.height())
     }
 
     /// A rectangle given in screen pixels.
     pub fn rect(&self, x: f32, y: f32, w: f32, h: f32) -> Rect {
-        Rect::from_min_max(self.pos(x, y), self.pos(x + w, y + h))
+        let s = self.side(x + w / 2.0);
+        Rect::from_min_max(s.pos(x, y), s.pos(x + w, y + h))
     }
 }
 
@@ -131,9 +156,29 @@ pub struct Art {
     pub fonts: Vec<Font>,
     /// gamedata/screens.json: the places of the screens' pictures.
     pub screens: serde_json::Value,
+    /// Tekken Tag's extras: Tekken 3's HUD for its modes (`t3/`, the Tekken 3 converter's `T3_HUD`), as an art of its
+    /// own.
+    pub t3: Option<Box<Art>>,
 }
 
 /// An original-hardware 15-bit colour (0 = transparent).
+/// The x of a quad's left and right texel columns on screen ([`Art::quad`]): a negative `dw` mirrors it in place,
+/// over x .. x - dw.
+pub fn span(x: f32, dw: f32) -> (f32, f32) {
+    if dw < 0.0 {
+        (x - dw, x)
+    } else {
+        (x, x + dw)
+    }
+}
+
+/// A colour through the grey CLUT `grey` at its luminance's place ([`Art::extra_face_grey`]).
+fn greyed(grey: &[u16], [r, g, b]: [u8; 3]) -> [u8; 3] {
+    let i = ((0.299 * r as f32 + 0.587 * g as f32 + 0.114 * b as f32) * 1.18) as usize;
+    let [r, g, b, _] = ps_color(grey.get(i.clamp(1, 255)).copied().unwrap_or(0));
+    [r, g, b]
+}
+
 fn ps_color(v: u16) -> [u8; 4] {
     if v == 0 {
         return [0; 4];
@@ -248,13 +293,24 @@ impl Art {
             index_sizes: RefCell::new(HashMap::new()),
             fonts,
             screens,
+            t3: kumite_fs::exists(&assets.join("t3/gamedata/screens.json")).then(|| Box::new(Self::load(ctx, &assets.join("t3")))),
         }
     }
 
     /// A picture by file name relative to `pictures/` ("r009/029.png") and its size, loaded on first use. In a
     /// browser one not arrived yet is asked for and None till then (it shows a frame or two later).
     pub fn pic(&self, file: &str) -> Option<(TextureHandle, [usize; 2])> {
-        if let Some(p) = self.pics.borrow().get(file) {
+        self.pic_with(file, egui::TextureOptions::NEAREST)
+    }
+
+    /// A picture sampled bilinearly (one the original stretches with the GS's filter on).
+    pub fn pic_linear(&self, file: &str) -> Option<(TextureHandle, [usize; 2])> {
+        self.pic_with(file, egui::TextureOptions::LINEAR)
+    }
+
+    fn pic_with(&self, file: &str, options: egui::TextureOptions) -> Option<(TextureHandle, [usize; 2])> {
+        let key = if options == egui::TextureOptions::NEAREST { file.to_string() } else { format!("{file}#linear") };
+        if let Some(p) = self.pics.borrow().get(&key) {
             return p.clone();
         }
         let path = self.dir.join(file);
@@ -264,9 +320,9 @@ impl Art {
         }
         let p = load_png(&path).ok().map(|im| {
             let size = im.size;
-            (self.ctx.load_texture(file, im, egui::TextureOptions::NEAREST), size)
+            (self.ctx.load_texture(&key, im, options), size)
         });
-        self.pics.borrow_mut().insert(file.to_string(), p.clone());
+        self.pics.borrow_mut().insert(key, p.clone());
         p
     }
 
@@ -279,6 +335,33 @@ impl Art {
     /// pictures, these are plain ones.
     pub fn extra_face_tex(&self, roster: &crate::menu::Roster, id: usize) -> Option<TextureHandle> {
         roster.by_id(id)?.face.as_deref().and_then(|f| self.pic(f)).map(|p| p.0)
+    }
+
+    /// An extra fighter's face greyed as 0x8004B928 greys the others' (flags 0x20: their indexes through the grey CLUT
+    /// at `grey`): each pixel the grey CLUT's colour at its luminance's place (Tekken 3's 24 face CLUTs run dark to
+    /// light, index ~ 1.18 x luminance).
+    pub fn extra_face_grey(&self, roster: &crate::menu::Roster, id: usize, grey: [u32; 2]) -> Option<TextureHandle> {
+        let file = roster.by_id(id)?.face.clone()?;
+        let key = (file.clone(), grey);
+        if let Some((tex, _)) = self.recoloured.borrow().get(&key) {
+            return Some(tex.clone());
+        }
+        // (the picture first: a browser fetches it)
+        let _ = self.pic(&file)?;
+        let colours = self.clut(&["exe"], grey, 256)?;
+        let im = load_png(&self.dir.join(&file)).ok()?;
+        let rgba: Vec<u8> = im
+            .pixels
+            .iter()
+            .flat_map(|p| {
+                let [r, g, b, a] = p.to_srgba_unmultiplied();
+                let [r, g, b] = greyed(&colours, [r, g, b]);
+                [r, g, b, a]
+            })
+            .collect();
+        let tex = self.ctx.load_texture(format!("{file}@grey"), egui::ColorImage::from_rgba_unmultiplied(im.size, &rgba), egui::TextureOptions::NEAREST);
+        self.recoloured.borrow_mut().insert(key, (tex.clone(), im.size));
+        Some(tex)
     }
 
     /// A plain picture (a texture of its own) at screen (x, y), w x h.
@@ -364,6 +447,15 @@ impl Art {
         painter.image(id, screen.rect(x, y, w as f32, h as f32), Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
     }
 
+    /// The texels `src` (x, y, w, h) of a 4-bit index map with the CLUT at VRAM `clut`, into the screen rectangle `dst`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn indexed_part(&self, painter: &egui::Painter, screen: &Screen, sources: &[&str], index: &str, clut: [u32; 2], src: [f32; 4], dst: [f32; 4], tint: Color32) {
+        let Some((id, [w, h])) = self.recolour(index, clut, 4, sources) else { return };
+        let (w, h) = (w as f32, h as f32);
+        let uv = Rect::from_min_max(Pos2::new(src[0] / w, src[1] / h), Pos2::new((src[0] + src[2]) / w, (src[1] + src[3]) / h));
+        painter.image(id, screen.rect(dst[0], dst[1], dst[2], dst[3]), uv, tint);
+    }
+
     /// Rows `row0 .. row0 + rows` of a 4-bit index map at screen (x, y) (a sheet of several names).
     #[allow(clippy::too_many_arguments)]
     pub fn indexed_rows(&self, painter: &egui::Painter, screen: &Screen, sources: &[&str], index: &str, clut: [u32; 2], x: f32, y: f32, row0: usize, rows: usize) {
@@ -381,7 +473,8 @@ impl Art {
         let (u0, v0) = (off[0] as f32 / sw, off[1] as f32 / sh);
         let (u1, v1) = ((off[0] + w) as f32 / sw, (off[1] + h) as f32 / sh);
         let [x, y, dw, dh] = dst;
-        let (xa, xb) = if dw < 0.0 { (x - dw, x) } else { (x, x + dw) };
+        let (xa, xb) = span(x, dw);
+        let screen = &screen.side((xa + xb) / 2.0);
         let mut mesh = egui::Mesh::with_texture(id);
         let corners = [(xa, y, u0, v0), (xb, y, u1, v0), (xa, y + dh, u0, v1), (xb, y + dh, u1, v1)];
         for (k, (cx, cy, cu, cv)) in corners.into_iter().enumerate() {
@@ -397,13 +490,12 @@ impl Art {
         self.quad(painter, screen, sources, t, w, h, [x, y, w as f32, h as f32], [tint; 4]);
     }
 
-    /// `text` in font `font`, colour `colour` (the printf `%c`), top-left at screen (x, y).
-    #[allow(clippy::too_many_arguments)]
     /// `text` at `scale` of the font's size (OpenKumite's own small lines: online's ping).
     #[allow(clippy::too_many_arguments)]
     pub fn text_scaled(&self, painter: &egui::Painter, screen: &Screen, font: usize, colour: u32, x: f32, y: f32, scale: f32, text: &str, tint: Color32) {
         let Some(f) = self.fonts.get(font) else { return };
         let clut = f.clut(colour);
+        let screen = &screen.side(x + self.text_w(font, text) * scale / 2.0);
         let mut cx = x;
         for ch in text.chars() {
             if let Some(&[u, v]) = f.glyphs.get(&ch) {
@@ -414,9 +506,18 @@ impl Art {
         }
     }
 
+    /// `text` in font `font`, colour `colour` (the printf `%c`), top-left at screen (x, y).
+    #[allow(clippy::too_many_arguments)]
     pub fn text(&self, painter: &egui::Painter, screen: &Screen, font: usize, colour: u32, x: f32, y: f32, text: &str, tint: Color32) {
+        self.text_clut(painter, screen, font, self.font_clut(font, colour), x, y, text, tint);
+    }
+
+    /// `text` in font `font` through the CLUT at `clut` (a name plate's colours).
+    #[allow(clippy::too_many_arguments)]
+    pub fn text_clut(&self, painter: &egui::Painter, screen: &Screen, font: usize, clut: [u32; 2], x: f32, y: f32, text: &str, tint: Color32) {
         let Some(f) = self.fonts.get(font) else { return };
-        let clut = f.clut(colour);
+        // (a line moves as one)
+        let screen = &screen.side(x + self.text_w(font, text) / 2.0);
         let mut cx = x;
         for ch in text.chars() {
             if let Some(&[u, v]) = f.glyphs.get(&ch) {
@@ -437,9 +538,21 @@ impl Art {
         self.fonts.get(font).map_or(0.0, |f| f.advance * text.chars().count() as f32)
     }
 
+    /// A full-screen fade or flash: the whole window, past the 4:3 picture (a wide window shows the scene beside it).
+    pub fn fade(painter: &egui::Painter, colour: Color32) {
+        let window = painter.ctx().content_rect();
+        let mut mesh = egui::Mesh::default();
+        mesh.add_colored_rect(window, colour);
+        // (not `with_clip_rect`: that keeps the 4:3 clip of the menus' painter)
+        let mut painter = painter.clone();
+        painter.set_clip_rect(window);
+        painter.add(egui::Shape::mesh(mesh));
+    }
+
     /// A flat quad with per-corner colours (top-left, top-right, bottom-left, bottom-right).
     pub fn shade(painter: &egui::Painter, screen: &Screen, dst: [f32; 4], colours: [Color32; 4]) {
         let [x, y, w, h] = dst;
+        let screen = &screen.side(x + w / 2.0);
         let mut mesh = egui::Mesh::default();
         for (k, (cx, cy)) in [(x, y), (x + w, y), (x, y + h), (x + w, y + h)].into_iter().enumerate() {
             mesh.colored_vertex(screen.pos(cx, cy), colours[k]);
@@ -494,11 +607,50 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// An extra fighter's face greys as Tekken 3's do (#336): each colour of Tekken 3's face CLUTs, greyed by its
+    /// luminance, comes near the grey CLUT's colour at its index (what 0x8004B928 draws): 14 off on average; the old
+    /// dim tint (0x60) was 45 off.
+    #[test]
+    fn extra_faces_grey_as_tekken_3s() {
+        let root = crate::test_assets();
+        if !kumite_fs::exists(&root.join("gamedata/screens.json")) {
+            return;
+        }
+        let roster = crate::menu::Roster::load(&root.join("gamedata"));
+        let art = super::Art::load(&egui::Context::default(), &root);
+        let grey = art.clut(&["exe"], roster.ui.grey_clut, 256).unwrap();
+        let (mut off, mut n) = (0, 0);
+        for c in roster.ui.faces.iter().filter(|f| f.bpp == 8).filter_map(|f| art.clut(&["exe"], f.clut?, 256)) {
+            for (i, &v) in c.iter().enumerate().skip(1) {
+                let ([r, g, b, _], want) = (super::ps_color(v), super::ps_color(grey[i]));
+                let got = super::greyed(&grey, [r, g, b]);
+                off += (0..3).map(|k| u32::from(got[k].abs_diff(want[k]))).sum::<u32>();
+                n += 3;
+            }
+        }
+        assert!(n > 0 && off / n <= 16, "{} off on average", off / n.max(1));
+    }
+
     #[test]
     fn printf_numbers() {
         assert_eq!(super::printf("A : %5D", &[300]), "A :   300");
         assert_eq!(super::printf("%02d'%02d\"%02d", &[1, 2, 34]), "01'02\"34");
         assert_eq!(super::printf("%1x %s", &[10]), "a %s");
         assert_eq!(super::printf("100%", &[]), "100%");
+    }
+
+    /// The wide HUD: a 16:9 window's sides move out by its room beside the 4:3 area; the middle stays.
+    #[test]
+    fn wide_hud_moves_the_sides_out() {
+        use super::{Screen, CENTRE, SCREEN_W};
+        let window = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1920.0, 1080.0));
+        let (v, w) = (Screen::fit(window), Screen::fit_wide(window));
+        assert_eq!(w.wide, 240.0);
+        assert_eq!(w.pos(0.0, 0.0).x, 0.0);
+        assert_eq!(w.pos(SCREEN_W, 0.0).x, 1920.0);
+        assert_eq!(w.pos(CENTRE, 0.0), v.pos(CENTRE, 0.0));
+        // (a rectangle moves as one, by its middle)
+        assert_eq!(w.rect(CENTRE - 30.0, 0.0, 40.0, 10.0).width(), v.rect(CENTRE - 30.0, 0.0, 40.0, 10.0).width());
+        assert_eq!(w.clip(), window);
     }
 }

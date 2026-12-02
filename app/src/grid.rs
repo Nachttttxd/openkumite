@@ -124,6 +124,8 @@ pub struct GridData {
     /// The title (font, colour, y, idle frames before the ticker) and the ticker (font, y, colours).
     title_text: (usize, u32, f32, u32),
     ticker_text: (usize, f32, [u32; 2]),
+    /// The pad's auto-repeat (0x80029F58): a held direction repeats this many frames after the press, then every n.
+    repeat: [u32; 2],
 }
 
 /// The LIFE gauge's pieces (screens.json `grid.vs.gauge.draw`).
@@ -156,9 +158,66 @@ fn on_page(y: f32) -> (usize, f32) {
 }
 
 impl GridData {
+    /// Black, then the backdrop's four quads (0x80054F14) in `colour`.
+    pub fn bands(&self, painter: &egui::Painter, v: &View, colour: Color32) {
+        Art::shade(painter, v, [0.0, 0.0, crate::art::SCREEN_W, crate::art::SCREEN_H], [Color32::BLACK; 4]);
+        for q in &self.background {
+            Art::shade(painter, v, q.rect(), q.colours.map(|c| c.unwrap_or(colour)));
+        }
+    }
+
+    /// The banner, then the big title letters (font 2 glyphs scaled up) in `tint`, scrolling left `frame` frames in.
+    pub fn scroll(&self, painter: &egui::Painter, v: &View, art: &Art, frame: u32, tint: Color32) {
+        let sw = crate::art::SCREEN_W;
+        let (font, colour, y, period, speed) = self.banner_text;
+        let period = period.max(1);
+        let mut x = -(((frame as i32 * -speed) % period) as f32) + speed as f32;
+        while x < sw {
+            art.text(painter, v, font, colour, x, y, &self.banner, Color32::WHITE);
+            x += period as f32;
+        }
+        let [w, h, scale, y, step, period, speed] = self.letters_draw;
+        let period = period.max(1);
+        let base = -(((frame as i32 * -speed) % period) as f32) + speed as f32;
+        for rep in 0..2 {
+            for (k, l) in self.letters.iter().enumerate() {
+                let lx = base + (step * k as i32) as f32 + (period * rep) as f32;
+                if (-((w * scale) as f32) + 1.0..sw).contains(&lx) {
+                    let t = Tex { page: self.letters_page, bpp: 4, u: l[0], v: l[1], clut: Some([l[2], l[3]]) };
+                    art.quad(painter, v, &["exe"], &t, w as u32, h as u32, [lx, y as f32, (w * scale) as f32, (h * scale) as f32], [tint; 4]);
+                }
+            }
+        }
+    }
+
+    /// The cell frame (0x800215EC): 10 one-pixel lines in colour set `set`, brightness `b` (0x80 = as is); `half`
+    /// keeps only that player's half (0 left, 1 right).
+    #[allow(clippy::too_many_arguments)]
+    pub fn frame_lines(&self, painter: &egui::Painter, v: &View, x: f32, y: f32, set: usize, b: u32, half: Option<usize>) {
+        let Some(colours) = self.line_sets.get(set) else { return };
+        let clip = match half {
+            Some(h) => {
+                let [w, ch] = self.cell;
+                painter.with_clip_rect(v.rect(x + w / 2.0 * h as f32, y, w / 2.0, ch))
+            }
+            None => painter.clone(),
+        };
+        for &(ci, [x0, y0, x1, y1]) in &self.lines {
+            let c = colours[ci.min(2)];
+            let s = |ch: u8| ((ch as u32 * 2 * b) >> 8).min(255) as u8;
+            let c = Color32::from_rgb(s(c.r()), s(c.g()), s(c.b()));
+            Art::shade(&clip, v, [x + x0, y + y0, x1 - x0 + 1.0, y1 - y0 + 1.0], [c; 4]);
+        }
+    }
+
     /// The full health in percent of LIFE level `level` (100 past the levels).
     pub fn handicap(&self, level: usize) -> i32 {
         self.percents.get(level).copied().unwrap_or(100)
+    }
+
+    /// The LIFE level of a handicap.
+    pub fn level_of(&self, handicap: i32) -> Option<usize> {
+        self.percents.iter().position(|&p| p == handicap)
     }
 
     /// A handicap the LIFE levels allow.
@@ -282,6 +341,7 @@ impl GridData {
             gauge_slide: n(&g["vs"]["gauge"]["slide"]),
             title_text: (u(&g["title"]["font"]) as usize, u(&g["title"]["colour"]), n(&g["title"]["y"]), u(&g["title"]["idle_frames"])),
             ticker_text: (u(&g["ticker"]["font"]) as usize, n(&g["ticker"]["y"]), [u(&g["ticker"]["colours"][0]), u(&g["ticker"]["colours"][1])]),
+            repeat: [0, 1].map(|k| u(&screens["records"]["entry"]["repeat"][k]).max(1)),
             cells: arr(&g["cells"]).iter().map(|c| (n(&c["x"]), n(&c["y"]), u(&c["character"]) as usize)).collect(),
             colour_a: rgb(&g["mode_colours"][vs][0]).unwrap_or(Color32::RED),
             colour_b: rgb(&g["mode_colours"][vs][1]).unwrap_or(Color32::BLUE),
@@ -321,8 +381,9 @@ pub struct VsRecord {
     pub draws: u32,
 }
 
-/// A team being picked: its size and the members so far (character id, costume).
-type TeamPicks = (usize, Vec<(usize, usize)>);
+/// A team being picked: its size, the members so far (character id, costume) and the costume of those chosen for it
+/// (side +0x34, 0x80053870: 1 when the size was set with a kick).
+type TeamPicks = (usize, Vec<(usize, usize)>, usize);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum State {
@@ -363,6 +424,8 @@ pub struct GridSelect {
     ball: Option<BallPick>,
     /// The page of cells shown (the extra fighters' is 1): the last moved cursor's.
     page: usize,
+    /// Team Battle: each side's held direction and the frames since its press.
+    held: [(Option<Key>, u32); 2],
 }
 
 /// Ball's select state (ctx+0x41 / +0x40 / +0x43, the chooser's ball +0x68 / +0x78 / +0xB0).
@@ -385,7 +448,7 @@ impl GridSelect {
             Player { state: State::Choosing, col, row, pick: None, level: data.default_level, gauge: p.gauge_hidden }
         };
         let players = [start(0), start(1)];
-        Self { data, difficulty, record, players, frame: 0, idle: 0, team: None, ball: None, page: 0 }
+        Self { data, difficulty, record, players, frame: 0, idle: 0, team: None, ball: None, page: 0, held: [(None, 0); 2] }
     }
 
     /// Ball's select (screen B, its game mode): VS's grid, P2 joins with START; the first player done with
@@ -590,8 +653,9 @@ impl GridSelect {
     }
 
     /// Team Battle's select (screen B, its game mode; init 0x80053448): P1 sets the team size (its default at first),
-    /// then picks members in order; P2 can join with START. The mode's colours and title.
-    pub fn team(roster: &Roster, difficulty: usize) -> Self {
+    /// then picks members in order; P2 can join with START. The mode's colours and title. `player` sets the size, the
+    /// other side can join (the result screen's START joins its pad and keeps both sizes, 0x800EF4AC).
+    pub fn team(roster: &Roster, difficulty: usize, player: usize, sizes: Option<[usize; 2]>) -> Self {
         let mut data = roster.grid.clone();
         if let Some(&(a, b)) = data.mode_colours.get(data.mode_rows[0]) {
             (data.colour_a, data.colour_b) = (a, b);
@@ -599,12 +663,31 @@ impl GridSelect {
         if let Some(t) = data.titles.get(data.mode_rows[0]) {
             data.title = t.clone();
         }
-        let size = roster.modes.team_size[2];
+        let [min, max, size] = roster.modes.team_size;
+        let [a, b] = sizes.unwrap_or([size; 2]).map(|n| n.max(min).min(max));
         let mut g = Self::new(data, difficulty, VsRecord::default());
-        g.players[0].state = State::Size;
-        g.players[1].state = State::NotJoined;
-        g.team = Some([(size, Vec::new()), (size, Vec::new())]);
+        let player = player.min(1);
+        g.players[player].state = State::Size;
+        g.players[1 - player].state = State::NotJoined;
+        g.team = Some([(a, Vec::new(), 0), (b, Vec::new(), 0)]);
         g
+    }
+
+    /// Team Battle: each side's held direction repeats as the pad's auto-repeat does (its team size and its cursor
+    /// read 0x800ADF00, the repeating pad of 0x80029F58).
+    pub fn hold(&mut self, held: [Option<Key>; 2], roster: &Roster) {
+        if self.team.is_none() {
+            return;
+        }
+        let [first, every] = self.data.repeat;
+        for (k, dir) in held.into_iter().enumerate() {
+            let (was, n) = self.held[k];
+            self.held[k] = if dir == was { (dir, n + 1) } else { (dir, 0) };
+            let n = self.held[k].1;
+            if let Some(key) = dir.filter(|_| n >= first && (n - first).is_multiple_of(every)) {
+                self.key(k, key, roster);
+            }
+        }
     }
 
     /// A Team Battle key of side `k` (states 1 / 2 / 9 of 0x80053448's table).
@@ -636,6 +719,7 @@ impl GridSelect {
                 }
                 Key::Button(_) | Key::Start => {
                     self.players[k].state = State::Choosing;
+                    team(self, k).2 = usize::from(matches!(key, Key::Button(2 | 3)));
                     sfx::play(sfx::pick());
                 }
                 Key::Back => {
@@ -724,17 +808,20 @@ impl GridSelect {
         }
         let mut teams: [crate::modes::Team; 2] = Default::default();
         let mut picks: [Vec<(usize, usize)>; 2] = [0, 1].map(|k| if joined[k] { team[k].1.clone() } else { Vec::new() });
+        let hand = picks.each_ref().map(Vec::len);
         for k in 0..2 {
             let size = if joined[k] { team[k].0 } else { team[1 - k].0 };
             let picked = picks[k].len();
-            // the rest at random, each in a costume the other team has not taken (no model twice on screen)
+            // the rest at random in the side's costume (a side nobody plays: the one the other's is not), the other
+            // costume where the other side picked the same by hand (0x800B25A8)
+            let costume = if joined[k] { team[k].2 } else { usize::from(team[1 - k].2 == 0) };
             let costumes = |id: usize| roster.by_id(id).map_or(1, |c| c.costumes.len());
-            let free = |id: usize, theirs: &[(usize, usize)]| crate::menu::free_costume(costumes(id), 0, |c| theirs.contains(&(id, c)));
+            let free = |id: usize, theirs: &[(usize, usize)]| crate::menu::free_costume(costumes(id), costume, |c| theirs.contains(&(id, c)));
             let mut pool: Vec<usize> = roster.characters.iter().map(|c| c.id).filter(|id| !picks[k].iter().any(|m| m.0 == *id)).collect();
             while picks[k].len() < size && !pool.is_empty() {
                 *seed = seed.wrapping_mul(0x41C6_4E6D).wrapping_add(12345);
                 let id = pool.remove(((*seed >> 16) & 0x7FFF) as usize % pool.len());
-                if let Some(c) = free(id, &picks[1 - k]) {
+                if let Some(c) = free(id, &picks[1 - k][..hand[1 - k]]) {
                     picks[k].push((id, c));
                 }
             }
@@ -880,10 +967,7 @@ impl GridSelect {
         let solid = |c: Color32| [c; 4];
         let (sw, sh) = (crate::art::SCREEN_W, crate::art::SCREEN_H);
         // 1. black, the four backdrop quads in the mode colour
-        Art::shade(painter, v, [0.0, 0.0, sw, sh], solid(Color32::BLACK));
-        for q in &d.background {
-            Art::shade(painter, v, q.rect(), q.colours.map(|c| c.unwrap_or(d.colour_a)));
-        }
+        d.bands(painter, v, d.colour_a);
         // 2. the VS panel: a darkened box with soft sides and a tab below, narrowing to its bottom edge (subtractive in
         // the original)
         let dark = Color32::from_black_alpha(d.darken);
@@ -897,27 +981,8 @@ impl GridSelect {
         }
         tab.indices.extend([0, 1, 2, 1, 3, 2]);
         painter.add(egui::Shape::mesh(tab));
-        // 3. the banner, scrolling left
-        let (font, colour, y, period, speed) = d.banner_text;
-        let period = period.max(1);
-        let mut x = -(((self.frame as i32 * -speed) % period) as f32) + speed as f32;
-        while x < sw {
-            art.text(painter, v, font, colour, x, y, &d.banner, Color32::WHITE);
-            x += period as f32;
-        }
-        // 4. the big title letters (font 2 glyphs scaled up), scrolling left
-        let [w, h, scale, y, step, period, speed] = d.letters_draw;
-        let period = period.max(1);
-        let base = -(((self.frame as i32 * -speed) % period) as f32) + speed as f32;
-        for rep in 0..2 {
-            for (k, l) in d.letters.iter().enumerate() {
-                let lx = base + (step * k as i32) as f32 + (period * rep) as f32;
-                if (-((w * scale) as f32) + 1.0..sw).contains(&lx) {
-                    let t = Tex { page: d.letters_page, bpp: 4, u: l[0], v: l[1], clut: Some([l[2], l[3]]) };
-                    art.quad(painter, v, src, &t, w as u32, h as u32, [lx, y as f32, (w * scale) as f32, (h * scale) as f32], [Color32::WHITE; 4]);
-                }
-            }
-        }
+        // 3. the banner and 4. the big title letters, scrolling left
+        d.scroll(painter, v, art, self.frame, Color32::WHITE);
         // 5. the side glows (additive, colour B)
         for q in &d.glows {
             Art::shade(painter, v, q.rect(), q.colours.map(|c| additive(c.unwrap_or(d.colour_b))));
@@ -928,7 +993,7 @@ impl GridSelect {
             if page != self.page {
                 continue;
             }
-            self.frame_lines(painter, v, cx, cy, 0, 0x80, None);
+            self.data.frame_lines(painter, v, cx, cy, 0, 0x80, None);
             self.face(painter, v, art, roster, id, cx + d.face_d[0], cy + d.face_d[1]);
         }
         // 7. each player's face under the panel (Team: the strip of members), the name with its costume bar
@@ -948,7 +1013,7 @@ impl GridSelect {
             }
             let (id, costume) = self.shown(k);
             if self.team.is_none() {
-                self.frame_lines(painter, v, p.strip[0], p.strip[1], 0, 0x80, None);
+                self.data.frame_lines(painter, v, p.strip[0], p.strip[1], 0, 0x80, None);
                 self.face(painter, v, art, roster, id, p.strip[0] + d.face_d[0], p.strip[1] + d.face_d[1]);
             }
             let cos = roster.by_id(id).and_then(|c| c.costumes.get(costume)).and_then(|m| roster.costume_of.get(m)).copied().unwrap_or(0);
@@ -978,7 +1043,7 @@ impl GridSelect {
             }
             let b = if self.players[k].state == State::Choosing { blink } else { 0x80 };
             let half = same.then_some(k);
-            self.frame_lines(painter, v, cx, cy, d.players[k].frame_set, b, half);
+            self.data.frame_lines(painter, v, cx, cy, d.players[k].frame_set, b, half);
             let p = &d.players[k];
             let tint = modulate(b, b, b);
             let (dy, [w, h], page) = d.tag;
@@ -1033,7 +1098,7 @@ impl GridSelect {
                 if next && self.frame & 0x10 == 0 {
                     continue;
                 }
-                self.frame_lines(painter, v, x, y, 0, 0x80, None);
+                self.data.frame_lines(painter, v, x, y, 0, 0x80, None);
                 let id = match picks.get(i) {
                     Some(&(id, _)) => id,
                     None if next => self.cell(k).2,
@@ -1061,26 +1126,6 @@ impl GridSelect {
             }
             State::Done => true,
             _ => false,
-        }
-    }
-
-    /// The cell frame (0x800215EC): 10 one-pixel lines in colour set `set`, brightness `b` (0x80 = as is); `half`
-    /// keeps only that player's half (0 left, 1 right).
-    #[allow(clippy::too_many_arguments)]
-    fn frame_lines(&self, painter: &egui::Painter, v: &View, x: f32, y: f32, set: usize, b: u32, half: Option<usize>) {
-        let Some(colours) = self.data.line_sets.get(set) else { return };
-        let clip = match half {
-            Some(h) => {
-                let [w, ch] = self.data.cell;
-                painter.with_clip_rect(v.rect(x + w / 2.0 * h as f32, y, w / 2.0, ch))
-            }
-            None => painter.clone(),
-        };
-        for &(ci, [x0, y0, x1, y1]) in &self.data.lines {
-            let c = colours[ci.min(2)];
-            let s = |ch: u8| ((ch as u32 * 2 * b) >> 8).min(255) as u8;
-            let c = Color32::from_rgb(s(c.r()), s(c.g()), s(c.b()));
-            Art::shade(&clip, v, [x + x0, y + y0, x1 - x0 + 1.0, y1 - y0 + 1.0], [c; 4]);
         }
     }
 
@@ -1203,6 +1248,7 @@ mod tests {
             Outcome::Fight(setup, _) => {
                 assert_eq!(setup.mode, Mode::Versus);
                 assert_eq!(setup.handicap, [110, 90]);
+                assert_eq!(setup.handicap.map(|h| r.vs_max_health(h)), [Some(155), Some(125)], "the PS1's life table, 100 % = 140");
                 assert!(crate::room::MatchSetup::Fight(setup.clone()).valid(&r), "a host's own setup passes a guest's check");
                 assert_eq!((r.characters[setup.players[0].0].id, setup.players[0].1), (p2, 1));
             }
@@ -1211,6 +1257,48 @@ mod tests {
         // back out of the grid
         let mut g = GridSelect::new(r.grid.clone(), 1, VsRecord::default());
         assert!(matches!(g.key(0, Key::Back, &r), Outcome::Quit));
+    }
+
+    /// Team Battle: right held from the press raises the size again 19 frames later, then every 4 (PS1, 0x80029F58).
+    #[test]
+    fn team_size_repeats_while_held() {
+        let Some(r) = roster() else { return };
+        let mut g = GridSelect::team(&r, 1, 0, None);
+        g.team.as_mut().unwrap()[0].0 = 1;
+        g.key(0, Key::Right, &r);
+        let mut sizes = Vec::new();
+        for _ in 0..28 {
+            g.hold([Some(Key::Right), None], &r);
+            sizes.push(g.team.as_ref().unwrap()[0].0);
+        }
+        assert_eq!(sizes[..19], [2; 19]);
+        assert_eq!(sizes[19..], [3, 3, 3, 3, 4, 4, 4, 4, 5]);
+    }
+
+    /// Team Battle's members chosen at random wear the costume of the button that set the size, a kick's the second
+    /// (0x80053870); a side nobody plays, the one the other's is not (0x800B0808); #363.
+    #[test]
+    fn random_team_members_wear_the_sides_costume() {
+        let Some(r) = roster() else { return };
+        let run = |keys: &[(usize, Key)]| {
+            let mut g = GridSelect::team(&r, 1, 0, None);
+            for &(k, key) in keys {
+                g.key(k, key, &r);
+            }
+            match g.tick(&r, &mut 7) {
+                Outcome::Run(run) => match run.kind {
+                    crate::modes::Kind::Team(t) => t.teams.map(|t| t.members.iter().map(|m| m.1.min(1)).collect::<Vec<_>>()),
+                    _ => panic!("a team run"),
+                },
+                _ => panic!("the team battle should start"),
+            }
+        };
+        // (a costume past a one-costume character's is its first)
+        let ones = |v: &[usize]| v.iter().filter(|&&c| c == 1).count();
+        let [p1, p2] = run(&[(0, Key::Button(0)), (0, Key::Start), (1, Key::Start), (1, Key::Button(2)), (1, Key::Start)]);
+        assert_eq!((ones(&p1), ones(&p2) * 2 > p2.len()), (0, true), "P1 punch, P2 kick: {p1:?} {p2:?}");
+        let [p1, p2] = run(&[(0, Key::Button(3)), (0, Key::Start)]);
+        assert!(ones(&p1) * 2 > p1.len() && ones(&p2) == 0, "P1 kick, the CPU the first: {p1:?} {p2:?}");
     }
 
     /// Some extra fighters are two each (the second their second costume, as in their own game, its own name): both
@@ -1224,8 +1312,8 @@ mod tests {
             let mut g = GridSelect::new(r.grid.clone(), 1, VsRecord::default());
             let cell = g.data.cells.iter().position(|x| x.2 == c.id).unwrap();
             let (row, col) = g.data.place(cell);
-            for k in 0..2 {
-                (g.players[k].row, g.players[k].col) = (row, col);
+            for p in &mut g.players {
+                (p.row, p.col) = (row, col);
             }
             g.key(0, Key::Button(0), &r);
             g.key(1, Key::Button(0), &r);
@@ -1245,8 +1333,8 @@ mod tests {
         // both cursors on it; P2 takes it, then P1 tries
         let cell = g.data.cells.iter().position(|c| c.2 == one).unwrap();
         let (row, col) = g.data.place(cell);
-        for k in 0..2 {
-            (g.players[k].row, g.players[k].col) = (row, col);
+        for p in &mut g.players {
+            (p.row, p.col) = (row, col);
         }
         g.key(1, Key::Button(0), &r);
         assert_eq!(g.players[1].pick, Some((one, 0)));

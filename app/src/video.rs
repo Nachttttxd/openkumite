@@ -298,7 +298,7 @@ fn yuv420_band(rgba: &[u8], w: usize, y: &mut [u8], u: &mut [u8], v: &mut [u8]) 
 
 /// A sound file at 48 kHz stereo, interleaved.
 fn decode(path: &Path) -> Result<Vec<f32>> {
-    let d = rodio::Decoder::try_from(File::open(path)?)?;
+    let d = rodio::Decoder::try_from(File::open(kumite_fs::resolve(path))?)?;
     let (rate, ch) = (d.sample_rate().get() as usize, d.channels().get() as usize);
     let samples: Vec<f32> = d.collect();
     let frames = samples.len() / ch.max(1);
@@ -316,8 +316,10 @@ fn decode(path: &Path) -> Result<Vec<f32>> {
     Ok(out)
 }
 
-/// The sounds noted (by game step) mixed to `steps` steps of 48 kHz stereo: the music at `music_volume` (looped as
-/// asked, quieter while ducked), each sound once at its volume. Limited softly, never clipped.
+/// The sounds noted (by game step) mixed to `steps` steps of 48 kHz stereo: the music at `music_volume` and its
+/// level (from its start, looped from its loop point as asked, quieter while ducked), each sound once at its volume
+/// (one on a voice to its voice's next sound or key off, a looping one looped till then).
+/// Limited softly, never clipped.
 pub fn mix(events: &[(u64, Event)], steps: u64, music_volume: f32) -> Vec<f32> {
     let len = (steps as usize * RATE / FPS as usize) * 2;
     let mut out = vec![0f32; len];
@@ -335,28 +337,45 @@ pub fn mix(events: &[(u64, Event)], steps: u64, music_volume: f32) -> Vec<f32> {
         cache.get(p).cloned()
     };
     // the music: each track from its start to the next change
-    let changes: Vec<(usize, &Option<(PathBuf, bool)>)> = events.iter().filter_map(|(s, e)| if let Event::Music(m) = e { Some((sample_of(*s), m)) } else { None }).collect();
-    let ducks: Vec<(usize, bool)> = events.iter().filter_map(|(s, e)| if let Event::Duck(d) = e { Some((sample_of(*s), *d)) } else { None }).collect();
+    let changes: Vec<(usize, &Option<kumite_game::sound::Track>)> = events.iter().filter_map(|(s, e)| if let Event::Music(m) = e { Some((sample_of(*s), m)) } else { None }).collect();
+    let ducks: Vec<(usize, f32)> = events.iter().filter_map(|(s, e)| if let Event::Duck(d) = e { Some((sample_of(*s), *d)) } else { None }).collect();
     for (k, (start, track)) in changes.iter().enumerate() {
-        let Some((path, looped)) = track else { continue };
-        let Some(m) = clip(path) else { continue };
-        if m.is_empty() {
-            continue;
-        }
+        let Some(t) = track else { continue };
+        let Some(m) = clip(&t.file) else { continue };
+        // (stereo samples: the start and the loop point at a frame)
+        let at = |s: f64| ((s.max(0.0) * RATE as f64) as usize * 2).min(m.len());
+        let (first, back) = (at(t.start), at(t.loop_at));
         let end = changes.get(k + 1).map_or(len, |c| c.0).min(len);
         for (n, i) in (*start..end).enumerate() {
-            let j = if *looped { n % m.len() } else { n };
+            let j = first + n;
+            let j = if t.looped && j >= m.len() && back < m.len() { back + (j - m.len()) % (m.len() - back) } else { j };
             let Some(&s) = m.get(j) else { break };
-            let ducked = ducks.iter().rev().find(|d| d.0 <= i).is_some_and(|d| d.1);
-            out[i] += s * music_volume * if ducked { 0.3 } else { 1.0 };
+            let level = ducks.iter().rev().find(|d| d.0 <= i).filter(|d| d.0 >= *start).map_or(1.0, |d| d.1);
+            out[i] += s * music_volume * t.gain * level;
         }
     }
-    for (step, e) in events {
-        let Event::Sfx(path, volume) = e else { continue };
+    for (n, (step, e)) in events.iter().enumerate() {
+        let Event::Sfx(path, volume, speed, voice, loop_at) = e else { continue };
         let Some(s) = clip(path) else { continue };
         let at = sample_of(*step);
-        for (o, x) in out.iter_mut().skip(at).zip(&s) {
-            *o += x * volume;
+        let cut = voice.and_then(|v| events[n + 1..].iter().find(|(_, e)| matches!(e, Event::Sfx(_, _, _, Some(w), _) | Event::Off(w) if *w == v)));
+        let end = cut.map_or(len, |c| sample_of(c.0)).min(len);
+        let frames = s.len() / 2;
+        let back = loop_at.map(|t| (t.max(0.0) * RATE as f64) as usize).filter(|&b| b < frames);
+        // (at its speed: linear between the two nearest)
+        for k in 0..end.saturating_sub(at) / 2 {
+            let mut pos = k as f64 * f64::from(*speed);
+            if pos >= frames as f64 {
+                let Some(b) = back else { break };
+                pos = b as f64 + (pos - b as f64) % (frames - b) as f64;
+            }
+            let (i, t) = (pos as usize, pos.fract() as f32);
+            for c in 0..2 {
+                let x = s.get(i * 2 + c).copied().unwrap_or(0.0) * (1.0 - t) + s.get((i + 1) * 2 + c).copied().unwrap_or(0.0) * t;
+                if let Some(o) = out.get_mut(at + k * 2 + c) {
+                    *o += x * volume;
+                }
+            }
         }
     }
     // (a soft knee over 0.7 to at most 0.85: Opus overshoots peaks a little, as measured, and stays under full scale)
@@ -403,7 +422,7 @@ mod tests {
     #[test]
     fn the_mix_places_each_sound_at_its_step() {
         // (no files: an unreadable sound is left out, the rest is silence of the right length)
-        let events = vec![(0, Event::Sfx("/nonexistent.wav".into(), 1.0))];
+        let events = vec![(0, Event::Sfx("/nonexistent.wav".into(), 1.0, 1.0, None, None))];
         let out = mix(&events, 120, 0.5);
         assert_eq!(out.len(), 2 * RATE * 2);
         assert!(out.iter().all(|s| *s == 0.0));

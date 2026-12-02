@@ -28,6 +28,9 @@ pub enum Bank {
     /// A move of the opponent's set, played on this fighter: throw victims play the thrower's victim
     /// animations (the game points the thrown actor at the thrower's records). Never in the data files.
     Partner,
+    /// An alias a Tekken 2 fighter's set turns off (its donor's own moves, ok_tekken2_converter #302): no command goes
+    /// into it and nothing is borrowed for it. (Last: the state hash keeps the others' numbers.)
+    Off,
 }
 
 /// A move reference: which moveset (the character's own, or the shared common set) and the record index.
@@ -50,6 +53,37 @@ pub struct Moveset {
     /// Scripted camera motions, by camera selector index (decoder 0x80038CE4).
     #[serde(default)]
     pub camera_motions: std::collections::HashMap<String, CameraMotion>,
+    /// The aliases the engine plays by number (Tekken 3's unless a dialect sets its own, `dialect.rs`).
+    #[serde(skip)]
+    pub fixed: Aliases,
+}
+
+/// Aliases the code names (kumite_converter's reference engine.md §7.1).
+#[derive(Clone, Debug)]
+pub struct Aliases {
+    /// The stance, and the crouch (a K.O. reaction going back to either collapses at once).
+    pub neutral: usize,
+    pub crouch: usize,
+    /// The K.O. collapse (common_219, 80 frames).
+    pub ko_collapse: usize,
+    /// The alias both fighters fall back to for a move neither set has (move-properties.md §3.1).
+    pub missing: usize,
+    /// Air reactions (0x8002EE94): the late fall, the two side falls, the air recovery.
+    pub air_late: usize,
+    pub air_side: [usize; 2],
+    pub air_recovery: usize,
+    /// The round-start moves (0x8002D31C): round 1's by a held □ / △ and by ×, later rounds' (Tekken Tag's are not known).
+    pub round_start: [usize; 3],
+}
+
+impl Aliases {
+    pub const TEKKEN3: Self = Self { neutral: 3, crouch: 0x28, ko_collapse: 0xD66, missing: 0xDC5, air_late: 0xD62, air_side: [0xD63, 0xD64], air_recovery: 0xD58, round_start: [0, 2, 1] };
+}
+
+impl Default for Aliases {
+    fn default() -> Self {
+        Self::TEKKEN3
+    }
 }
 
 impl Moveset {
@@ -91,13 +125,16 @@ pub struct Move {
     pub next: Next,
     pub damage: i32,
     pub damage_type: u32,
-    /// Record +0x16: the drift along the facing over the jump window (0x8003F3A8), per frame / 2048 units.
+    /// Record +0x16: the drift along the facing over the jump window (0x8003F3A8), per frame / 256 units.
     #[serde(default)]
     pub air_drift: i32,
     /// First and last active frame (0, 0 = no attack).
     pub active: [u32; 2],
     #[serde(default)]
     pub hitstop: u32,
+    /// Tekken Tag's record +0x2F: the air reaction this move's juggle hits take (8-43; 0 none, and in Tekken 3).
+    #[serde(default, alias = "byte_2F")]
+    pub air_reaction: usize,
     pub reaction: Reaction,
     #[serde(default)]
     pub attack: Option<Attack>,
@@ -105,6 +142,9 @@ pub struct Move {
     pub properties: Option<Vec<Property>>,
     #[serde(default)]
     pub flags24: Flags24,
+    /// Record +0x30: the push spheres' sizes (Tekken Tag's 0x377B58).
+    #[serde(default)]
+    pub push_control: PushControl,
     /// Voice/SFX event list (move-properties.md §5).
     #[serde(default)]
     pub sounds: Option<Vec<SoundEntry>>,
@@ -127,11 +167,21 @@ pub struct SoundEntry {
     pub index: u32,
 }
 
+/// Move record +0x30: low 4 bits a mode of the push spheres' sizes; with mode 0, bits 4-11 drop spheres (bit 12: only
+/// from 8 frames before the active frames to their end).
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct PushControl {
+    pub raw: u32,
+}
+
 /// Move word +0x24: flag bits plus the camera id byte (0x27..0x2A cap the fight camera's yaw speed).
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct Flags24 {
     pub raw: u32,
     pub camera_script: u32,
+    /// Tekken Tag's own bits, as on the disc (`raw` has those the engine knows, in its numbers).
+    #[serde(skip)]
+    pub tag: u32,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -199,11 +249,18 @@ pub struct Property {
 pub struct Attack {
     #[serde(default)]
     pub frames: Vec<AttackFrame>,
+    /// The descriptor's alternate set (fmt bits 4..14), read instead by Ogre and Mokujin (0x8006A3BC's mode 1:
+    /// character 14 or 15, 0x800A05A8); empty when it has none.
+    #[serde(default)]
+    pub alt_frames: Vec<AttackFrame>,
     /// Descriptor bytes 0..5: the striking limbs' bone slots first (reversal limb test 0x8002EB4C).
     #[serde(default)]
     pub header_bytes: Vec<u32>,
     #[serde(default)]
     pub bones: Option<AttackBones>,
+    /// Tekken Tag's strike (no baked path): up to two (start, end) bone slots, posed every frame (`dialect.rs`).
+    #[serde(default)]
+    pub pairs: Vec<[u32; 2]>,
 }
 
 /// Bone slots of the strike path (end0 < 0xC = an arm, else a leg; used to pick block sounds).
@@ -241,6 +298,9 @@ pub struct Cancel {
     pub input: String,
     pub req: u32,
     pub cond: u32,
+    /// Tekken Tag's partner bit (cond 0x80): also test the opponent's tagging ([`crate::Fighter::tag_test`]).
+    #[serde(default)]
+    pub cond_tag: bool,
     pub param: u32,
     pub dest: usize,
     pub win_start: u32,
@@ -291,6 +351,7 @@ pub struct Step {
     pub raw: u32,
     pub dir: u32,
     pub buttons: Vec<u32>,
+    #[serde(default)]
     pub any_of: bool,
 }
 
@@ -375,4 +436,33 @@ pub struct ModelEntry {
     pub glb: String,
     pub moveset_file: String,
     pub moveset_id: i64,
+    /// Tekken Tag: its hands (the game layer's `hands`).
+    #[serde(default)]
+    pub hands: Option<HandsEntry>,
+    /// Tekken Tag: its face (the game layer's `tagface`).
+    #[serde(default)]
+    pub face: Option<FaceEntry>,
+    /// Tekken Tag: its scale of the motions' root (player +0x4FC, 4096 = 1); None: 4096.
+    #[serde(default)]
+    pub motion_scale: Option<i32>,
+}
+
+/// A Tekken Tag model's hands: `file` its poses (characters/), `default` the kind the load eases both hands to and
+/// op kind 9 means (0x416BA0), `ops` whether the hand ops move them (True Ogre's move his wings instead).
+#[derive(Clone, Debug, Deserialize)]
+pub struct HandsEntry {
+    pub file: String,
+    pub default: u32,
+    pub ops: bool,
+}
+
+/// A Tekken Tag model's face: `file` its poses (characters/), the poses it blinks with (0x416CB0), shows while the
+/// move's flag 0x800 is on (0x416D38) and while hit (0x416DC0).
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct FaceEntry {
+    pub file: String,
+    pub blink: i16,
+    #[serde(rename = "move")]
+    pub moving: i16,
+    pub hit: i16,
 }

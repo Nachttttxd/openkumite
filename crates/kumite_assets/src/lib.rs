@@ -55,6 +55,18 @@ impl Assets {
     pub fn stage(&self, id: usize) -> Result<Stage> {
         Stage::load(&self.root.join(format!("stages/stage_{id:02}.glb")))
     }
+    /// The arcade game's stage that stands in for stage `id` (the arcade pack's `arcade/stage_NN.glb`), when there
+    /// is one.
+    pub fn arcade_stage(&self, id: usize) -> Option<Result<Stage>> {
+        let path = self.root.join(format!("arcade/stage_{id:02}.glb"));
+        kumite_fs::exists(&path).then(|| Stage::load(&path))
+    }
+    /// The arcade ROM set's arena that no stage of its game uses (the arcade pack's `arcade/hidden.glb`), when the
+    /// pack has it.
+    pub fn arcade_hidden(&self) -> Option<Result<Stage>> {
+        let path = self.root.join("arcade/hidden.glb");
+        kumite_fs::exists(&path).then(|| Stage::load(&path))
+    }
     /// A JSON file under `gamedata/`, deserialised into `T`.
     pub fn gamedata<T: serde::de::DeserializeOwned>(&self, name: &str) -> Result<T> {
         let p = self.root.join("gamedata").join(name);
@@ -79,6 +91,10 @@ pub struct SkinVertex {
     pub weights: [f32; 4],
     /// The vertex normal (bind pose; zero when the model has none).
     pub normal: [f32; 3],
+    /// Tekken Tag's fighters (TEXCOORD_1, TEXCOORD_2; zero elsewhere): how far its depth lies behind it (metres), its
+    /// lighting (0 lit, 1 the texture as it is, 2 environment-mapped, 3 lit with a highlight, 4 the highlight alone),
+    /// and the highlight's strength and squarings or the environment map's size in the texture.
+    pub look: [f32; 4],
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -86,6 +102,24 @@ pub struct Vertex {
     pub pos: [f32; 3],
     pub uv: [f32; 2],
     pub color: [f32; 4],
+    /// Tekken Tag's floor cell: its centre (x, z), its level of detail (0: every level) and the floor's count of
+    /// levels (0: not a floor cell)
+    pub cell: [f32; 4],
+    /// Tekken Tag's arena: the normal and (w) how its texture coordinates are made from it (material extras `env`:
+    /// 1, 2, 4 or 8; 0 as stored)
+    pub normal: [f32; 4],
+}
+
+/// Tekken Tag's floor cells (0x340070, 0x341218, 0x340408), metres: a cell shows the level of detail of its square's
+/// mean depth (the square `half` each way from its centre) past `limits`; laid in a window of `window` cells of
+/// `cell` around the fight, cells as far as `reach` from it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FloorLevels {
+    pub limits: [f32; 4],
+    pub half: [f32; 2],
+    pub cell: [f32; 2],
+    pub window: Option<[f32; 2]>,
+    pub reach: f32,
 }
 
 /// A node of the skeleton with its rest transform.
@@ -104,8 +138,16 @@ pub struct Clip {
     pub frames: usize,
     /// Per node: rotation per frame, or `None` if the node keeps its rest rotation.
     pub rotations: Vec<Option<Vec<Quat>>>,
-    /// Per node: translation per frame (only the root carries one: root motion).
+    /// Per node: translation per frame (the root's: root motion; Tekken Tag's scenes' face nodes' places).
     pub translations: Vec<Option<Vec<Vec3>>>,
+    /// Per node: scale per frame (Tekken Tag's scenes' face nodes), else none.
+    pub scales: Vec<Option<Vec<Vec3>>>,
+    /// Tekken Tag: each frame's 57 channels as the game keeps them (animation extras `angles`: the root's heading,
+    /// height and distance, then the 18 joint slots' x, y, z, 65536 a turn); empty when the file has none.
+    pub angles: Vec<[u16; 57]>,
+    /// Tekken 3: each frame's 49 channels as the PS1 decodes them (animation extras `channels`, 0x80038B4C: the root,
+    /// the hands' and feet's targets, their twists, ten joints' x, y, z); empty when the file has none.
+    pub channels: Vec<[i16; 49]>,
 }
 
 /// gamedata/shadows.json (export_shadows): the fighters' shadow meshes, each with the model records it serves.
@@ -132,6 +174,33 @@ impl Shadows {
     }
 }
 
+/// Tekken Tag's wings (0x3DE4E0): six nodes (one wing's root, middle and tip, then the other's), and each frame of
+/// their track their local turn and scale (x, y, z, w, sx, sy, sz).
+#[derive(Clone, Debug, serde::Deserialize)]
+pub struct Wings {
+    pub nodes: [usize; 6],
+    pub frames: Vec<[[f32; 7]; 6]>,
+}
+
+/// A Tekken Tag fighter's swaying node (a belt, hair, cloth, a tail: the skin's extras `cloth`, from its pack's part
+/// 10), as 0x34D258 moves it each drawn frame.
+#[derive(Clone, Debug, serde::Deserialize)]
+pub struct ClothNode {
+    pub node: usize,
+    /// How much of its last frame's direction it keeps, and how much gravity pulls it (the rest goes back to its
+    /// bind direction).
+    pub keep: f32,
+    pub gravity: f32,
+    /// The frames its tip's place is averaged over.
+    pub frames: i32,
+    /// Its tip, this far along its x axis (m).
+    pub length: f32,
+    /// Its turns about y (max, min) and z (max, min) in radians; a pair alike: unlimited.
+    pub limits: [f32; 4],
+    /// Bit 2: turned about y first, then z.
+    pub flags: u8,
+}
+
 pub struct Character {
     pub name: String,
     pub nodes: Vec<Node>,
@@ -142,9 +211,34 @@ pub struct Character {
     pub inverse_bind: Vec<Mat4>,
     pub vertices: Vec<SkinVertex>,
     pub indices: Vec<u32>,
+    /// The indices from here on are the blended primitives' (material `BLEND`: Tekken Tag's), drawn after the others
+    /// with their texture's alpha; `indices.len()` when there are none.
+    pub blend_from: usize,
+    /// Where the blended indices' kinds start: the multiplying ones (`shade`, Cd x As: GS ALPHA 0x89) from
+    /// `blend_from`, the additive ones (Cs x As + Cd, 0x48) from `layers[0]`, the ordinary ones from `layers[1]`.
+    pub layers: [usize; 2],
     pub texture: Image,
+    /// The texture's sampler asks for linear filtering (Tekken Tag's fighters: TEX1 0x61, 0x521CE0); else its texels
+    /// are sharp.
+    pub filtered: bool,
+    /// Tekken Tag's Jin: the texels of his texture channel's other frame, the mark (the texture's extras `mark`: the
+    /// rectangle x, y, w, h and where in the texture its marked texels are).
+    pub mark: Option<[u32; 6]>,
+    /// Tekken Tag's True Ogre and Devil: their wings (the skin's extras `wings`).
+    pub wings: Option<Wings>,
     pub clips: Vec<Clip>,
     clip_index: HashMap<String, usize>,
+    /// Tekken Tag's swaying nodes (none elsewhere).
+    pub cloth: Vec<ClothNode>,
+    /// Tekken Tag's Unknown's wolf (the skin's extras `follow`): each wolf node and the body node whose turn it takes
+    /// (0x34CC38), parents first.
+    pub follow: Vec<[usize; 2]>,
+    /// Tekken Tag's Mokujin's and Unknown's blades (the skin's extras `moveset`): each node and the moveset it is drawn
+    /// with (0x34D108).
+    pub blades: Vec<[usize; 2]>,
+    /// Tekken 3: the 18 joint slots' places on their parents in the PS1's units (the skin's extras `slots`, P+0xF74 +
+    /// 32 s + 0x14); empty when the file has none.
+    pub slots: Vec<[i32; 3]>,
 }
 
 impl Character {
@@ -155,10 +249,22 @@ impl Character {
 
     /// From a glb's bytes (any bytes: a bad file is an error, never a panic).
     pub fn from_glb(bytes: &[u8]) -> Result<Self> {
-        unpanic(|| Self::parse_glb(bytes))
+        unpanic(|| Self::parse_glb(bytes, false))
     }
 
-    fn parse_glb(bytes: &[u8]) -> Result<Self> {
+    /// Add the clips of a motion file (a glb of named joints and their animations, no mesh: Tekken Tag's
+    /// `motions/motion_NNNN.glb`), each track on the node of its name as [`Character::with_clips_of`] takes them.
+    pub fn add_motions(&mut self, bytes: &[u8]) -> Result<()> {
+        let donor = unpanic(|| Self::parse_glb(bytes, true))?;
+        for clip in self.clips_of(&donor) {
+            self.clip_index.insert(clip.name.clone(), self.clips.len());
+            self.clips.push(clip);
+        }
+        Ok(())
+    }
+
+    /// `motions_only`: a motion file, its nodes and clips without a skin, mesh or texture.
+    fn parse_glb(bytes: &[u8], motions_only: bool) -> Result<Self> {
         let (doc, buffers, images) = import_glb(bytes)?;
         let get = |b: gltf::Buffer| Some(&buffers.get(b.index())?.0[..]);
         let nodes: Vec<Node> = doc
@@ -174,16 +280,20 @@ impl Character {
                 nodes[c.index()].parent = Some(n.index());
             }
         }
-        let skin = doc.skins().next().context("no skin")?;
-        let joints: Vec<usize> = skin.joints().map(|j| j.index()).collect();
-        let inverse_bind: Vec<Mat4> = skin.reader(get).read_inverse_bind_matrices().context("no inverse bind matrices")?.map(|m| Mat4::from_cols_array_2d(&m)).collect();
+        let skin = if motions_only { None } else { Some(doc.skins().next().context("no skin")?) };
+        let joints: Vec<usize> = skin.iter().flat_map(|s| s.joints().map(|j| j.index())).collect();
+        let inverse_bind: Vec<Mat4> = match &skin {
+            Some(s) => s.reader(get).read_inverse_bind_matrices().context("no inverse bind matrices")?.map(|m| Mat4::from_cols_array_2d(&m)).collect(),
+            None => Vec::new(),
+        };
         if inverse_bind.len() != joints.len() {
             bail!("a skin's inverse bind matrices are not one a joint");
         }
         let mut vertices = Vec::new();
-        let mut indices = Vec::new();
-        let mesh = doc.meshes().next().context("no mesh")?;
-        for prim in mesh.primitives() {
+        // the opaque primitives, and the blended ones by kind: multiplying (`shade`), `additive`, ordinary
+        let (mut indices, mut blended) = (Vec::new(), [Vec::new(), Vec::new(), Vec::new()]);
+        let mesh = if motions_only { None } else { Some(doc.meshes().next().context("no mesh")?) };
+        for prim in mesh.iter().flat_map(|m| m.primitives()) {
             let r = prim.reader(get);
             let base = vertices.len() as u32;
             let pos: Vec<[f32; 3]> = r.read_positions().context("positions")?.collect();
@@ -191,22 +301,54 @@ impl Character {
             let jo: Vec<[u16; 4]> = r.read_joints(0).context("joints")?.into_u16().collect();
             let we: Vec<[f32; 4]> = r.read_weights(0).context("weights")?.into_f32().collect();
             let nm: Vec<[f32; 3]> = r.read_normals().map(|n| n.collect()).unwrap_or_default();
+            let look = |k| -> Vec<[f32; 2]> { r.read_tex_coords(k).map(|t| t.into_f32().collect()).unwrap_or_default() };
+            let (l1, l2) = (look(1), look(2));
             if uv.len() < pos.len() || jo.len() < pos.len() || we.len() < pos.len() || jo.iter().flatten().any(|&j| j as usize >= joints.len()) {
                 bail!("a primitive's attributes disagree");
             }
             for (i, (((&pos, &uv), &joints), &weights)) in pos.iter().zip(&uv).zip(&jo).zip(&we).enumerate() {
-                vertices.push(SkinVertex { pos, uv, joints, weights, normal: nm.get(i).copied().unwrap_or_default() });
+                let ([a, b], [c, d]) = (l1.get(i).copied().unwrap_or_default(), l2.get(i).copied().unwrap_or_default());
+                vertices.push(SkinVertex { pos, uv, joints, weights, normal: nm.get(i).copied().unwrap_or_default(), look: [a, b, c, d] });
             }
             let prim_indices: Vec<u32> = r.read_indices().context("indices")?.into_u32().collect();
             if prim_indices.iter().any(|&i| i as usize >= pos.len()) {
                 bail!("an index past the vertices");
             }
-            indices.extend(prim_indices.into_iter().map(|i| i + base));
+            let to = match (prim.material().alpha_mode(), prim.material().name()) {
+                (gltf::material::AlphaMode::Blend, Some("shade")) => &mut blended[0],
+                (gltf::material::AlphaMode::Blend, Some("additive")) => &mut blended[1],
+                (gltf::material::AlphaMode::Blend, _) => &mut blended[2],
+                _ => &mut indices,
+            };
+            to.extend(prim_indices.into_iter().map(|i| i + base));
         }
-        let texture = to_image(images.first().context("no texture")?)?;
+        let blend_from = indices.len();
+        let layers = [blend_from + blended[0].len(), blend_from + blended[0].len() + blended[1].len()];
+        for b in &mut blended {
+            indices.append(b);
+        }
+        let texture = if motions_only { Image { width: 0, height: 0, rgba: Vec::new() } } else { to_image(images.first().context("no texture")?)? };
         let mut clips = Vec::new();
         for a in doc.animations() {
-            let mut clip = Clip { name: a.name().unwrap_or_default().to_string(), frames: 0, rotations: vec![None; nodes.len()], translations: vec![None; nodes.len()] };
+            let mut clip =
+                Clip { name: a.name().unwrap_or_default().to_string(), rotations: vec![None; nodes.len()], translations: vec![None; nodes.len()], scales: vec![None; nodes.len()], ..Clip::default() };
+            let extras = a.extras().as_ref().and_then(|x| serde_json::from_str::<serde_json::Value>(x.get()).ok()).unwrap_or_default();
+            if let Some(acc) = extras["angles"]
+                .as_u64()
+                .and_then(|i| doc.accessors().nth(i as usize))
+                .filter(|a| a.data_type() == gltf::accessor::DataType::U16 && a.dimensions() == gltf::accessor::Dimensions::Scalar)
+            {
+                let v: Vec<u16> = gltf::accessor::Iter::<u16>::new(acc, get).map(Iterator::collect).unwrap_or_default();
+                clip.angles = v.as_chunks::<57>().0.to_vec();
+            }
+            if let Some(acc) = extras["channels"]
+                .as_u64()
+                .and_then(|i| doc.accessors().nth(i as usize))
+                .filter(|a| a.data_type() == gltf::accessor::DataType::I16 && a.dimensions() == gltf::accessor::Dimensions::Scalar)
+            {
+                let v: Vec<i16> = gltf::accessor::Iter::<i16>::new(acc, get).map(Iterator::collect).unwrap_or_default();
+                clip.channels = v.as_chunks::<49>().0.to_vec();
+            }
             for ch in a.channels() {
                 let r = ch.reader(get);
                 let node = ch.target().node().index();
@@ -220,6 +362,11 @@ impl Character {
                         let v: Vec<Vec3> = t.map(Vec3::from).collect();
                         clip.frames = clip.frames.max(v.len());
                         clip.translations[node] = Some(v);
+                    }
+                    gltf::animation::util::ReadOutputs::Scales(s) => {
+                        let v: Vec<Vec3> = s.map(Vec3::from).collect();
+                        clip.frames = clip.frames.max(v.len());
+                        clip.scales[node] = Some(v);
                     }
                     _ => {}
                 }
@@ -243,7 +390,51 @@ impl Character {
             }
         }
         let name = doc.scenes().next().and_then(|s| s.name().map(str::to_string)).unwrap_or_default();
-        Ok(Self { name, nodes, order, joints, inverse_bind, vertices, indices, texture, clips, clip_index })
+        let extras = doc.textures().next().and_then(|t| serde_json::from_str::<serde_json::Value>(t.extras().as_ref()?.get()).ok());
+        let mark = extras.and_then(|e| serde_json::from_value(e["mark"].clone()).ok());
+        let filtered = doc.textures().next().is_some_and(|t| t.sampler().mag_filter() == Some(gltf::texture::MagFilter::Linear));
+        let extras = doc.skins().next().and_then(|s| serde_json::from_str::<serde_json::Value>(s.extras().as_ref()?.get()).ok());
+        let wings = extras.as_ref().and_then(|e| serde_json::from_value::<Wings>(e["wings"].clone()).ok()).filter(|w| w.nodes.iter().all(|&n| n < nodes.len()) && !w.frames.is_empty());
+        let pairs = |key: &str| -> Vec<[usize; 2]> { extras.as_ref().and_then(|e| serde_json::from_value(e[key].clone()).ok()).unwrap_or_default() };
+        let mut follow = pairs("follow");
+        follow.retain(|&[n, of]| n < nodes.len() && of < nodes.len() && n != of);
+        follow.sort_by_key(|&[n, _]| order.iter().position(|&o| o == n));
+        let mut blades = pairs("moveset");
+        blades.retain(|&[n, _]| n < nodes.len());
+        let slots: Vec<[i32; 3]> = extras.as_ref().and_then(|e| serde_json::from_value(e["slots"].clone()).ok()).filter(|s: &Vec<[i32; 3]>| s.len() == 18).unwrap_or_default();
+        let cloth: Vec<ClothNode> = extras.and_then(|e| serde_json::from_value(e["cloth"].clone()).ok()).unwrap_or_default();
+        let cloth = cloth.into_iter().filter(|c| nodes.get(c.node).is_some_and(|n| n.parent.is_some())).collect();
+        Ok(Self { name, nodes, order, joints, inverse_bind, vertices, indices, blend_from, layers, texture, filtered, mark, wings, clips, clip_index, cloth, follow, blades, slots })
+    }
+
+    /// The wings at their track's `frame` (clamped to its end): each wing node turned and scaled so in its parent, its
+    /// bind position kept, then the world matrices of `world` (a pose's) made again for them.
+    pub fn pose_wings(&self, world: &mut [Mat4], frame: usize) {
+        let Some(w) = &self.wings else { return };
+        let Some(f) = w.frames.get(frame.min(w.frames.len() - 1)) else { return };
+        let mut order: Vec<(usize, &[f32; 7])> = w.nodes.iter().copied().zip(f).collect();
+        // (parents first: a wing's root comes before its middle and tip)
+        order.sort_by_key(|o| o.0);
+        for (i, &[x, y, z, q, sx, sy, sz]) in order {
+            let n = &self.nodes[i];
+            let local = Mat4::from_scale_rotation_translation(Vec3::new(sx, sy, sz), Quat::from_xyzw(x, y, z, q).normalize(), n.translation);
+            world[i] = n.parent.and_then(|p| world.get(p)).map_or(local, |p| *p * local);
+        }
+    }
+
+    /// Unknown's wolf as 0x34CC38 poses it ([`Character::follow`]): each wolf node keeps its own place in its parent
+    /// and takes its body node's turn in that one's parent; the root (the body's root's follower) is `root`
+    /// (character space).
+    pub fn pose_follow(&self, world: &mut [Mat4], root: Mat4) {
+        for &[n, of] in &self.follow {
+            let (Some(node), Some(&body)) = (self.nodes.get(n), world.get(of)) else { continue };
+            let Some(parent) = node.parent.and_then(|p| world.get(p)).copied() else { continue };
+            let new = match self.nodes.get(of).and_then(|b| b.parent).and_then(|p| world.get(p)) {
+                Some(q) => parent * Mat4::from_rotation_translation(Quat::from_mat4(&(q.inverse() * body)), node.translation),
+                None => root,
+            };
+            world[n] = new;
+        }
     }
 
     /// A shadow mesh skinned to this skeleton: each vertex in the bind pose, wholly on its joint; the quads split
@@ -268,6 +459,25 @@ impl Character {
         Some((vertices, indices))
     }
 
+    /// Lit as Tekken Tag's select lights its characters (its VU0 programs, 0x4FA7E0): the highlight's program 0x04A is
+    /// a copy of the plain light's (0x000), and the highlight alone (0x0EA) ends at once, its strips not drawn.
+    pub fn select_look(&mut self) {
+        for v in &mut self.vertices {
+            if v.look[1] == 3.0 {
+                v.look[1] = 0.0;
+            }
+        }
+        let ends = [self.blend_from, self.layers[0], self.layers[1], self.indices.len()];
+        let (mut kept, mut start) = (Vec::with_capacity(self.indices.len()), 0);
+        let mut at = [0; 4];
+        for (k, &end) in ends.iter().enumerate() {
+            let alone = |t: &[u32]| t.iter().all(|&i| self.vertices.get(i as usize).is_some_and(|v| v.look[1] == 4.0));
+            kept.extend(self.indices.get(start..end).unwrap_or_default().chunks(3).filter(|t| !alone(t)).flatten());
+            (at[k], start) = (kept.len(), end);
+        }
+        (self.blend_from, self.layers, self.indices) = (at[0], [at[1], at[2]], kept);
+    }
+
     pub fn clip(&self, name: &str) -> Option<usize> {
         self.clip_index.get(name).copied()
     }
@@ -286,7 +496,10 @@ impl Character {
                 t.x = 0.0;
                 t.z = 0.0;
             }
-            let local = Mat4::from_rotation_translation(r, t);
+            let local = match c.scales[i].as_ref() {
+                Some(s) => Mat4::from_scale_rotation_translation(s[f.min(s.len() - 1)], r, t),
+                None => Mat4::from_rotation_translation(r, t),
+            };
             world[i] = n.parent.map_or(local, |p| world[p] * local);
         }
         world
@@ -319,10 +532,81 @@ impl Character {
         world
     }
 
+    /// This body with `donor`'s clips in place of its own (the copying character): each track goes to the node of
+    /// the same name, as [`Character::pose_from`] plays one; only the root takes a translation track, and the
+    /// accessory bones (`bone_*`: a stick, hair, wings) keep their rest pose. The root's track is the donor's at
+    /// this body's size (a model's size, 90 % to 106 %, is in its bones and its root motion: by the legs' lengths).
+    pub fn with_clips_of(&self, donor: &Character) -> Character {
+        Character {
+            name: self.name.clone(),
+            nodes: self.nodes.clone(),
+            order: self.order.clone(),
+            joints: self.joints.clone(),
+            inverse_bind: self.inverse_bind.clone(),
+            vertices: self.vertices.clone(),
+            indices: self.indices.clone(),
+            blend_from: self.blend_from,
+            layers: self.layers,
+            texture: self.texture.clone(),
+            filtered: self.filtered,
+            mark: self.mark,
+            wings: self.wings.clone(),
+            clips: self.clips_of(donor),
+            clip_index: donor.clip_index.clone(),
+            cloth: self.cloth.clone(),
+            follow: self.follow.clone(),
+            blades: self.blades.clone(),
+            slots: self.slots.clone(),
+        }
+    }
+
+    /// `donor`'s clips on this skeleton, as [`Character::with_clips_of`] takes them.
+    fn clips_of(&self, donor: &Character) -> Vec<Clip> {
+        let from: Vec<Option<usize>> = self.nodes.iter().map(|n| donor.nodes.iter().position(|o| o.name == n.name).filter(|_| !n.name.starts_with("bone_"))).collect();
+        let leg = |c: &Character| c.nodes.iter().filter(|n| n.name == "shin_A" || n.name == "foot_A").map(|n| n.translation.length()).sum::<f32>();
+        let size = if leg(donor) > 0.0 && leg(self) > 0.0 { leg(self) / leg(donor) } else { 1.0 };
+        donor
+            .clips
+            .iter()
+            .map(|c| Clip {
+                name: c.name.clone(),
+                frames: c.frames,
+                rotations: from.iter().map(|j| j.and_then(|j| c.rotations.get(j)?.clone())).collect(),
+                translations: self
+                    .nodes
+                    .iter()
+                    .zip(&from)
+                    // (the root's scaled to this skeleton; another node's, a scene's face, as it is)
+                    .map(|(n, j)| Some(c.translations.get((*j)?)?.as_ref()?.iter().map(|t| if n.parent.is_none() { *t * size } else { *t }).collect()))
+                    .collect(),
+                scales: from.iter().map(|j| j.and_then(|j| c.scales.get(j)?.clone())).collect(),
+                angles: c.angles.clone(),
+                channels: c.channels.clone(),
+            })
+            .collect()
+    }
+
     /// Skinning matrices (joint world × inverse bind) for a node pose, with a placement transform applied.
     pub fn skin_matrices(&self, node_world: &[Mat4], placement: Mat4) -> Vec<Mat4> {
         self.joints.iter().zip(&self.inverse_bind).map(|(&j, ibm)| placement * node_world[j] * *ibm).collect()
     }
+}
+
+/// An arcade stage's sky (0x801A7688 of the arcade program): a panorama of one full turn, scrolled by the camera's
+/// yaw (512 columns of the 512 x 480 screen show `fov` degrees) and moved by its pitch: its top row at screen row
+/// `-pitch * pitchmul / 256 + ybase` (pitch 4096 a turn, down positive), kept within `min_y..=max_y`; above it the
+/// `top` colour, below it (to row 360) the `bottom` colour.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SkyPicture {
+    /// Index into [`Stage::textures`].
+    pub image: usize,
+    pub fov: f32,
+    pub ybase: f32,
+    pub pitchmul: f32,
+    pub top: Option<[u8; 3]>,
+    pub bottom: Option<[u8; 3]>,
+    pub max_y: Option<f32>,
+    pub min_y: Option<f32>,
 }
 
 /// A textured mesh in world space (texture = index into [`Stage::textures`]).
@@ -331,6 +615,113 @@ pub struct Mesh {
     pub texture: usize,
     pub vertices: Vec<Vertex>,
     pub indices: Vec<u32>,
+    /// How it moves (the primitive's extras: the arcade stages' carousel, helicopter rotors and flames).
+    pub motion: Option<Motion>,
+    /// 1 added to what is behind it, 2 multiplying it (its material named `additive` or `shade`: Tekken Tag's
+    /// lights and gloss, its painted shadows), 3 blended over it by the texel's and the vertex's alpha; 0 drawn over
+    /// it; 4 its texels of full alpha drawn over it, the others blended (Tekken Tag's floor cells).
+    pub blend: u8,
+}
+
+/// A stage mesh's motion, by frames of 1/60 s.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Motion {
+    /// It turns about the line through `pivot` (m) along `axis`, `rate` radians a frame (extras `spin`); after
+    /// `period` frames, where it has one, it is back where it began (a carousel whose model is its near half).
+    Spin { pivot: Vec3, axis: Vec3, rate: f32, period: Option<u32> },
+    /// Its texture and the `frames - 1` after it follow one another, each shown for `step` frames (extras `frames`,
+    /// `step`).
+    Frames { frames: usize, step: u32 },
+    /// Its vertices are in the axes of the last of these nodes, each placed in the one before (the first in the
+    /// stage's): a Tekken Tag arena's object (scene node `objects`) as its arena's code moves it.
+    Track(Vec<Joint>),
+}
+
+/// Tekken 3's floor colours (0x80048E58, 0x80049848): mode 0 fades the far floor by `shade` (the `fade` table at
+/// depths past the eye's distance to the fighters, scaled by `fade_depth`: before the match is decided, after), mode 1
+/// lights it from each fighter (`spot[0]` / d²), mode 2 from their midpoint (`spot[1]` / d², at most `cap`), Tekken
+/// Force's 3 from the player and 4 from beside the eye (`spot[2]`, `spot[3]`); with True Ogre in the fight mode 0 is
+/// mode 2 at most `true_ogre_cap`. The grid's `tile` in game units.
+#[derive(Clone, Debug, serde::Deserialize)]
+pub struct FloorShading {
+    pub mode: u32,
+    pub shade: i32,
+    pub tile: i32,
+    pub spot: Vec<i32>,
+    pub cap: i32,
+    pub true_ogre_cap: i32,
+    pub fade: Vec<u8>,
+    pub fade_depth: [i32; 2],
+}
+
+/// A Tekken Tag texture channel over one of a stage's textures: the rectangle (x, y, w, h) its frames change in
+/// texture `image`, the textures holding each frame's texels there (`first`, `frames` of them), its speed (256ths of
+/// a frame a frame) and first frame ([`channel_frame`]); a still one an arena's task plays (speed 0, resting on
+/// `start`) names its `channel`.
+#[derive(Clone, Debug, serde::Deserialize)]
+pub struct TextureChannel {
+    pub image: usize,
+    pub rect: [u32; 4],
+    pub first: usize,
+    pub frames: usize,
+    pub speed: u32,
+    pub start: u32,
+    #[serde(default)]
+    pub channel: Option<usize>,
+}
+
+/// The picture a Tekken Tag texture channel of `frames` shows on frame `t` (0x3A6C80, state 4): it starts on `start`
+/// and goes on `speed` / 256 a frame; past the last it goes back to 0 (the fraction dropped).
+pub fn channel_frame(frames: u32, speed: u32, start: u32, t: u64) -> usize {
+    let (end, speed, first) = (u64::from(frames.max(1)) << 8, u64::from(speed.max(1)), u64::from(start.min(frames.saturating_sub(1))) << 8);
+    // (frames to the end from the start, and of a whole loop)
+    let (lead, period) = ((end - first).div_ceil(speed), end.div_ceil(speed));
+    let at = if t < lead { first + t * speed } else { (t - lead) % period * speed };
+    (at >> 8) as usize
+}
+
+/// A stage node: its place in its parent (translation, rotation, scale) and its animation, a key a frame (glTF
+/// channels; the converter writes one a frame): after the last key the first comes again, so the last one is only
+/// where the motion goes on.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Joint {
+    pub rest: (Vec3, Quat, Vec3),
+    pub translations: Vec<Vec3>,
+    pub rotations: Vec<Quat>,
+    /// Turned about y to face the eye, its other turns kept (node extras `"face": "camera"`: Xiaoyu's lamps).
+    pub face: bool,
+    /// Its node's name (`object_K`: what the engine moves itself, `kumite_game::arena_motion`).
+    pub name: String,
+}
+
+impl Joint {
+    /// Its place in its parent at `frame`.
+    pub fn at(&self, frame: u64) -> Mat4 {
+        let key = |n: usize| (n > 1).then(|| (frame % (n as u64 - 1)) as usize);
+        let t = key(self.translations.len()).and_then(|k| self.translations.get(k)).copied().unwrap_or(self.rest.0);
+        let r = key(self.rotations.len()).and_then(|k| self.rotations.get(k)).copied().unwrap_or(self.rest.1);
+        Mat4::from_scale_rotation_translation(self.rest.2, r, t)
+    }
+
+    /// A chain's place (the first joint's in the stage) at `frame`, under `place`; a joint that faces the eye turned
+    /// about y towards `eye` (0x3D5640: its turn the camera's less its parent's).
+    pub fn chain(chain: &[Joint], frame: u64, place: Mat4, eye: Vec3) -> Mat4 {
+        Self::chain_with(chain, frame, place, eye, &|_| None)
+    }
+
+    /// [`Joint::chain`], a joint's place in its parent `over`'s where it names one by the joint's name.
+    pub fn chain_with(chain: &[Joint], frame: u64, place: Mat4, eye: Vec3, over: &dyn Fn(&str) -> Option<Mat4>) -> Mat4 {
+        chain.iter().fold(place, |m, j| {
+            let local = over(&j.name).unwrap_or_else(|| j.at(frame));
+            if !j.face {
+                return m * local;
+            }
+            let (s, _, t) = local.to_scale_rotation_translation();
+            let (to, ahead) = (eye - (m * local).w_axis.truncate(), m.transform_vector3(Vec3::Z));
+            let turn = to.x.atan2(to.z) - ahead.x.atan2(ahead.z);
+            m * Mat4::from_scale_rotation_translation(s, Quat::from_rotation_y(turn), t)
+        })
+    }
 }
 
 /// A Force placement (glTF node extras written by export_stages).
@@ -358,8 +749,10 @@ pub struct Stage {
     /// Repeat period of the floor map (m, x and z) when the floor is laid around the fighters (every arena but
     /// Force): the floor meshes may be shifted by whole periods.
     pub floor_period: Option<[f32; 2]>,
-    /// Everything else, flattened to world space (floor copies, Force backdrop wall).
+    /// Everything else, flattened to world space (floor copies).
     pub meshes: Vec<Mesh>,
+    /// Force: `sky` is the backdrop wall (world space), the original's 2D strip.
+    pub backdrop_wall: bool,
     /// Pickup sprite meshes (node-local; place at each item placement).
     pub item_mesh: Option<Mesh>,
     /// Ball's sky: a unit drum carrying the 2D strip, and where the strip goes (game units: its bottom at
@@ -373,10 +766,35 @@ pub struct Stage {
     pub floor_patch: Option<[f32; 2]>,
     /// The extra stages' floor lighting: mode, shade and the fade table (every 32nd entry), when the stage has it.
     pub floor_light: Option<(u32, f32, [f32; 32])>,
+    /// Tekken 3's floor colours per vertex (scene extras `floor_shading`; `kumite_game::floor`).
+    pub floor_shading: Option<FloorShading>,
+    /// Tekken Tag's floor cells (scene extras `floor_levels`): their levels of detail and the window they are laid in.
+    pub floor_levels: Option<FloorLevels>,
+    /// Tekken Tag's arena fog (scene extras `fog`): FOGCOL (0..1) and the coefficient `line[0] + line[1] x depth` (mm,
+    /// 255 none); the fogged strips' vertices have 16 added to their normal's w.
+    pub fog: Option<([f32; 3], [f32; 2])>,
+    /// Tekken Tag's looping texture channels (scene extras `channels`).
+    pub channels: Vec<TextureChannel>,
     pub placements: Vec<Placement>,
     /// Per texture (image): the glb asks for linear filtering (with mipmaps) and tiling both ways, as the
     /// extra levels do; the game's own stages ask for nearest and clamp.
     pub filtered: Vec<bool>,
+    /// Per texture (image): the glb asks for linear filtering without mipmaps, tiling both ways (Tekken Tag's
+    /// arenas: the PS2's TEX1 MXL 0).
+    pub smooth: Vec<bool>,
+    /// Per smooth texture (image): the glb clamps it both ways (the GS's CLAMP REGION_CLAMP).
+    pub clamped: Vec<bool>,
+    /// Per texture (image): the glb asks for sharp texels tiling both ways (the arcade stages' tiles).
+    pub tiled: Vec<bool>,
+    /// The sky is the stage's own model (scene extras `drum: "model"`: the arcade stages), not a drum of panels:
+    /// both sides of its faces are drawn, but with `sky_cull` (`drum_cull`: wound anticlockwise from the front).
+    pub sky_model: bool,
+    pub sky_cull: bool,
+    /// Scene extras `drum_depth: "floor"`: Tekken Tag's arenas, which the PS2 draws with one z-buffer for the model,
+    /// the floor and the fighters.
+    pub sky_floor_depth: bool,
+    /// The 2D panorama behind the model (scene extras `sky`), and how it follows the camera.
+    pub sky_picture: Option<SkyPicture>,
     /// An extra level (scene extras `level`): its name.
     pub extra_level: Option<String>,
     /// Its walk grid (scene extras `walls`): origin (m, x / z), cell (m), size (cells), rows (bit set = blocked).
@@ -408,6 +826,7 @@ impl Stage {
         let (doc, buffers, images) = import_glb(bytes)?;
         let get = |b: gltf::Buffer| Some(&buffers.get(b.index())?.0[..]);
         let textures = images.iter().map(to_image).collect::<Result<Vec<_>>>()?;
+        let see_through: Vec<bool> = textures.iter().map(translucent).collect();
         let mesh_data = |m: gltf::Mesh, xf: Mat4| -> Result<Vec<Mesh>> {
             let mut out = Vec::new();
             for prim in m.primitives() {
@@ -422,12 +841,83 @@ impl Stage {
                     bail!("a primitive's attributes disagree");
                 }
                 let texture = prim.material().pbr_metallic_roughness().base_color_texture().map_or(0, |t| t.texture().source().index());
-                let vertices = pos.iter().zip(&uv).zip(&col).map(|((&p, &uv), &color)| Vertex { pos: xf.transform_point3(Vec3::from(p)).to_array(), uv, color }).collect();
+                // a floor's cells (TEXCOORD_1 the centre's x, z, TEXCOORD_2 the level and the count)
+                let cells: Vec<[f32; 4]> = match (r.read_tex_coords(1), r.read_tex_coords(2)) {
+                    (Some(c), Some(l)) => c
+                        .into_f32()
+                        .zip(l.into_f32())
+                        .map(|([x, z], [l, n])| {
+                            let c = xf.transform_point3(Vec3::new(x, 0.0, z));
+                            [c.x, c.z, l, n]
+                        })
+                        .collect(),
+                    _ => vec![[0.0; 4]; pos.len()],
+                };
+                if cells.len() < pos.len() {
+                    bail!("a primitive's attributes disagree");
+                }
+                // Tekken Tag's arena: the normals of a material whose texture coordinates are made from them (extras `env`)
+                let extras = prim.material().extras().as_ref().and_then(|x| serde_json::from_str::<serde_json::Value>(x.get()).ok()).unwrap_or_default();
+                let env = extras["env"].as_f64().unwrap_or(0.0) as f32;
+                // (and its fogged strips: 16 more)
+                let w = env + if extras["fog"].as_f64().is_some_and(|f| f > 0.0) { 16.0 } else { 0.0 };
+                // (a shade whose picture's alpha is the GS's, 128 = 1 (extras `gs_alpha`): the blend's As up to ~2,
+                // arena 4's sky glow)
+                let gs_alpha = if extras["gs_alpha"].as_f64().is_some_and(|f| f > 0.0) { 255.0 / 128.0 } else { 1.0 };
+                let normals: Vec<[f32; 4]> = match r.read_normals().filter(|_| env > 0.0) {
+                    Some(n) => n.map(|n| [n[0], n[1], n[2], w]).collect(),
+                    None => vec![[0.0, 0.0, 0.0, w]; pos.len()],
+                };
+                if normals.len() < pos.len() {
+                    bail!("a primitive's attributes disagree");
+                }
+                let vertices = pos
+                    .iter()
+                    .zip(&uv)
+                    .zip(&col)
+                    .zip(&cells)
+                    .zip(&normals)
+                    .map(|((((&p, &uv), &[r, g, b, a]), &cell), &normal)| Vertex { pos: xf.transform_point3(Vec3::from(p)).to_array(), uv, color: [r, g, b, a * gs_alpha], cell, normal })
+                    .collect();
                 let indices: Vec<u32> = r.read_indices().context("indices")?.into_u32().collect();
                 if indices.iter().any(|&i| i as usize >= pos.len()) {
                     bail!("an index past the vertices");
                 }
-                out.push(Mesh { texture, vertices, indices });
+                let motion = match prim.extras() {
+                    Some(e) => {
+                        let v: serde_json::Value = serde_json::from_str(e.get())?;
+                        let vec = |a: &serde_json::Value| Some(Vec3::new(a[0].as_f64()? as f32, a[1].as_f64()? as f32, a[2].as_f64()? as f32));
+                        let spin = &v["spin"];
+                        match (vec(&spin["pivot"]), vec(&spin["axis"]).and_then(Vec3::try_normalize), spin["rate"].as_f64(), v["frames"].as_u64(), v["step"].as_u64()) {
+                            (Some(pivot), Some(axis), Some(rate), ..) => {
+                                let period = spin["period"].as_u64().and_then(|p| u32::try_from(p).ok()).filter(|p| *p > 0);
+                                Some(Motion::Spin { pivot: xf.transform_point3(pivot), axis: xf.transform_vector3(axis), rate: rate as f32, period })
+                            }
+                            // (the frames are images of the glb)
+                            (.., Some(frames), Some(step)) if (1..=64).contains(&frames) && texture + frames as usize <= images.len() => {
+                                Some(Motion::Frames { frames: frames as usize, step: (step as u32).max(1) })
+                            }
+                            _ => None,
+                        }
+                    }
+                    None => None,
+                };
+                let blend = match prim.material().name() {
+                    Some("additive") => 1,
+                    Some("shade") => 2,
+                    // Tekken Tag's ordinary blend (ALPHA 0x44, unnamed) faded by its vertices' alpha: the hall's
+                    // floor's dark edge, a mist
+                    None if prim.material().alpha_mode() == gltf::material::AlphaMode::Blend && col.iter().any(|c| c[3] < 1.0) => 3,
+                    // ... or by its picture's own: scenery mostly see-through (King's waterfall, Eddy's clouds) is
+                    // blended, as the GS blends every 0x44 strip; a cut-out at half would leave its shape solid
+                    // shortcut: the rest of the scenery is cut at half; upgrade: as the floor's cells below
+                    None if prim.material().alpha_mode() == gltf::material::AlphaMode::Blend && see_through.get(texture) == Some(&true) && cells.iter().all(|c| c[3] == 0.0) => 3,
+                    // ... a floor cell's (Eddy's grass): its texels of full alpha drawn with their depth, the others
+                    // blended over them (TEST 0x5180B: AFAIL FB_ONLY)
+                    None if prim.material().alpha_mode() == gltf::material::AlphaMode::Blend && cells.iter().any(|c| c[3] > 0.0) => 4,
+                    _ => 0,
+                };
+                out.push(Mesh { texture, vertices, indices, motion, blend });
             }
             Ok(out)
         };
@@ -438,6 +928,7 @@ impl Stage {
             sky_base_y: 0.0,
             sky_y_scale: 1.0,
             sky_first: false,
+            backdrop_wall: false,
             background: [0; 3],
             floor_period: None,
             meshes: vec![],
@@ -446,8 +937,19 @@ impl Stage {
             camera_drum: false,
             floor_patch: None,
             floor_light: None,
+            floor_shading: None,
+            floor_levels: None,
+            fog: None,
+            channels: vec![],
             placements: vec![],
             filtered: vec![false; images.len()],
+            tiled: vec![false; images.len()],
+            smooth: vec![false; images.len()],
+            clamped: vec![false; images.len()],
+            sky_model: false,
+            sky_cull: false,
+            sky_floor_depth: false,
+            sky_picture: None,
             extra_level: None,
             walls: None,
             camera_walls: None,
@@ -455,7 +957,16 @@ impl Stage {
         for t in doc.textures() {
             let s = t.sampler();
             if s.mag_filter() == Some(gltf::texture::MagFilter::Linear) {
-                if let Some(f) = st.filtered.get_mut(t.source().index()) {
+                let mipmaps = s.min_filter() != Some(gltf::texture::MinFilter::Linear);
+                if let Some(f) = if mipmaps { &mut st.filtered } else { &mut st.smooth }.get_mut(t.source().index()) {
+                    *f = true;
+                }
+                let clamp = gltf::texture::WrappingMode::ClampToEdge;
+                if let (false, true, Some(c)) = (mipmaps, s.wrap_s() == clamp && s.wrap_t() == clamp, st.clamped.get_mut(t.source().index())) {
+                    *c = true;
+                }
+            } else if s.wrap_t() == gltf::texture::WrappingMode::Repeat {
+                if let Some(f) = st.tiled.get_mut(t.source().index()) {
                     *f = true;
                 }
             }
@@ -467,6 +978,24 @@ impl Stage {
             st.sky_base_y = v["drum_base_y"].as_f64().unwrap_or(0.0) as f32 / 1000.0;
             st.sky_y_scale = v["drum_y_scale"].as_f64().unwrap_or(1.0) as f32;
             st.sky_first = v["drum_before_floor"].as_bool().unwrap_or(false);
+            st.sky_model = v["drum"] == "model";
+            st.sky_cull = v["drum_cull"] == true;
+            st.sky_floor_depth = v["drum_depth"] == "floor";
+            let sky = &v["sky"];
+            if let Some(image) = sky["image"].as_u64().map(|i| i as usize).filter(|&i| i < images.len()) {
+                let num = |k: &str| sky[k].as_f64().map(|x| x as f32);
+                let rgb = |k: &str| sky[k].as_array().filter(|a| a.len() == 3).map(|a| std::array::from_fn(|i| a[i].as_u64().unwrap_or(0).min(255) as u8));
+                st.sky_picture = Some(SkyPicture {
+                    image,
+                    fov: num("fov").filter(|f| *f >= 1.0).unwrap_or(40.0),
+                    ybase: num("ybase").unwrap_or(0.0),
+                    pitchmul: num("pitchmul").unwrap_or(288.0),
+                    top: rgb("top"),
+                    bottom: rgb("bottom"),
+                    max_y: num("max_y"),
+                    min_y: num("min_y"),
+                });
+            }
             if let Some(rgb) = v["background_rgb"].as_array() {
                 st.background = std::array::from_fn(|k| rgb.get(k).and_then(|c| c.as_u64()).unwrap_or(0) as u8);
             }
@@ -475,6 +1004,25 @@ impl Stage {
             st.strip = strip_at.map(|a| (Mesh::default(), a));
             st.floor_period = v["floor_period"].as_array().and_then(|a| Some([a.first()?.as_f64()? as f32, a.get(1)?.as_f64()? as f32]));
             st.camera_drum = v["camera_drum"].as_bool().unwrap_or(false);
+            let fl = &v["floor_levels"];
+            let num = |x: &serde_json::Value| x.as_f64().map(|v| v as f32);
+            st.floor_levels = (|| {
+                let limits = [num(&fl["limits"][0])?, num(&fl["limits"][1])?, num(&fl["limits"][2])?, num(&fl["limits"][3])?];
+                let cell = [num(&fl["cell"][0])?, num(&fl["cell"][1])?];
+                let window = (|| Some([num(&fl["window"][0])?, num(&fl["window"][1])?]))().filter(|w| w.iter().all(|n| (1.0..=64.0).contains(n)));
+                let corner = num(&fl["corner"])?;
+                Some(FloorLevels { limits, half: cell.map(|c| c * corner / 2.0), cell, window, reach: num(&fl["reach"]).unwrap_or(f32::MAX) })
+            })()
+            .filter(|l| l.cell.iter().all(|c| *c > 0.0));
+            let fog = &v["fog"];
+            st.fog = (|| Some(([0, 1, 2].map(|k| fog["colour"][k].as_f64().unwrap_or(0.0) as f32 / 255.0), [fog["line"][0].as_f64()? as f32, fog["line"][1].as_f64()? as f32])))();
+            // (each channel's textures among the stage's, its rectangle inside its image)
+            let fits = |c: &TextureChannel| {
+                let (Some(im), Some(last)) = (st.textures.get(c.image), c.first.checked_add(c.frames).filter(|e| *e <= st.textures.len())) else { return false };
+                let [x, y, w, h] = c.rect.map(u64::from);
+                c.frames > 0 && x + w <= u64::from(im.width) && y + h <= u64::from(im.height) && st.textures[c.first..last].iter().all(|t| (u64::from(t.width), u64::from(t.height)) == (w, h))
+            };
+            st.channels = serde_json::from_value::<Vec<TextureChannel>>(v["channels"].clone()).unwrap_or_default().into_iter().filter(fits).collect();
             st.floor_patch = v["floor_patch"].as_array().and_then(|a| Some([a.first()?.as_f64()? as f32, a.get(1)?.as_f64()? as f32]));
             st.extra_level = v["level"].as_str().map(str::to_string);
             let grid = |w: &serde_json::Value| {
@@ -497,11 +1045,39 @@ impl Stage {
                 }
                 st.floor_light = Some((fl["mode"].as_u64().unwrap_or(0) as u32, fl["shade"].as_f64().unwrap_or(0.0) as f32, table));
             }
+            st.floor_shading =
+                serde_json::from_value::<FloorShading>(v["floor_shading"].clone()).ok().filter(|l| l.fade.len() == 1024 && (1..=0xFFFF).contains(&l.tile) && l.fade_depth.iter().all(|d| *d > 0));
         }
-        let mut stack: Vec<(gltf::Node, Mat4)> = scene.nodes().map(|n| (n, Mat4::IDENTITY)).collect();
-        while let Some((n, parent)) = stack.pop() {
+        // the objects' animations: each node's keys
+        let mut keys: HashMap<usize, (Vec<Vec3>, Vec<Quat>)> = HashMap::new();
+        for ch in doc.animations().flat_map(|a| a.channels()) {
+            let k = keys.entry(ch.target().node().index()).or_default();
+            match ch.reader(get).read_outputs().context("animation outputs")? {
+                gltf::animation::util::ReadOutputs::Translations(t) => k.0 = t.map(Vec3::from).collect(),
+                gltf::animation::util::ReadOutputs::Rotations(q) => k.1 = q.into_f32().map(|q| Quat::from_array(q).normalize()).collect(),
+                _ => {}
+            }
+        }
+        // (a node under `objects` carries its chain of joints)
+        let mut stack: Vec<(gltf::Node, Mat4, Option<Vec<Joint>>)> = scene.nodes().map(|n| (n, Mat4::IDENTITY, None)).collect();
+        while let Some((n, parent, chain)) = stack.pop() {
             let xf = parent * Mat4::from_cols_array_2d(&n.transform().matrix());
             let name = n.name().unwrap_or_default();
+            if let Some(mut chain) = chain {
+                let (t, r, s) = n.transform().decomposed();
+                let (translations, rotations) = keys.remove(&n.index()).unwrap_or_default();
+                let face = n.extras().as_ref().and_then(|x| serde_json::from_str::<serde_json::Value>(x.get()).ok()).is_some_and(|x| x["face"] == "camera");
+                chain.push(Joint { rest: (Vec3::from(t), Quat::from_array(r).normalize(), Vec3::from(s)), translations, rotations, face, name: name.to_string() });
+                if let Some(m) = n.mesh() {
+                    st.sky.extend(mesh_data(m, Mat4::IDENTITY)?.into_iter().map(|mesh| Mesh { motion: Some(Motion::Track(chain.clone())), ..mesh }));
+                }
+                stack.extend(n.children().map(|c| (c, xf, Some(chain.clone()))));
+                continue;
+            }
+            if name == "objects" {
+                stack.extend(n.children().map(|c| (c, xf, Some(vec![]))));
+                continue;
+            }
             if let Some(extras) = n.extras() {
                 let v: serde_json::Value = serde_json::from_str(extras.get())?;
                 st.placements.push(Placement { name: name.to_string(), position: xf.w_axis.truncate(), extras: v });
@@ -511,6 +1087,9 @@ impl Stage {
             } else if let Some(m) = n.mesh() {
                 if name == "sky" {
                     st.sky.extend(mesh_data(m, Mat4::IDENTITY)?);
+                } else if name == "backdrop_wall" {
+                    st.sky.extend(mesh_data(m, xf)?);
+                    st.backdrop_wall = true;
                 } else if name == "panorama_strip" {
                     if let (Some(mesh), Some(strip)) = (mesh_data(m, Mat4::IDENTITY)?.into_iter().next(), st.strip.as_mut()) {
                         strip.0 = mesh;
@@ -519,7 +1098,7 @@ impl Stage {
                     st.meshes.extend(mesh_data(m, xf)?);
                 }
             }
-            stack.extend(n.children().map(|c| (c, xf)));
+            stack.extend(n.children().map(|c| (c, xf, None)));
         }
         Ok(st)
     }
@@ -680,9 +1259,9 @@ fn import_glb(bytes: &[u8]) -> Result<(gltf::Document, Vec<gltf::buffer::Data>, 
     Ok(gltf::import_slice(bytes)?)
 }
 
-/// A glb's largest texture side (pixels), its images' pixels together (the largest converted ~2.1M), its largest
-/// accessor (elements) and animations times nodes.
-const MAX_TEXTURE: u32 = 4096;
+/// A glb's largest texture side (pixels: an arcade stage's sky is one full turn, up to 5120 wide), its images' pixels
+/// together (the largest converted ~4M), its largest accessor (elements) and animations times nodes.
+const MAX_TEXTURE: u32 = 8192;
 const MAX_PIXELS: u64 = 1 << 24;
 const MAX_ELEMENTS: usize = 1 << 22;
 /// The elements a glb's meshes and clips read at most, all told (the converter's largest: about 2.4 million).
@@ -703,6 +1282,13 @@ fn unpanic<T>(f: impl FnOnce() -> Result<T>) -> Result<T> {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or_else(|_| bail!("a bad glb"))
 }
 
+/// A picture most of whose seen texels (alpha over 16) are partly see-through (alpha under 240).
+fn translucent(t: &Image) -> bool {
+    let seen = t.rgba.as_chunks::<4>().0.iter().filter(|p| p[3] > 16);
+    let (all, part) = seen.fold((0usize, 0usize), |(n, k), p| (n + 1, k + usize::from(p[3] < 240)));
+    part * 2 > all
+}
+
 fn to_image(d: &gltf::image::Data) -> Result<Image> {
     use gltf::image::Format;
     let rgba = match d.format {
@@ -711,4 +1297,17 @@ fn to_image(d: &gltf::image::Data) -> Result<Image> {
         f => bail!("unsupported texture format {f:?}"),
     };
     Ok(Image { width: d.width, height: d.height, rgba })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::channel_frame;
+
+    #[test]
+    fn a_texture_channel_loops_from_its_start() {
+        // 4 pictures at 0.75 a frame from picture 2: 2, 2, 3, then from 0 (the fraction dropped): 0, 0, 1, 2, 3, 3
+        let shown: Vec<usize> = (0..9).map(|t| channel_frame(4, 0xC0, 2, t)).collect();
+        assert_eq!(shown, [2, 2, 3, 0, 0, 1, 2, 3, 3]);
+        assert_eq!((0..5).map(|t| channel_frame(2, 0x100, 0, t)).collect::<Vec<_>>(), [0, 1, 0, 1, 0]);
+    }
 }

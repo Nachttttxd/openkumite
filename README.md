@@ -3,9 +3,10 @@
 A 3D fighting game engine in Rust that plays converted game data 1:1, as the original does. It runs natively
 (wgpu + winit) and in the browser (WebAssembly), with local two-player and online rollback netplay.
 
-The repository contains **no game data**. Everything game-specific is produced once by
-[kumite_converter](https://github.com/openkumite/kumite_converter) (a separate project) from your own copy of the game, as standard formats: glTF 2.0,
-PNG, JSON, WAV/FLAC and AVI.
+The repository contains **no game data**. Everything game-specific is converted once, in the game, from your own copy
+of the game, into standard formats: glTF 2.0, PNG, JSON, WAV/FLAC and AVI. The converters are separate crates the game
+links: ok_tekken3_converter (the game, required), ok_tekken2_converter, ok_hl_cs_converter and
+ok_tekken3_arcade_converter (optional packs beside it), on ok_converter_common.
 
 ## Repository layout
 
@@ -28,8 +29,66 @@ PNG, JSON, WAV/FLAC and AVI.
 
 ## Assets
 
-Convert your own copy of the game with [kumite_converter](https://github.com/openkumite/kumite_converter), then put its output in `assets/` (git-ignored), or point
-the game at it. The native game looks for the assets in this order:
+The game converts your own copies itself, on its **Game data** screen: it opens when there is no game data yet, from
+the Game data button on the title screen, and with `--game-data`. It is the same screen on the desktops, in a browser
+and on Android (`app/src/gamedata/`), drawn by the engine in the manner of the game's menus, and it takes the keyboard
+(arrows, Enter, Esc), the mouse or a touchpad, touches and gamepads; a disc image dropped on the window goes to the game
+under the pointer. A conversion shows its progress and the time left, can be cancelled, and its log can be read and
+copied; the space it needs is checked before it starts. Choose:
+
+| | | Gives |
+|---|---|---|
+| Tekken 3 (PlayStation, USA, SLUS-00402) | its disc image | the game (required) |
+| Tekken 2 (PlayStation, USA v1.1) | its disc image | its fighters in the roster (optional) |
+| Counter-Strike (Half-Life) | the Half-Life folder, with `cstrike/` and `valve/` | its levels as arenas, two more Tekken Force stages (optional) |
+| Tekken 3 arcade (Namco System 12) | its ROM set: MAME's `tekken3.zip`, or the folder of its files | its 13 stages, 3D models, in place of the PlayStation game's panoramas (optional) |
+| Tekken Tag Tournament (PlayStation 2, USA v2.00, SLUS-20001) | its disc image | a game of its own (needed only as the main game; its own menus, select, modes and HUD, and OpenKumite's Tag Brawl with its fighters; not yet in the browser) |
+
+With both Tekken 3 and Tekken Tag Tournament converted, the screen's MAIN GAME row chooses which one the game plays
+(kept as `openkumite_game` beside the save; none is Tekken 3). Each keeps its own records: Tekken Tag Tournament's in
+`openkumite_save_ttt.json`.
+
+With the arcade stages converted, OPTION, GRAPHICS, STAGES chooses ARCADE or PLAYSTATION (`--stages arcade|ps`). They
+only change what is drawn: the fingerprint, online play and replays are the same with them or without. Each has the
+arcade game's sky behind its model, a panorama that turns with the camera (on a GPU whose textures are at most 4096
+wide, the widest skies are left out). What moves on the arcade stages moves here: the torches' flames, the
+amusement park's carousel, and the helicopter by the ring on steel towers (it hovers, its rotors turning: its flights
+are not worked out). The ROM set also keeps an arena no stage of the arcade game uses, a circular
+stone arena: with the arcade stages on, it is Mokujin's home (a one-on-one fight with him on the second side, his fight
+of the arcade ladder; an arcade pack converted before 0.5.1 is converted again for it) in place of the forest he shares with Yoshimitsu.
+
+A disc image in any of these formats (ok_converter_common's `disc` module): a `.cue` with its `.bin` files (or a
+`.bin` alone: a `.cue` beside it is found, and a split image's `Track 2` and `Track 3`), `.chd`, CloneCD `.ccd` with its
+`.img`, Alcohol `.mds` with its `.mdf`, `.ecm`, a popstation `EBOOT.PBP`, or an `.iso`; or any of them in an archive:
+`.zip`, `.7z`, `.tar`, `.gz`, `.xz`, `.zst` (unpacked once into a temporary file beside the game data, or in the
+browser's storage, and removed after the conversion). In the browser, choose all of the image's files (the `.cue` and
+its `.bin` files) at once, or the one archive. An `.iso` keeps only each sector's data: the game plays
+from it, without the movies and the streamed (XA) music, and the Game data screen says so; a full image converted again
+adds them. The fingerprint (online play) is the same either way: it covers no music or movies.
+
+The Tekken 3 conversion takes about a minute and 1.7 GB; Tekken 2 adds about 1.7 GB, Counter-Strike 0.1 GB. Packs can
+be added, converted again or removed later.
+
+To save room, a game's page lets you skip what the game plays without, each with the room it saves: the ending
+movies (an arcade clear goes straight to the staff roll; Theater greys them), the opening movie (the title comes at
+once), the other movies (Tekken 3's prologue, Tekken Tag's arcade movie) and the music (fights play silent). All of
+them left out, Tekken 3 takes 0.7 GB, Tekken 2 0.8 GB with its fighters installed and Tekken Tag 0.6 GB. On a
+converted game, skipping a part removes it at once; adding it back needs the disc image (CONVERT AGAIN). The
+fingerprint is the same: online play does not mind. In the game data's folder:
+
+```text
+manifest.json, characters/, stages/, ...   the Tekken 3 pack (as kumite_converter wrote it)
+packs/t2/, packs/cs/                       the Tekken 2 and Counter-Strike packs (each from its own copy alone)
+packs/t3arcade/                            the arcade stages (read as they are: `assets/arcade/`, not installed)
+packs/ttt/                                 Tekken Tag Tournament (a game of its own: its `assets/` its game data)
+extras/                                    the packs installed: what they add to or change in Tekken 3's
+```
+
+The game reads `extras/` over the packs' `assets/` over the Tekken 3 pack, and `extras/manifest.json` is the whole's (its
+fingerprint is what online play compares). The packs are installed again when the Tekken 3 pack changes
+(`app/src/packs.rs`).
+
+The native game looks for the game data in this order (a folder of it holds `manifest.json`):
 
 1. `--assets DIR`
 2. the `OPENKUMITE_ASSETS` environment variable
@@ -39,7 +98,8 @@ the game at it. The native game looks for the assets in this order:
    `$XDG_DATA_DIRS` (`/usr/local/share`, `/usr/share`)
 5. the repository's `assets/`
 
-A folder counts as a conversion when it holds `manifest.json`.
+With none found (and no folder given), the Game data screen converts into the per-user place of 4. A folder that
+kumite_converter wrote still plays as it is.
 
 On Android the app asks for the converted folder on its first screen and keeps a copy (see [Android build](#android-build)).
 
@@ -51,7 +111,11 @@ cargo run --release -- --help     # the full command line
 ```
 
 The game starts at the title screen. Modes include Arcade, VS, Team Battle, Time Attack, Survival, Force,
-Practice and Watch CPU, plus OpenKumite's own Tag Brawl and Online.
+Practice and Watch CPU, plus OpenKumite's own Tag Brawl and Online. Tag Brawl (four fighters on the stage at once,
+two on two, each for themselves or a tag arcade; up to four players, the CPU in the empty seats) is on Tekken Tag
+Tournament's main menu too, with its fighters, arenas, HUD and sounds. Force (in both games) is co-op for up to
+four players: 2P joins with START on the select, 3P's or 4P's START there opens Tag Brawl's setup where each
+player picks a fighter; any of them can drop in during a stage; each has a life a stage and a score.
 
 ### Nix (Linux)
 
@@ -80,6 +144,9 @@ if the game reports no GPU, start it through [nixGL](https://github.com/nix-comm
 | Gamepad | d-pad or stick | Square Triangle Cross Circle | Start (Select = back) |
 
 Tap up/down to sidestep. Standing still or holding back guards highs and mids; crouching guards lows. Esc pauses.
+With more than two on the stage (TAG BRAWL, Force, Ball 2 ON 2) TARGET locks on to the foe you fight and each press
+moves on to the next one: Tab or O (player 2: comma or numpad 3), R3 on a gamepad, the TARGET button on a touch screen.
+The marker over that foe is filled while locked on; the lock lets go when the foe goes down.
 Keys and pad buttons can be changed under OPTION (KEYBOARD, KEY CONFIGURATION).
 
 ### Debug and testing
@@ -91,11 +158,13 @@ Useful flags:
 
 ```sh
 openkumite --fight --models A,B --stage N        # straight into a free fight
+openkumite --fight --models A,B,C,D              # Tekken Tag: a tag battle, C and D the partners of A and B
 openkumite --shot out.png --frames 120           # headless screenshot
 openkumite --screen select --shot select.png     # render a menu screen
 openkumite --keys "30:start,60:b1,400:shot" --quit-after 600   # scripted run
 openkumite --replay latest --shot out.png --frames 600 --keys "400:right"   # a replay, seeking 5 s on at step 400
 openkumite --mode vs --ai 1,2 --ai-style 1:rushdown,2:random   # the AI plays seats 1..4 (--ai-difficulty, --ai-level)
+openkumite --ttt-unlocks original                # Tekken Tag: characters, modes and extras unlocked as on the PS2 (default: all)
 ```
 
 Headless example tools live in `crates/kumite_game/examples/` (`cpu_match`, `trace`, `ko_trace`, ...).
@@ -132,19 +201,30 @@ and brotli too under PowerShell 7); serve with `cargo run --release -p serve -- 
 
 The page takes the game data from the first of:
 
-1. the copy the browser keeps: drop the folder kumite_converter wrote (the one with `manifest.json`) anywhere on the
-   page, or pick it with **Choose folder…**. The page copies it into the browser's storage (OPFS, as `assets.pack` and
-   `assets.idx`, the same pack kumite_converter's browser page writes), then starts. The **Game data** button over
-   the game shows its size and whether the browser protects it from clean-ups, and replaces or removes it; dropping
-   another folder on the game replaces it too.
+1. the conversion the browser keeps: on the page's setup, choose each game's files (Tekken 3's disc image tracks,
+   and optionally Tekken 2's, and the Half-Life folder) and the page converts them in a worker (`web/convert_worker.js`
+   running `crates/kumite_convert_web`), into the browser's storage (OPFS): the Tekken 3 pack as `assets.pack` and
+   `assets.idx`, the Tekken 2 and Counter-Strike packs as `t2.*` and `cs.*`, and the packs installed as `extras.*`,
+   read over the Tekken 3 pack. A folder kumite_converter wrote can still be dropped on the page (or picked with
+   **Choose folder…**) and is copied in as the Tekken 3 pack. The **Game data** button over the game shows the size and
+   whether the browser protects it from clean-ups, converts games, and replaces or removes the data.
 2. a folder remembered in Chrome or Edge (kumite_converter's browser page writing to a folder on the disk)
 3. the server's `assets/`, unless the page was built with `--no-server-assets`
 
 `sh web/build.sh --no-server-assets` (`web\build.bat --no-server-assets`) builds a page that never reads the
-server's `assets/`: every player brings their own copy. Every push to `main` deploys that build to GitHub Pages:
-https://openkumite.github.io/openkumite/. kumite_converter's browser page at
+server's `assets/`: every player brings their own copy. Each release (`vX.Y.Z`, not a pre-release) deploys that build
+to Cloudflare and GitHub Pages once its downloads are published (release.yml calls pages.yml), so the site is
+always the latest release: https://play.openkumiteengine.dev (and https://openkumite.github.io/openkumite/). Each
+site's browser keeps its own copy of the game data, so a game converted on one is converted again on the other.
+kumite_converter's browser page at
 https://openkumite.github.io/kumite_converter/ is on the same site, so a game it converts there is found by the
-game's page directly.
+game's page on GitHub Pages directly.
+
+Each release's downloads are also on Cloudflare's CDN (R2), at `https://download.openkumiteengine.dev/vX.Y.Z/NAME`, with
+`vX.Y.Z/release.json` (the files, sizes and SHA-256) and `latest.json` (the latest release's): release.yml calls cdn.yml,
+which runs `packaging/cdn/upload.sh`; the Cloudflare copy of the browser version is `packaging/cloudflare/play.jsonc`
+(Workers static assets, Cloudflare's current Pages). Both deploys take `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID` from the
+repository's `cloudflare` environment. An earlier release goes on the CDN by hand: Actions, cdn, Run workflow, its tag.
 
 The page is a PWA: the browser offers to install it (Chrome and Edge: the install icon in the address bar; Android:
 **Add to Home screen**; iPhone and iPad: Share → **Add to Home Screen**), and the installed game opens full screen.
@@ -163,6 +243,12 @@ openkumite --online ROOM [--signal ws://HOST:PORT] [--name NICK] [--locals 1|2] 
 
 Without `--signal`, a local `matchbox_server` on port 3536 is used.
 
+Tekken Tag Tournament has the same rooms: ONLINE on its main menu, after TAG BRAWL. Its room plays VS BATTLE (tag
+pairs, picked on its own select, on a random arena of its own) and TAG BRAWL's three modes. Online, the select is the
+same on every computer: everyone is unlocked, the options are the defaults, and the arcade pack's arenas are left out
+(the fingerprint does not cover them). Both computers need the same Tekken Tag data, extras included: the room checks
+the fingerprint.
+
 ## Saves
 
 Records, unlocks and settings are kept as JSON in the system's application data folder (macOS
@@ -173,11 +259,11 @@ Records, unlocks and settings are kept as JSON in the system's application data 
 
 Every match is recorded and saved as a replay when it ends: Arcade, VS, Team Battle, Time Attack, Survival, Ball and
 its 2 ON 2, the extra levels, the tag brawl (Tag Arcade too), each Force stage (players joining on the way too), online
-ones as well. Practice is not, nor a match a cheat or a debug tool changed (its inputs no longer make it). The game is deterministic, so a replay is
+ones as well; in Tekken Tag its tag battles (Arcade, VS, Team Battle, Time Attack, Survival) and its TAG BRAWL too. Practice is not, nor Tekken Bowl, nor a match a cheat or a debug tool changed (its inputs no longer make it). The game is deterministic, so a replay is
 the match's setup and every step's inputs: a couple of KB a match. The newest 50 are kept (15 in a browser), plus any
 marked kept. Natively they are files in `replays/` in the save folder; in a browser, the page's storage.
 
-**REPLAYS** on the main menu lists them: START plays one, button 1 keeps it, button 2 (twice) deletes it, button 3
+**REPLAYS** on the main menu (Tekken 3's and Tekken Tag's) lists them: START plays one, button 1 keeps it, button 2 (twice) deletes it, button 3
 exports it, button 4 imports. While one
 plays:
 
@@ -212,7 +298,7 @@ older devices do not play it. From the command line: `openkumite --export-video 
 1920x1080] [--no-hud] [--free-cam YAW,PITCH,DIST,X,Y,Z]`.
 `sh packaging/demo_videos.sh` records AI-vs-AI matches headless and makes each an MP4 (`--help` for its options).
 
-A replay plays only on the game data it was recorded on. Before it plays it is run through once (copies kept for
+A replay plays only on the game data it was recorded on (the pack's fingerprint, `manifest.json`: a replay of an older conversion says so and does not play). Before it plays it is run through once (copies kept for
 seeking), and its end is checked against the state recorded: the viewer says **verified**, or that it differs; played
 to its end, it is checked again. Online, each computer saves its own replay; the last frames, past the match's end,
 may hold the other player's predicted inputs (the result is the same on both). `--replay ID|latest` plays one from the
@@ -259,6 +345,22 @@ fuzzing needs nightly and `cargo-fuzz`.
 
 Code rules (workspace lints): no `unsafe` (except the macOS haptics FFI), and no `unwrap` / `expect` / `panic!` on
 anything that comes from outside: the game must never crash on bad files or network packets.
+
+## Support the project
+
+OpenKumite is free and open source. If you'd like to support its development, donations are welcome at these
+addresses:
+
+| Coin | Address |
+|---|---|
+| Bitcoin (BTC) | `bc1puxjzrjz0yfw5xznkmv0yhe6wud28scph2y0cwtk6z6urlhuegrlqcvqrll` |
+| Ethereum (ETH) | `0xC82E94EA70f60e63B6986A607d8A7B64E98Eb22A` |
+| Litecoin (LTC) | `ltc1qxppr2tj7nhln2crjky9zv4v6ulrydwgqvgvr0w` |
+| Monero (XMR) | `84fk4XZUEDUEMf361cRLPYWpb9rYboE3PhpVtfWBeYv9hjDVC7aRG9masitA4a7a53Vpj2FuCvRuuMAwqkmbnDEzK46kqiN` |
+| Toncoin (TON) | `UQA7qAm9un_CIUXyF-MmTVjxrD-_xD6rIqg66ipBvunKWhEw` |
+| TRON (TRX) | `TUUjouWAvzsbdpD6xBqNJgGAaoKb2BmG2K` |
+
+Send only the coin named on each row to its address; a coin sent to another coin's address is lost.
 
 ## License
 

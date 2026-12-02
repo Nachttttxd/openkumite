@@ -13,7 +13,7 @@ pub struct Pad {
     pub down: bool,
     pub left: bool,
     pub right: bool,
-    /// Buttons 1..4 as bits 0..3.
+    /// Buttons 1..4 as bits 0..3; Tekken Tag's tag button as bit 4 ([`TAG`]); the target button as bit 5 ([`TARGET`]).
     pub buttons: u8,
     /// START, pressed this frame (online only, where it goes through the rollback's pads: it skips a replay or a
     /// win pose on every computer at once; the fight itself never reads it).
@@ -22,6 +22,15 @@ pub struct Pad {
 
 pub const HISTORY: usize = 60;
 
+/// The tag button's bit in [`Pad::buttons`]; read only in a tag battle (Tekken Tag), where its commands carry
+/// [`TAG_COMMAND`].
+pub const TAG: u8 = 0x10;
+/// A plain command's tag-button bit (Tekken Tag's command bit 14; Tekken 3's commands never have it).
+pub const TAG_COMMAND: u32 = 0x4000;
+/// The target button's bit in [`Pad::buttons`] (OpenKumite's own): with more than two on the stage, a press locks on
+/// to the next foe ([`crate::melee::Melee::cycle_target`]); no move reads it.
+pub const TARGET: u8 = 0x20;
+
 #[derive(Clone, Debug)]
 pub struct InputState {
     /// Current numpad direction (1..9).
@@ -29,6 +38,9 @@ pub struct InputState {
     /// Buttons held / newly pressed this frame (bits 0..3 = 1..4).
     pub held: u32,
     pub pressed: u32,
+    /// The tag button held / newly pressed this frame (kept apart: the four buttons' tests never see it).
+    pub tag_held: bool,
+    pub tag: bool,
     /// Ring of `pressed << 4 | dir`, newest at `head`.
     history: [u8; HISTORY],
     head: usize,
@@ -36,7 +48,7 @@ pub struct InputState {
 
 impl Default for InputState {
     fn default() -> Self {
-        Self { dir: 5, held: 0, pressed: 0, history: [5; HISTORY], head: 0 }
+        Self { dir: 5, held: 0, pressed: 0, tag_held: false, tag: false, history: [5; HISTORY], head: 0 }
     }
 }
 
@@ -62,6 +74,8 @@ impl InputState {
         let held = pad.buttons as u32 & 0xF;
         self.pressed = held & !self.held;
         self.held = held;
+        let tag = pad.buttons & TAG != 0;
+        (self.tag, self.tag_held) = (tag && !self.tag_held, tag);
         self.head = (self.head + 1) % HISTORY;
         self.history[self.head] = (self.pressed << 4 | self.dir) as u8;
     }
@@ -73,13 +87,18 @@ impl InputState {
     }
 
     /// Single-frame command (EXE 0x8002CC28). `cmd` ≤ 0xBFFF:
-    /// bits 5..13 = accepted directions (bit 4+n for numpad n), bits 0..3 = buttons, bit 4 = "any of".
+    /// bits 5..13 = accepted directions (bit 4+n for numpad n), bits 0..3 = buttons, bit 4 = "any of", bit 14 = the
+    /// tag button, newly pressed (Tekken Tag).
     pub fn matches_command(&self, cmd: u32) -> bool {
         let dirs = cmd & 0x3FE0;
         if dirs != 0 && cmd & (1 << (self.dir + 4)) == 0 {
             return false;
         }
         let buttons = cmd & 0xF;
+        if cmd & TAG_COMMAND != 0 {
+            // shortcut: tag + a button takes the button held, as the four buttons' "all held" test would
+            return self.tag && self.held & buttons == buttons;
+        }
         if cmd & 0x1F == 0x10 {
             return true; // direction held, no button (walk, crouch, jump)
         }
@@ -116,6 +135,34 @@ impl InputState {
         true
     }
 
+    /// Tekken Tag's motion input (0x36CDD8): a last step with buttons is pressed now, a last step of a direction alone
+    /// is looked for in the window too; scanning back over at most `window` frames, each step on its own frame with
+    /// exactly its new presses (0x36CD78), and a frame with other new presses ends the search.
+    pub fn matches_tag_sequence(&self, seq: &Sequence) -> bool {
+        let Some((last, rest)) = seq.steps.split_last() else { return false };
+        let (steps, mut ago) = if last.raw & !0xF == 0 {
+            (&seq.steps[..], 0)
+        } else if self.step_now(last, 0) {
+            (rest, 1)
+        } else {
+            return false;
+        };
+        let mut left = steps.len();
+        for _ in 0..seq.window.min(HISTORY as u32 - 1) {
+            let Some(step) = left.checked_sub(1).and_then(|k| steps.get(k)) else { return true };
+            let (new, dir) = self.past(ago);
+            let want: u32 = step.buttons.iter().filter(|b| (1..=4).contains(*b)).map(|b| 1 << (b - 1)).sum();
+            let pressed = if step.any_of { want == 0 || new & want != 0 } else { new & 15 == want };
+            if dir == step.dir && pressed {
+                left -= 1;
+            } else if new != 0 {
+                return false;
+            }
+            ago += 1;
+        }
+        left == 0
+    }
+
     fn step_now(&self, step: &Step, ago: usize) -> bool {
         let (new, dir) = self.past(ago);
         if step.dir != 0 && step.dir != dir {
@@ -148,6 +195,31 @@ impl InputState {
         }
         ago < 12 && self.past(ago).1 == d
     }
+
+    /// Tekken Tag's dash / backdash (0x36CAF8, window 20): the second tap starts this frame after neutral, and the
+    /// gap and the first tap, all but its first frame, last under 20 frames together (a long walk then a tap is not
+    /// a dash).
+    pub fn matches_tag_dash(&self, forward: bool) -> bool {
+        let d = if forward { 6 } else { 4 };
+        if self.dir != d || self.past(1).1 != 5 {
+            return false;
+        }
+        let (mut left, mut ago) = (19, 2);
+        // the gap, then the first tap: each frame but the tap's newest uses one of the window
+        let mut tap = false;
+        while left > 0 {
+            let v = self.past(ago).1;
+            ago += 1;
+            if !tap && v == d {
+                tap = true;
+            } else if v == if tap { d } else { 5 } {
+                left -= 1;
+            } else {
+                return tap;
+            }
+        }
+        false
+    }
 }
 
 #[cfg(test)]
@@ -169,6 +241,27 @@ mod tests {
         assert!(!s.matches_command(0x0083)); // d/f+1+2 needs 2 held too
         feed(&mut s, &[Pad { down: true, right: true, buttons: 0b0001, ..Default::default() }]);
         assert!(!s.matches_command(0x0081)); // 1 is held, not new
+                                             // the tag button: only its own commands see it, newly pressed
+        feed(&mut s, &[Pad { buttons: TAG, ..Default::default() }]);
+        assert!(s.matches_command(TAG_COMMAND) && s.matches_command(0x0010) && !s.matches_command(0x0001));
+        feed(&mut s, &[Pad { buttons: TAG | 2, ..Default::default() }]);
+        assert!(!s.matches_command(TAG_COMMAND) && s.pressed == 2);
+    }
+
+    /// Tekken Tag's dash: a tap, a gap, a tap within 20 frames; a long walk then a tap is not one (PCSX2).
+    #[test]
+    fn tag_dash_takes_a_tap_not_a_walk() {
+        let dash = |first: usize, gap: usize| {
+            let mut s = InputState::default();
+            let (f, n) = (Pad { right: true, ..Default::default() }, Pad::default());
+            feed(&mut s, &[n; 3]);
+            feed(&mut s, &vec![f; first]);
+            feed(&mut s, &vec![n; gap]);
+            feed(&mut s, &[f]);
+            s.matches_tag_dash(true)
+        };
+        assert!(dash(2, 3) && dash(1, 19) && dash(11, 9));
+        assert!(!dash(40, 4) && !dash(1, 20) && !dash(12, 9));
     }
 
     #[test]

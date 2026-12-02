@@ -1,13 +1,13 @@
 [workspace]
 resolver = "2"
-members = ["crates/kumite_fs", "crates/kumite_assets", "crates/kumite_game", "crates/kumite_sim", "crates/kumite_render", "crates/kumite_net", "crates/serve", "app"]
+members = ["crates/kumite_fs", "crates/kumite_assets", "crates/kumite_game", "crates/kumite_sim", "crates/kumite_render", "crates/kumite_net", "crates/kumite_packs", "crates/kumite_convert_web", "crates/serve", "app"]
 exclude = ["fuzz"]
 
 [workspace.package]
 edition = "2021"
 license = "MIT"
 publish = false
-version = "0.1.2"
+version = "0.7.2"
 
 [workspace.dependencies]
 kumite_assets = { path = "crates/kumite_assets" }
@@ -16,6 +16,7 @@ kumite_game = { path = "crates/kumite_game" }
 kumite_render = { path = "crates/kumite_render" }
 kumite_fs = { path = "crates/kumite_fs" }
 kumite_net = { path = "crates/kumite_net" }
+kumite_packs = { path = "crates/kumite_packs" }
 anyhow = "1"
 log = "0.4"
 env_logger = "0.11"
@@ -30,7 +31,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
 # The lints every crate takes (`[lints] workspace = true`): no unsafe code but the macOS haptics' and hardware video
-# encoder's FFI (allowed there); nothing that panics in the game's code on what comes from outside (it must never crash; tests may).
+# encoder's FFI and the Windows console's (allowed there); nothing that panics in the game's code on what comes from outside (it must never crash; tests may).
 [workspace.lints.rust]
 unsafe_code = "deny"
 

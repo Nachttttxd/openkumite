@@ -11,6 +11,10 @@
 *.chd
 *.ecm
 *.pbp
+*.ccd
+*.sub
+*.mds
+*.mdf
 
 # OS
 .DS_Store
@@ -31,3 +35,6 @@ openkumite_save.json
 
 # agents' git worktrees
 .claude/worktrees/
+
+# wrangler (Cloudflare) local state
+.wrangler/

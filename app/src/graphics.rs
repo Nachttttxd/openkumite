@@ -7,6 +7,11 @@
 //! (0.25 .. 2: the 3D scene's resolution over the window's), `--vsync on|off`, `--textures sharp|smooth`,
 //! `--stats` (the video statistics: FPS, frame times, resolutions, the GPU; F10 in the game).
 //!
+//! The LOOK: ORIGINAL (the default: drawn as the original hardware does), ENHANCED (OpenKumite's improvements, all
+//! of them: [`Enhance::ENHANCED`]) or CUSTOM (some of them, chosen on its rows): `--look original|enhanced`,
+//! `--aa off|2x|4x` (anti-aliasing), `--textures filtered` (mipmaps, trilinear and anisotropic), `--hud 4:3|wide`,
+//! `--shadows original|soft`, `--glow on|off`, `--motion original|smooth`.
+//!
 //! Only what the display and the GPU can show is offered ([`Display`]): the monitor's video modes for full screen,
 //! window sizes that fit the screen, frames and 3D scenes within the GPU's largest texture. In a browser: a canvas
 //! in the page (sizes that fit the page) or the browser's full screen; vsync is the browser's.
@@ -125,6 +130,16 @@ impl Gpu {
         }
     }
 
+    /// The ENHANCED look this kind of GPU draws comfortably: 4x anti-aliasing and the glow on a discrete one; 2x and
+    /// no glow where fill rate is short (integrated and mobile GPUs, a browser); in software neither.
+    pub fn enhanced(self) -> Enhance {
+        match self {
+            Gpu::Discrete => Enhance::ENHANCED,
+            Gpu::Integrated | Gpu::Unknown => Enhance { msaa: 2, glow: false, ..Enhance::ENHANCED },
+            Gpu::Software => Enhance { msaa: 0, glow: false, ..Enhance::ENHANCED },
+        }
+    }
+
     /// The 3D scene's pixels this kind of GPU draws comfortably at 60 frames a second (the game's scenes are
     /// light: the budget is in fill rate).
     fn pixel_budget(self) -> u64 {
@@ -178,7 +193,8 @@ impl Display {
 
     /// The settings recommended for this screen and GPU: full screen at the screen's own resolution (its video
     /// mode, else borderless; in a browser the largest canvas the page holds), the largest 3D scale the GPU draws
-    /// comfortably (supersampling up to 2X), vsync on, the original's sharp textures.
+    /// comfortably (supersampling up to 2X), vsync on, the original's sharp textures, the ENHANCED look fitted to the
+    /// GPU ([`Gpu::enhanced`]).
     pub fn recommended(&self) -> Graphics {
         let mut g = Graphics::default();
         if cfg!(target_arch = "wasm32") {
@@ -199,7 +215,7 @@ impl Display {
         let pixels = f[0] as u64 * f[1] as u64;
         let budget = self.gpu.pixel_budget();
         let scale = SCALES.iter().rev().copied().find(|&s| (pixels as f64 * (s * s) as f64) <= budget as f64 && self.scale_fits(&g, s)).unwrap_or(SCALES[0]);
-        Graphics { scale, ..g }
+        Graphics { scale, enhance: self.gpu.enhanced(), ..g }
     }
 
     pub fn preset(&self, p: Preset) -> Graphics {
@@ -209,9 +225,10 @@ impl Display {
         }
     }
 
-    /// A preset keeping `g`'s statistics overlay (a tool, not a picture setting).
+    /// A preset keeping `g`'s statistics overlay (a tool, not a picture setting) and its stages (which game's, not
+    /// how they are drawn).
     pub fn preset_over(&self, p: Preset, g: &Graphics) -> Graphics {
-        Graphics { stats: g.stats, ..self.preset(p) }
+        Graphics { stats: g.stats, arcade_stages: g.arcade_stages, ..self.preset(p) }
     }
 
     /// The defaults (a 960x720 window at 1X), as this display can show them.
@@ -305,13 +322,67 @@ pub struct Graphics {
     pub scale: f32,
     pub vsync: bool,
     pub smooth_textures: bool,
+    /// The arcade game's stages in place of the PlayStation game's, where the arcade pack has them.
+    pub arcade_stages: bool,
     /// The video statistics in the corner (FPS, frame times, resolutions, the GPU).
     pub stats: bool,
+    /// What is drawn better than the original (none: the original's picture).
+    pub enhance: Enhance,
 }
 
 impl Default for Graphics {
     fn default() -> Self {
-        Self { display: DisplayMode::Window, resolution: [960, 720], scale: 1.0, vsync: true, smooth_textures: false, stats: false }
+        Self { display: DisplayMode::Window, resolution: [960, 720], scale: 1.0, vsync: true, smooth_textures: false, arcade_stages: true, stats: false, enhance: Enhance::default() }
+    }
+}
+
+/// OpenKumite's improvements over the original's picture (the LOOK rows); render-only, the game the same.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Enhance {
+    /// Anti-aliasing: the 3D scene's samples a pixel (0 or 1: none; 2, 4).
+    pub msaa: u32,
+    /// TEXTURES FILTERED: mipmaps, trilinear and anisotropic (over SHARP or SMOOTH).
+    pub mipmaps: bool,
+    /// HUD WIDE: the fight's HUD out to a wider window's edges (else in the 4:3 picture).
+    pub wide_hud: bool,
+    /// SHADOWS SOFT: Tekken Tag's shadows finer, their edges soft.
+    pub soft_shadows: bool,
+    /// GLOW ON: the added lights (sparks, flames, lamps) glow.
+    pub glow: bool,
+    /// MOTION SMOOTH: the fighters and the camera drawn between the game's 60 Hz steps (on a faster display;
+    /// not in ENHANCED: the picture shows the step before's way to this one, a step late).
+    pub smooth_motion: bool,
+}
+
+/// The LOOK row's values.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Look {
+    Original,
+    Enhanced,
+    Custom,
+}
+
+impl Enhance {
+    pub const ENHANCED: Enhance = Enhance { msaa: 4, mipmaps: true, wide_hud: true, soft_shadows: true, glow: true, smooth_motion: false };
+
+    /// The LOOK row's value, `enhanced` the GPU's ENHANCED ([`Gpu::enhanced`]).
+    pub fn look(&self, enhanced: Enhance) -> Look {
+        match *self {
+            e if e == Enhance::default() => Look::Original,
+            e if e == Enhance::ENHANCED || e == enhanced => Look::Enhanced,
+            _ => Look::Custom,
+        }
+    }
+}
+
+impl Look {
+    pub fn label(self) -> &'static str {
+        match self {
+            Look::Original => "ORIGINAL",
+            Look::Enhanced => "ENHANCED",
+            Look::Custom => "CUSTOM",
+        }
     }
 }
 
@@ -329,7 +400,16 @@ impl Graphics {
     }
 
     pub fn render(&self) -> kumite_render::RenderSettings {
-        kumite_render::RenderSettings { scale: self.scale, vsync: self.vsync, smooth_textures: self.smooth_textures }
+        kumite_render::RenderSettings {
+            scale: self.scale,
+            vsync: self.vsync,
+            smooth_textures: self.smooth_textures,
+            msaa: self.enhance.msaa.max(1),
+            mipmaps: self.enhance.mipmaps,
+            soft_shadows: self.enhance.soft_shadows,
+            glow: self.enhance.glow,
+            smooth_motion: self.enhance.smooth_motion,
+        }
     }
 
     /// The command line's settings over these (`arg`: an option's value, `flag`: whether it is given).
@@ -360,8 +440,52 @@ impl Graphics {
         if flag("--stats") {
             self.stats = true;
         }
+        if let Some(s) = arg("--stages") {
+            self.arcade_stages = s == "arcade";
+        }
+        // (the LOOK first: its rows' options apply over it)
+        if let Some(l) = arg("--look") {
+            self.enhance = match l.as_str() {
+                "original" => Enhance::default(),
+                "enhanced" => Enhance::ENHANCED,
+                _ => anyhow::bail!("--look original|enhanced"),
+            };
+        }
         if let Some(t) = arg("--textures") {
-            self.smooth_textures = matches!(t.as_str(), "smooth" | "linear" | "filtered");
+            self.smooth_textures = matches!(t.as_str(), "smooth" | "linear");
+            self.enhance.mipmaps = t == "filtered";
+        }
+        if let Some(s) = arg("--shadows") {
+            self.enhance.soft_shadows = match s.as_str() {
+                "original" => false,
+                "soft" => true,
+                _ => anyhow::bail!("--shadows original|soft"),
+            };
+        }
+        if let Some(m) = arg("--motion") {
+            self.enhance.smooth_motion = match m.as_str() {
+                "original" => false,
+                "smooth" => true,
+                _ => anyhow::bail!("--motion original|smooth"),
+            };
+        }
+        if let Some(v) = arg("--glow") {
+            self.enhance.glow = matches!(v.as_str(), "on" | "1" | "true" | "yes");
+        }
+        if let Some(h) = arg("--hud") {
+            self.enhance.wide_hud = match h.as_str() {
+                "4:3" | "original" => false,
+                "wide" => true,
+                _ => anyhow::bail!("--hud 4:3|wide"),
+            };
+        }
+        if let Some(a) = arg("--aa") {
+            self.enhance.msaa = match a.to_lowercase().as_str() {
+                "off" | "1" | "0" => 0,
+                "2x" | "2" => 2,
+                "4x" | "4" => 4,
+                _ => anyhow::bail!("--aa off|2x|4x"),
+            };
         }
         Ok(self.sane())
     }
@@ -458,5 +582,30 @@ mod tests {
         // no such video mode: borderless
         assert_eq!(Display { modes: vec![[1280, 800]], ..hd.clone() }.recommended().display, DisplayMode::Borderless);
         assert_eq!(hd.defaults(), Graphics::default());
+        // the ENHANCED look fitted to the GPU
+        assert_eq!(hd.recommended().enhance.msaa, 2);
+        assert_eq!(Display { gpu: Gpu::Discrete, ..hd.clone() }.recommended().enhance, Enhance::ENHANCED);
+    }
+
+    #[test]
+    fn the_look_follows_its_rows() {
+        let args = |list: &'static [&'static str]| {
+            let arg = move |k: &str| list.iter().position(|a| *a == k).and_then(|i| list.get(i + 1)).map(|v| v.to_string());
+            Graphics::default().with_args(arg, |_| false)
+        };
+        let enhanced = Gpu::Integrated.enhanced();
+        assert_eq!(Graphics::default().enhance.look(enhanced), Look::Original);
+        assert_eq!(args(&["--look", "enhanced"]).unwrap().enhance.look(enhanced), Look::Enhanced);
+        assert_eq!(enhanced.look(enhanced), Look::Enhanced);
+        // a row changed: CUSTOM; anti-aliasing off is the original's
+        let g = args(&["--look", "enhanced", "--aa", "2x"]).unwrap();
+        assert_eq!((g.enhance.look(Gpu::Discrete.enhanced()), g.render().msaa), (Look::Custom, 2));
+        assert_eq!(args(&["--aa", "off"]).unwrap().render().msaa, 1);
+        assert!(args(&["--aa", "3x"]).is_err());
+        assert!(args(&["--motion", "smooth"]).unwrap().render().smooth_motion && !Enhance::ENHANCED.smooth_motion);
+        let g = args(&["--textures", "filtered"]).unwrap();
+        assert!(g.render().mipmaps && !g.render().smooth_textures);
+        // (a row's option over the LOOK, whatever their order)
+        assert!(!args(&["--textures", "sharp", "--look", "enhanced"]).unwrap().render().mipmaps);
     }
 }

@@ -71,7 +71,13 @@ pub struct RecordsScreen {
     tables: Records,
     /// Auto-repeat of the held direction (0x80029F58): frames held.
     held: (i32, u32),
+    /// Black frames before the page starts (its stage loading).
+    pub wait: u32,
 }
+
+/// After a result screen the PS1 stays black 124 vsyncs between the results' fade-out and the page's fade-in (mode
+/// 16 loading the stage).
+pub const RESULTS_LOAD: u32 = 124;
 
 fn num(v: &Value) -> i32 {
     v.as_i64().unwrap_or(0) as i32
@@ -105,7 +111,7 @@ impl RecordsScreen {
             grow: 0,
             grow_from: 0,
             rows: Vec::new(),
-            usage: vec![0; records.characters()],
+            usage: vec![0; records.characters().max(records.usage.len())],
             usage_max: 0,
             new_row: None,
             slot: 0,
@@ -118,6 +124,7 @@ impl RecordsScreen {
             keys: Vec::new(),
             tables: records.clone(),
             held: (0, 0),
+            wait: 0,
         }
     }
 
@@ -144,13 +151,14 @@ impl RecordsScreen {
     }
 
     /// Kind 2's rows (0x800C19B8): characters `always` (0-9) and any played, most played first, as per mille of all
-    /// plays.
+    /// plays; the imported fighters (ids past Tekken 3's table: Tekken 2's) as Tekken 3's.
     fn usage_build(&mut self, records: &Records) {
         let n = |c: usize| records.usage.get(c).map_or(0, |u| u[0] as u32 + u[2] as u32 + u[3] as u32);
         let max = (num(&self.data["usage"]["max_character"]) as usize).min(records.characters() - 1);
-        let total: u32 = (0..records.characters()).map(n).sum();
+        let total: u32 = (0..records.usage.len()).map(n).sum();
         let always = always(&self.data["usage"]["always"]);
-        let mut list: Vec<(usize, u32)> = (0..=max).filter(|&c| always.contains(&c) || n(c) != 0).map(|c| (c, n(c))).collect();
+        let ids = (0..=max).chain(records.characters()..records.usage.len());
+        let mut list: Vec<(usize, u32)> = ids.filter(|&c| always.contains(&c) || n(c) != 0).map(|c| (c, n(c))).collect();
         list.sort_by_key(|e| std::cmp::Reverse(e.1));
         for &(c, k) in &list {
             if let Some(u) = self.usage.get_mut(c) {
@@ -170,6 +178,10 @@ impl RecordsScreen {
     }
 
     fn step(&mut self, records: &mut Records, roster: &Roster, held: [bool; 2]) -> Event {
+        if self.wait > 0 {
+            self.wait -= 1;
+            return Event::None;
+        }
         self.frame += 1;
         let keys = std::mem::take(&mut self.keys);
         // START (not on the first frame): the typed name becomes the character's, then the main menu
@@ -455,7 +467,7 @@ impl RecordsScreen {
     pub fn draw(&self, painter: &egui::Painter, v: &View, art: &Art, roster: &Roster) {
         let records = &self.tables;
         if self.draw == 0 {
-            painter.rect_filled(v.rect, 0.0, Color32::BLACK);
+            Art::fade(painter, Color32::BLACK);
             return;
         }
         let rows = &self.data["rows"];
@@ -506,7 +518,7 @@ impl RecordsScreen {
             _ => 0,
         };
         if fade > 0 {
-            painter.rect_filled(v.rect, 0.0, Color32::from_black_alpha(fade as u8));
+            Art::fade(painter, Color32::from_black_alpha(fade as u8));
         }
     }
 
@@ -559,16 +571,17 @@ impl RecordsScreen {
             1 => records.survival.get(t).map_or(0, |e| e.0),
             _ => t,
         };
-        let (fx, fy) = at(&rows["face"]);
-        crate::modes::face(painter, v, art, roster, character, fx, fy, 0);
-        let name = roster.by_id(character).map_or_else(String::new, |c| c.name.to_uppercase());
-        let (nx, ny) = at(&rows["name"]);
-        art.text(painter, v, num(&rows["name"]["font"]) as usize, c(1), nx, ny, &name, Color32::WHITE);
+        // the underlines under the face: its bottom covers the line (PS1)
         let grey = &rows["underline_colour"];
         let grey = Color32::from_rgb(num(&grey[0]) as u8, num(&grey[1]) as u8, num(&grey[2]) as u8);
         for u in rows["underlines"].as_array().into_iter().flatten() {
             painter.rect_filled(v.rect(num(&u[0]) as f32, y + num(&u[1]) as f32, num(&u[2]) as f32, num(&u[3]) as f32), 0.0, grey);
         }
+        let (fx, fy) = at(&rows["face"]);
+        crate::modes::face(painter, v, art, roster, character, fx, fy, 0);
+        let name = roster.by_id(character).map_or_else(String::new, |c| c.name.to_uppercase());
+        let (nx, ny) = at(&rows["name"]);
+        art.text(painter, v, num(&rows["name"]["font"]) as usize, c(1), nx, ny, &name, Color32::WHITE);
         let player = &rows["player"];
         let (px, py) = at(player);
         let pf = num(&player["font"]) as usize;
@@ -704,6 +717,16 @@ mod tests {
         assert!((480..=500).contains(&n), "{n} frames");
         assert_eq!(rec.page, 2);
         assert!(rec.stage_rotor >= 1);
+        // after a result screen: black while the stage loads, then the same page
+        rec.page = 1;
+        let mut s = RecordsScreen::new(&r.screens["records"], &mut rec);
+        s.wait = RESULTS_LOAD;
+        let mut m = 0;
+        while s.tick(&mut rec, &r, [false; 2]) != Event::Done {
+            assert!(m >= RESULTS_LOAD || s.draw == 0);
+            m += 1;
+        }
+        assert_eq!(m, n + RESULTS_LOAD);
     }
 
     /// Typing: a button takes the letter; '<' steps back; a banned name becomes the character's.
@@ -741,6 +764,24 @@ mod tests {
         assert_eq!(rec.time_attack[7].1, "XIA", "AAA is banned");
         assert_eq!(s.draw, 4);
         assert!(rec.new.is_empty());
+    }
+
+    /// An imported fighter's plays (Tekken 2's Kazuya, id 23, past Tekken 3's table) count as his, not another's,
+    /// and the CHARACTERS page ranks him with Tekken 3's (#340).
+    #[test]
+    fn usage_counts_the_imported_fighters() {
+        let Some(r) = roster() else { return };
+        let mut rec = defaults(&r);
+        let kazuya = rec.characters() + 1;
+        for _ in 0..3 {
+            rec.played(kazuya);
+        }
+        rec.two_player([0, kazuya], Some(0));
+        rec.played(1000); // (no such id: nothing counted)
+        assert_eq!((rec.usage[kazuya], rec.usage[0], rec.usage.len()), ([3, 0, 1, 0], [0, 1, 0, 0], kazuya + 1));
+        let mut s = RecordsScreen::new(&r.screens["records"], &mut rec);
+        s.usage_build(&rec);
+        assert_eq!((s.rows[0], s.usage[kazuya]), (kazuya, 1000));
     }
 
     #[test]

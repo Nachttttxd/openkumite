@@ -157,17 +157,22 @@ fn a_hurt_ai_player_goes_for_the_chicken() {
     assert!(got.is_some() && f.health == 90 * kumite_sim::ONE, "the chicken taken ({got:?}), health {} at {:?}", f.health / kumite_sim::ONE, f.root());
 }
 
-/// Alone on stage 1: the AI clears it more often and takes the chickens (before the Force layer these 48 runs
-/// cleared 5, took 28 chickens and went 23000 on average; with it 16, 108 and 25800).
+/// Alone on stage 1: the AI clears it more often and takes the chickens, every character in a spread of styles and
+/// starts (when these were King's runs alone: before the Force layer they cleared 5, took 28 chickens and
+/// went 23000 on average; with it 16, 108 and 25800; with the PS1's jumps 9, 81 and 23600; with the PS1's push and
+/// distance limit 14, 84 and 24700; with its mist, sizes and eases 20, 102 and 27700; with the strikes placed before
+/// the push 8, 64 and 22800; with an air hit keeping the slide going on 4, 50 and 19600. This spread: 14 and 90 at
+/// #245, 7 and 73 after the PS1's physics, 15 and 91 with the Force seat's own lean; 48 runs sat on the bar, one run
+/// either way with a reaction's first root: now 96 of them, the same shares, 21 and 148 before it and after).
 #[test]
 fn the_ai_player_gets_on_through_stage_1() {
     let Some(a) = assets() else { return };
-    let runs: Vec<Run> = (0..48).map(|k| pick(k * 10 + 3)).map(|(p, _, s, late)| play(&a, p, None, s, late)).collect();
+    let runs: Vec<Run> = (0..96).map(|k| pick(k * 10 + k % 10)).map(|(p, _, s, late)| play(&a, p, None, s, late)).collect();
     let progress = runs.iter().map(|r| r.progress).sum::<i32>() / runs.len() as i32;
     let cleared = runs.iter().filter(|r| r.cleared).count();
     let pickups: u32 = runs.iter().map(|r| r.pickups).sum();
-    eprintln!("48 runs: {cleared} cleared, {progress} on average, {pickups} chickens");
-    assert!(cleared >= 10 && pickups >= 60, "{cleared} cleared, {pickups} chickens");
+    eprintln!("96 runs: {cleared} cleared, {progress} on average, {pickups} chickens");
+    assert!(cleared >= 20 && pickups >= 120, "{cleared} cleared, {pickups} chickens");
 }
 
 #[test]
@@ -198,4 +203,35 @@ fn survey() {
             sum(|r| r.score) / n as u32
         );
     }
+}
+
+/// The final stage's character leaves its intro for its stance (alias 3) after the call's first step, on its mark,
+/// whatever rand() draws: Doctor B. falls back from 1000 and lies, on the PS1's rows 752-779 (t3sim48, five seeds;
+/// 1 unit short on 766-773).
+#[test]
+fn the_final_stages_character_starts_in_its_stance_as_on_the_ps1() {
+    let Some(a) = assets() else { return };
+    let data: Arc<ForceData> = Arc::new(kumite_sim::data::load(&a.root.join("gamedata/force.json")).unwrap());
+    let soldier = |k: usize| 259 + 4 * data.soldier_costumes[0][k].min(3);
+    let soldiers = [0, 1].map(|k| Actor::load(&a, soldier(k)).unwrap());
+    let mut game = Game::load(&a, [model(0, 0), soldier(0)]).unwrap();
+    game.round_frames = kumite_game::force::CLOCK;
+    let mut bout = Bout::new(game, kumite_game::ai_data(&a).unwrap(), 1, false);
+    bout.force = true;
+    bout.set_cpu(1, Some((1, data.ai_level(0))));
+    let mut st = ForceStage::new(data.clone(), data.final_index(), soldiers, 0, 0, 0, 0, 0, 0);
+    st.setup(&mut bout.game);
+    // (Doctor B.'s model)
+    st.final_start(&mut bout.game, &Actor::load(&a, 247).unwrap(), (data.constants.last.character, 0));
+    let mut xs = Vec::new();
+    for _ in 0..28 {
+        bout.step([Pad::default(); 2]);
+        st.step(&mut bout.game, false, false);
+        xs.push(bout.game.fight.fighters[1].root().x as i32);
+    }
+    let f = &bout.game.fight.fighters[1];
+    assert_eq!(f.alias, f.moveset.fixed.neutral, "in its stance");
+    // (step n is the PS1's row 751 + n: its trace reads the roots a step late)
+    assert_eq!(xs[..14], [1000, 1029, 1049, 1074, 1101, 1132, 1166, 1202, 1225, 1250, 1276, 1301, 1328, 1355]);
+    assert_eq!(xs[22..], [1584, 1599, 1611, 1618, 1622, 1624]);
 }

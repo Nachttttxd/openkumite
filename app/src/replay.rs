@@ -12,8 +12,9 @@ use kumite_sim::ai::{Ai, Style};
 use kumite_sim::input::Pad;
 use serde::{Deserialize, Serialize};
 
-/// (2: the tag brawl and Force too, the match's kind in `game`; 3: the AI seats, `ai`. A 2 plays as one without)
-pub const VERSION: u32 = 3;
+/// (2: the tag brawl and Force too, the match's kind in `game`; 3: the AI seats, `ai`; 4: a Tekken Tag match's
+/// run, its teams; 5: Tekken Bowl. An older one plays as one without)
+pub const VERSION: u32 = 5;
 /// The newest replays kept (natively; a browser's storage keeps fewer).
 pub const KEEP: usize = if cfg!(target_arch = "wasm32") { 15 } else { 50 };
 /// The longest match a replay holds (an hour): a longer one is a damaged file.
@@ -34,6 +35,9 @@ pub struct MatchParams {
     pub interlude_check: bool,
     /// The camera counters as the match began (`kumite_game::bout::counters`).
     pub counters: [usize; 3],
+    /// The copying character's draws' seed (`Game::copy_seed`; a replay made before it had one: 0).
+    #[serde(default)]
+    pub copy_seed: u32,
 }
 
 /// A seat the AI plays (`--ai`, OpenKumite's own): its style, difficulty 0..2 and level 0..9.
@@ -54,13 +58,28 @@ impl AiSeat {
 /// What a match is made from, by its kind.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum Match {
-    /// Two fighters' match (Ball 2 ON 2 too): the setup, what the mode gave it, the arcade's ladder.
-    Fight { setup: FightSetup, params: MatchParams, ladder: Vec<usize> },
-    /// The tag brawl: its four and their teams, on this stage.
-    Tag { setup: crate::tagrun::TagSetup, stage: usize },
+    /// Two fighters' match (Ball 2 ON 2 too): the setup, what the mode gave it, the arcade's ladder; a Tekken Tag
+    /// match's run (both teams: who is in back to tag in; the seed is `params.copy_seed`).
+    Fight {
+        setup: FightSetup,
+        params: MatchParams,
+        ladder: Vec<usize>,
+        #[serde(default)]
+        ttt: Option<crate::ttt::Run>,
+    },
+    /// The tag brawl: its four and their teams, on this stage, each round's clock (frames; older replays: 40 s).
+    Tag {
+        setup: crate::tagrun::TagSetup,
+        stage: usize,
+        #[serde(default)]
+        round_frames: Option<u32>,
+    },
     /// A Force stage: its fight's setup, the run as the stage began, and players joining on the way (the step
     /// before which, and who: 1 the co-op partner, 2 and 3 for 3P and 4P).
     Force { setup: FightSetup, start: crate::forcerun::ForceStart, joins: Vec<(u64, u8)> },
+    /// Tekken Bowl: its teams (each the bowler, its partner) and the seed its game draws from; an input a step it
+    /// bowled (the pad of the player bowling, its START and SELECT).
+    Bowl { teams: Vec<crate::ttt::Team>, seed: u32 },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -112,7 +131,7 @@ impl ReplayFile {
         self.length_ok()
             && self.ai.iter().flatten().all(|a| a.difficulty <= 2 && a.level <= 9)
             && match &self.game {
-                Match::Fight { setup, .. } => MatchSetup::Fight(setup.clone()).numbers_valid(roster),
+                Match::Fight { setup, ttt, .. } => MatchSetup::Fight(setup.clone()).numbers_valid(roster) && ttt.as_ref().is_none_or(|r| r.teams.iter().flatten().all(|&p| pick(p))),
                 Match::Tag { setup, .. } => MatchSetup::Tag(setup.clone()).numbers_valid(roster),
                 Match::Force { setup, start, joins } => {
                     MatchSetup::Fight(setup.clone()).numbers_valid(roster)
@@ -121,6 +140,7 @@ impl ReplayFile {
                         && start.more_players.iter().flatten().all(|&(c, costume, _)| pick((c, costume)))
                         && joins.iter().all(|&(_, who)| (1..=3).contains(&who))
                 }
+                Match::Bowl { teams, .. } => teams.len() <= 4 && teams.iter().any(|t| !t.is_empty()) && teams.iter().all(|t| t.len() <= 2 && t.iter().all(|&p| pick(p))),
             }
     }
 }
@@ -423,6 +443,8 @@ mod tests {
             partner: Some((1, 0)),
             partner_costume: 0,
             more_players: [Some((2, 0, 0)), None],
+            player_scores: [0; 4],
+            met: Vec::new(),
         };
         good.game = Match::Force { setup, start, joins: vec![(10, 1), (20, 2)] };
         assert!(good.sane(&roster));
@@ -515,7 +537,7 @@ mod tests {
 
     fn file(recorded: u64) -> ReplayFile {
         let setup = FightSetup { mode: crate::menu::Mode::Versus, players: [(0, 0), (1, 0)], stage: 0, difficulty: 1, level: 0, handicap: [100; 2], ball: None, partners: None };
-        let params = MatchParams { rounds: 2, round_frames: 3600, max_health: [None; 2], start_health: [None; 2], cpu: [false; 2], interlude_check: false, counters: [0; 3] };
+        let params = MatchParams { rounds: 2, round_frames: 3600, max_health: [None; 2], start_health: [None; 2], cpu: [false; 2], interlude_check: false, counters: [0; 3], copy_seed: 0 };
         ReplayFile {
             version: VERSION,
             engine: "test".into(),
@@ -525,12 +547,45 @@ mod tests {
             result: "r".into(),
             online: false,
             kept: false,
-            game: Match::Fight { setup, params, ladder: vec![] },
+            game: Match::Fight { setup, params, ladder: vec![], ttt: None },
             steps: 1,
             hash: 0,
             inputs: encode(&[StepInput::default()]),
             ai: [None; 4],
         }
+    }
+
+    /// A Tekken Tag match keeps its run (both teams: who tags in); one from before (format 3) reads without.
+    #[test]
+    fn a_tag_battle_keeps_its_teams() {
+        let mut f = file(4);
+        let run = crate::ttt::Run {
+            mode: 0,
+            teams: [vec![(7, 0), (4, 1)], vec![]],
+            humans: [true, false],
+            ladder: vec![(vec![(18, 0), (2, 0)], 3)],
+            fight: 0,
+            member: [0; 2],
+            health: [None; 2],
+            wins: [0; 2],
+            frames: 0,
+            stage: 3,
+            options: [1, 2, 3],
+            guard_damage: false,
+            carry: [None; 2],
+            ball: 0,
+            doubles: false,
+        };
+        let Match::Fight { ttt, .. } = &mut f.game else { unreachable!() };
+        *ttt = Some(run);
+        let back: ReplayFile = serde_json::from_slice(&to_bytes(&f).unwrap()).unwrap();
+        let Match::Fight { ttt: Some(r), .. } = back.game else { panic!("the run was lost") };
+        assert_eq!((r.teams, r.ladder), ([vec![(7, 0), (4, 1)], vec![]], vec![(vec![(18, 0), (2, 0)], 3)]));
+        let mut old = serde_json::to_value(file(3)).unwrap();
+        old["version"] = 3.into();
+        old["game"]["Fight"].as_object_mut().unwrap().remove("ttt");
+        let old: ReplayFile = serde_json::from_value(old).unwrap();
+        assert!(old.plays_on("d") && matches!(old.game, Match::Fight { ttt: None, .. }));
     }
 
     /// The AI's seats go with the replay; one of format 2, from before them, reads and plays without.

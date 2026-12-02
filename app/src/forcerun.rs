@@ -27,6 +27,8 @@ pub struct ForceRun {
     pub extra: Option<usize>,
     pending_final: bool,
     pub score: u32,
+    /// Co-op: each player's points (1P..4P; `score` the total).
+    pub player_scores: [u32; 4],
     pub hiscore: u32,
     pub new_hiscore: bool,
     pub keys: u32,
@@ -36,6 +38,8 @@ pub struct ForceRun {
     pub clock: u32,
     /// The bosses met (character, costume) per stage before the final.
     pub bosses: Vec<Option<(usize, usize)>>,
+    /// Every boss character met in the stages cleared (co-op's too): the later stages' bosses are others.
+    pub met: Vec<usize>,
     /// The stage being played.
     pub stage: Option<ForceStage>,
     /// Frames since the boss went down (STAGE CLEAR!!).
@@ -70,6 +74,10 @@ pub struct ForceStart {
     pub partner: Option<(usize, usize)>,
     pub partner_costume: usize,
     pub more_players: [Option<(usize, usize, usize)>; 2],
+    #[serde(default)]
+    pub player_scores: [u32; 4],
+    #[serde(default)]
+    pub met: Vec<usize>,
 }
 
 impl ForceRun {
@@ -93,6 +101,8 @@ impl ForceRun {
             partner: self.partner,
             partner_costume: self.partner_costume,
             more_players: self.more_players,
+            player_scores: self.player_scores,
+            met: self.met.clone(),
         }
     }
 
@@ -101,7 +111,8 @@ impl ForceRun {
         let mut run = Self::new(data, s.player, s.selection, s.player_char, s.difficulty, s.keys, s.hiscore, false);
         (run.player_costume, run.index, run.extra, run.pending_final, run.score, run.flags, run.kills, run.clock) =
             (s.player_costume, s.index, s.extra, s.pending_final, s.score, s.flags, s.kills, s.clock);
-        (run.partner, run.partner_costume, run.more_players) = (s.partner, s.partner_costume, s.more_players);
+        (run.partner, run.partner_costume, run.more_players, run.player_scores) = (s.partner, s.partner_costume, s.more_players, s.player_scores);
+        run.met.clone_from(&s.met);
         run
     }
 
@@ -119,6 +130,7 @@ impl ForceRun {
             extra: None,
             pending_final: false,
             score: 0,
+            player_scores: [0; 4],
             hiscore,
             new_hiscore: false,
             keys,
@@ -126,6 +138,7 @@ impl ForceRun {
             kills: 0,
             clock: kumite_game::force::CLOCK,
             bosses: vec![None; stages],
+            met: Vec::new(),
             stage: None,
             clear_frames: 0,
             bars: Default::default(),
@@ -134,6 +147,18 @@ impl ForceRun {
             more_players: [None; 2],
         }
         .with_unlock(drb_unlocked)
+    }
+
+    /// 3P's or 4P's (`p` 2, 3) character when they join without a pick: another of the `n` than the player's.
+    pub fn other_pick(&self, p: usize, n: usize) -> (usize, usize) {
+        ((self.player.0 + 3 * p + 1) % n.max(1), 0)
+    }
+
+    /// Co-op: each player in the run (1..4) and their points (`scores`: 1P's..4P's); none alone.
+    pub fn shares(&self, scores: [u32; 4]) -> Vec<(usize, u32)> {
+        let joined = [true, self.partner.is_some(), self.more_players[0].is_some(), self.more_players[1].is_some()];
+        let n = joined.iter().filter(|&&j| j).count();
+        (0..4).filter(|&k| joined[k] && n > 1).map(|k| (k + 1, scores[k])).collect()
     }
 
     /// The final character already unlocked: the results show the bosses and the soldiers beaten (flag 0x10).
@@ -149,9 +174,10 @@ impl ForceRun {
     pub fn next(&mut self) -> bool {
         let Some(st) = self.stage.take() else { return false };
         let last = self.data.final_index();
-        self.score = st.score;
+        (self.score, self.player_scores) = (st.score, st.player_scores);
         self.keys = st.keys;
         self.kills = st.kills_total;
+        self.met.extend(&st.met);
         if let (Some(b), None) = (st.boss, self.extra) {
             if let Some(slot) = self.bosses.get_mut(self.index) {
                 *slot = Some(b);
@@ -219,7 +245,7 @@ impl ForceRun {
             let w = self.bar_w(k) - 4;
             let b = &mut self.bars[k];
             if let Some(a) = a {
-                let max = (a.max_health.max(1) * kumite_sim::ONE) as i64;
+                let max = a.max_health.max(kumite_sim::ONE) as i64;
                 let unit = (max / w.max(1) as i64).max(1);
                 let hp = a.health.max(0) as i64;
                 if hp as i32 != b.0 {
@@ -232,6 +258,12 @@ impl ForceRun {
                 b.3 = b.3.max(b.2);
             }
         }
+    }
+
+    /// Bar k: its shown and trail lengths and its full length (px).
+    pub fn bar(&self, k: usize) -> (i32, i32, i32) {
+        let b = self.bars.get(k).copied().unwrap_or_default();
+        (b.2, b.3, self.bar_w(k) - 4)
     }
 
     /// Bar k's width: the players' the full width, a soldier's its class's.
@@ -247,7 +279,6 @@ impl ForceRun {
 
     /// The Force HUD over the fight (`project`: world metres to screen).
     #[allow(clippy::too_many_arguments)]
-    #[allow(clippy::too_many_arguments)]
     pub fn draw(
         &self,
         painter: &egui::Painter,
@@ -255,10 +286,17 @@ impl ForceRun {
         art: &Art,
         hud: &crate::hud::Hud,
         roster: &crate::menu::Roster,
-        game: &kumite_game::Game,
+        bout: &kumite_game::bout::Bout,
         frame: u64,
         project: &dyn Fn(Vec3) -> Option<(f32, f32)>,
     ) {
+        // (Tekken Tag: Tekken 3's HUD from its extras, else in Tekken Tag's pictures)
+        let (art, hd) = match (roster.ttt.as_deref(), art.t3.as_deref(), hud.t3.as_ref()) {
+            (Some(_), Some(a), Some(d)) => (a, d),
+            (Some(d), ..) => return crate::ttt::force_hud(painter, v, art, d, self, bout, frame, project),
+            _ => (art, &hud.data),
+        };
+        let game = &bout.game;
         let Some(st) = &self.stage else { return };
         let src: &[&str] = &["exe"];
         let dr = &self.data.draw;
@@ -270,7 +308,9 @@ impl ForceRun {
         let strip_cluts = [0, 1, 2].map(|k| pair(&b["strip"]["cluts"][k]));
         // the three bars, right-aligned at x + 156 (OpenKumite's own: up to four players on the left, four soldiers or
         // bosses on the right)
-        let slot_in = |k: usize| st.slots.get(k).is_some_and(|s| (4..=7).contains(&s.state));
+        // (the final stage's character: its bar and name from the fight on, after FINAL STAGE / READY? (PS1, t3sim48))
+        let called = st.state >= 8 && bout.phase == kumite_game::bout::Phase::Call;
+        let slot_in = |k: usize| !called && st.slots.get(k).is_some_and(|s| (4..=7).contains(&s.state));
         for (k, &(_, _, shown, trail)) in self.bars.iter().enumerate().take(8) {
             let show = match k {
                 1 | 2 => slot_in(k - 1),
@@ -310,18 +350,14 @@ impl ForceRun {
         let plate = |k: usize| [num(&dr["plates"][k][0]), num(&dr["plates"][k][1])];
         let ([px, py], [sx, sy], [_, sy1]) = (plate(0), plate(1), plate(2));
         let pdy = sy1 - sy;
-        hud.name_plate(painter, v, art, game.bodies[0].model_record, self.player_costume, px, py, false);
-        // the co-op partner under the player (OpenKumite's own), or the invitation to join; a partner who is down
-        // can come back with START
+        crate::hud::name_plate(hd, painter, v, art, game.bodies[0].model_record, self.player_costume, px, py, false);
+        // the co-op partner under the player (OpenKumite's own), or the invitation to join
         let blink = game.fight.frame & 0x30 != 0;
-        let push_p2 = hud.data.push.get(1).map_or("", String::as_str);
+        let push_p2 = hd.push.get(1).map_or("", String::as_str);
         match (game.partner_body.as_ref(), game.fight.partner.as_deref()) {
-            (Some(b), Some(p)) => {
-                hud.name_plate(painter, v, art, b.model_record, self.partner_costume, px, py + pdy, false);
+            (Some(b), Some(_)) => {
+                crate::hud::name_plate(hd, painter, v, art, b.model_record, self.partner_costume, px, py + pdy, false);
                 art.text(painter, v, 0, 5, 150.0 - 18.0, 116.0, "2P", Color32::WHITE);
-                if p.health <= 0 && blink {
-                    art.text(painter, v, 0, 5, 19.0, 140.0, push_p2, Color32::WHITE);
-                }
             }
             _ if st.state < 7 && blink => art.text(painter, v, 0, 5, 19.0, 92.0, push_p2, Color32::WHITE),
             _ => {}
@@ -330,24 +366,34 @@ impl ForceRun {
         for (j, p) in self.more_players.iter().enumerate() {
             if let (Some((_, _, cos)), Some(Some(b))) = (p, game.more_body.get(j)) {
                 let y = py + pdy * (2 + j) as f32;
-                hud.name_plate(painter, v, art, b.model_record, *cos, px, y, false);
+                crate::hud::name_plate(hd, painter, v, art, b.model_record, *cos, px, y, false);
                 art.text(painter, v, 0, 5, 150.0 - 18.0, y + 2.0, &format!("{}P", j + 3), Color32::WHITE);
             }
         }
+        // co-op: each player's points after the tag (1P's tag too)
+        let players = game.players();
+        if players.len() > 1 {
+            art.text(painter, v, 0, 5, 150.0 - 18.0, py + 2.0, "1P", Color32::WHITE);
+            for (j, _) in [0, 3, 4, 5].into_iter().enumerate().filter(|(_, k)| players.contains(k)) {
+                art.text(painter, v, 0, 5, 150.0 - 14.0 + art.text_w(0, "2P"), py + pdy * j as f32 + 2.0, &st.player_scores[j].to_string(), Color32::WHITE);
+            }
+        }
         for k in 0..st.slots.len().min(4) {
-            if st.slots[k].state < 4 || st.slots[k].state > 7 {
+            if !slot_in(k) {
                 continue;
             }
             if let Some(b) = game.body_of(st.slot_actor(k)) {
                 // (the soldiers' costumes: a model every 4 records from the first soldier's)
                 let first = roster.by_selection.get(&self.data.soldier_selection_base).map_or(usize::MAX, |s| s.1);
                 let cos = if b.model_record >= first { (b.model_record - first) / 4 } else { 0 };
-                hud.name_plate(painter, v, art, b.model_record, cos, sx, sy + pdy * k as f32, true);
+                crate::hud::name_plate(hd, painter, v, art, b.model_record, cos, sx, sy + pdy * k as f32, true);
             }
         }
+        // the stage's clock between the bars, as the fight's (PS1, t3sim48: 60 at a stage's start)
+        crate::hud::timer(hd, painter, v, art, game.fight.clock);
         // SCORE and HI-SCORE over the bars
         let texts = &self.data.hud;
-        let (ux, uy, uc) = hud.data.under_place();
+        let (ux, uy, uc) = hd.under_place();
         art.text(painter, v, 0, uc[0], ux[0], uy, &printf(&texts.score, &[st.score]), Color32::WHITE);
         art.text(painter, v, 0, uc[1], ux[1], uy, &printf(&texts.hi_score, &[st.hiscore]), Color32::WHITE);
         // the progress map: a box per stage, the final box, the cursor
@@ -511,6 +557,8 @@ pub struct ForceResults {
     pub frame: u32,
     pub fade: i32,
     pub leaving: bool,
+    /// Co-op (OpenKumite's own): each player's number (1..4) and points; none alone.
+    pub players: Vec<(usize, u32)>,
 }
 
 impl ForceResults {
@@ -540,7 +588,12 @@ impl ForceResults {
 
     pub fn draw(&self, painter: &egui::Painter, v: &View, art: &Art, roster: &crate::menu::Roster) {
         Art::shade(painter, v, crate::art::FULL, [Color32::BLACK; 4]);
-        let texts = &roster.screens["modes"]["results"]["force"];
+        // (Tekken Tag: Tekken 3's screen from its extras, the bosses' faces Tekken Tag's)
+        let (art, ttt) = match (roster.ttt.as_deref(), art.t3.as_deref()) {
+            (Some(d), Some(t3)) => (t3, Some((art, d))),
+            _ => (art, None),
+        };
+        let texts = &art.screens["modes"]["results"]["force"];
         crate::modes::Text::from(&texts["title"]).draw(painter, v, art);
         fn s(v: &serde_json::Value) -> &str {
             v.as_str().unwrap_or_default()
@@ -557,6 +610,10 @@ impl ForceResults {
         if t >= 30 {
             place(&l["your_score"], s(&texts["your_score"]), None);
             place(&l["score"], &crate::art::printf(s(&l["score"]["text"]), &[self.score]), None);
+            // (co-op: each player's share down the empty left of the screen)
+            for (k, (n, p)) in self.players.iter().enumerate() {
+                art.text(painter, v, 0, 5, 16.0, 124.0 + 24.0 * k as f32, &format!("{n}P {p}"), Color32::WHITE);
+            }
         }
         if t >= 60 {
             place(&l["high_score"], s(&texts["high_score"]), None);
@@ -574,7 +631,11 @@ impl ForceResults {
                 if t >= 90 && late >= 20 * k as u32 {
                     let id = b.map_or(roster.ui.question, |(c, _)| c);
                     let xy = |i: usize| at[i].as_f64().unwrap_or(0.0) as f32;
-                    crate::modes::face(painter, v, art, roster, id, xy(0), xy(1), 0);
+                    match ttt {
+                        // (its 40 x 42 face in Tekken 3's 32 x 58 place)
+                        Some((a, d)) => crate::ttt::face_in(painter, v, a, d, b.map(|(c, _)| c), [xy(0), xy(1) + 12.0, 32.0, 34.0]),
+                        None => crate::modes::face(painter, v, art, roster, id, xy(0), xy(1), 0),
+                    }
                 }
             }
             if late >= 80 {

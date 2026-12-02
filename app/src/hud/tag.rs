@@ -63,16 +63,26 @@ impl TagHud {
             }
         }
         for (i, f) in g.melee.actors.iter().enumerate() {
-            let max = (f.max_health * kumite_sim::ONE) as i64;
+            let max = f.max_health as i64;
             let unit = (max / bar_w.max(1) as i64).max(1);
             let target = ((f.health.max(0) as i64 + unit - 1) / unit).min(bar_w as i64) as i32;
             (self.shown[i], self.trail[i]) = bar_step(self.shown[i], self.trail[i], target);
         }
     }
 
-    pub fn draw(&self, ctx: &egui::Context, art: &Art, d: &super::HudData, g: &TagGame, info: &TagInfo) {
-        let v = View::fit(ctx.content_rect());
-        let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Background, egui::Id::new("hud"))).with_clip_rect(v.rect);
+    /// Actor `i`'s bar as shown: its health and the trail of what it lost (pixels of the bar's width).
+    pub fn bar(&self, i: usize) -> [i32; 2] {
+        [self.shown[i], self.trail[i]]
+    }
+
+    /// The round's end as announced.
+    pub fn ko(&self) -> Option<Announcement> {
+        self.ko
+    }
+
+    pub fn draw(&self, ctx: &egui::Context, art: &Art, d: &super::HudData, g: &TagGame, info: &TagInfo, wide: bool) {
+        let v = if wide { View::fit_wide(ctx.content_rect()) } else { View::fit(ctx.content_rect()) };
+        let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Background, egui::Id::unique("hud"))).with_clip_rect(v.clip());
         let src: &[&str] = &["exe"];
         for i in 0..4 {
             let (team, row) = place(g, i);
@@ -115,7 +125,7 @@ impl TagHud {
             art.text(&painter, &v, 0, 6, crate::art::CENTRE - art.text_w(0, &t) / 2.0, d.gem_y + ROW_DY + 4.0, &t, Color32::WHITE);
         }
         crate::debug::mark_under(&painter);
-        let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("hud_front"))).with_clip_rect(v.rect);
+        let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("hud_front"))).with_clip_rect(v.rect);
         let first = usize::from(g.round != 1);
         match g.phase {
             TagPhase::Call if g.is_final_round() => d.final_round.draw(&painter, &v, art),

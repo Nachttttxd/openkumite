@@ -48,13 +48,19 @@ mod audio;
 mod audio;
 mod ballview;
 mod blobshadow;
+mod commands;
 mod controls;
+#[cfg(not(target_os = "android"))]
+mod datascreen;
+#[cfg(not(target_arch = "wasm32"))]
+mod dataui;
 mod debug;
 mod demo;
 #[cfg(not(target_arch = "wasm32"))]
 mod direct;
 mod files;
 mod forcerun;
+mod gamedata;
 #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
 mod gamepad;
 #[cfg(target_arch = "wasm32")]
@@ -75,6 +81,8 @@ mod netlink;
 mod netplay;
 mod online;
 mod onlinemenu;
+#[cfg(not(target_arch = "wasm32"))]
+mod packs;
 mod practice;
 mod records;
 mod replay;
@@ -85,6 +93,7 @@ mod rumble_mac;
 mod save;
 mod tagrun;
 mod theater;
+mod ttt;
 // (its layout's tests run everywhere)
 #[cfg(any(target_os = "android", test))]
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
@@ -126,12 +135,29 @@ const STEP: Duration = Duration::from_nanos(16_666_667);
 /// GPU resources for a loaded fight.
 struct Scene {
     sky: Vec<StaticMesh>,
+    /// The `sky` meshes that move (an arcade stage's carousel, helicopter rotors and flames), and the 60 Hz steps
+    /// since the stage was loaded.
+    moving: Vec<Moving>,
+    /// Tekken Tag's looping texture channels: each one, its texture, its frames' texels and the frame it shows.
+    channels: Vec<(kumite_assets::TextureChannel, Arc<kumite_render::Texture>, Vec<kumite_assets::Image>, Option<usize>)>,
+    frame: u64,
     /// The floor map's repeat period (m), when the floor follows the fighters.
     floor_period: Option<[f32; 2]>,
     /// The drum's base below the floor (m), its view-space Y scale, drawn before the floor (stages.json `drum_first`).
     sky_base_y: f32,
     sky_y_scale: f32,
     sky_first: bool,
+    /// Force: the sky is the backdrop wall, standing at this z (m).
+    wall_z: Option<f32>,
+    /// An arcade stage: the sky is its model (`sky_cull`: its back faces not drawn), before the 2D panorama
+    /// `sky_picture` (how it follows the camera, its texture and size, a white texture for its plain colours).
+    sky_model: bool,
+    sky_cull: bool,
+    /// Tekken Tag's arena (`drum_depth: "floor"`): drawn on the frame's sRGB bytes, as the GS does.
+    sky_floor_depth: bool,
+    /// ... and its scenery is cut before the fighters in a fight (0x341E0C: every arena but 12).
+    z_guard: bool,
+    sky_picture: Option<(kumite_assets::SkyPicture, Arc<kumite_render::Texture>, [f32; 2], Arc<kumite_render::Texture>)>,
     /// The full-screen fill behind the stage (sRGB; one stage's sky blue, black elsewhere).
     background: [u8; 3],
     /// Ball's sky strip (it is the `sky` mesh then): its bottom distance ahead and height (game units, y
@@ -141,10 +167,18 @@ struct Scene {
     camera_drum: bool,
     floor_patch: Option<[f32; 2]>,
     floor_light: Option<(u32, f32, [f32; 32])>,
+    floor_shading: Option<kumite_assets::FloorShading>,
+    floor_levels: Option<kumite_assets::FloorLevels>,
+    fog: Option<([f32; 3], [f32; 2])>,
     statics: Vec<StaticMesh>,
     models: Vec<SkinnedModel>,
     /// Force: the actors' GPU models by (actor, model record), made as bodies come in.
     force_models: Option<std::collections::HashMap<(usize, usize), SkinnedModel>>,
+    /// Tekken Tag's tag battle: the benched partners' GPU models, and which member each side's `models` shows.
+    bench: Vec<SkinnedModel>,
+    bench_active: [usize; 2],
+    /// ... and the side whose partner the loser's place shows (the win pose, `Game::posing_partner`).
+    bench_posing: Option<usize>,
     /// The effect atlas (hit-spark sheets + generated cells), if the converted sheets are there.
     effects: Option<Arc<kumite_render::Texture>>,
     /// What each fighter's texture shows of its face animation (eyes shut, the moving pupils' offsets), per GPU model.
@@ -164,12 +198,207 @@ struct Scene {
     shadow: Option<kumite_render::Shadow>,
     /// Force's blob shadows instead, in this colour (the light table's +0x18).
     blob: Option<[u8; 3]>,
+    /// Tekken Tag's arenas' background characters (stages.json `people`).
+    people: Vec<Person>,
+    /// And its lens flare (stages.json `flare`).
+    flare: Option<Flare>,
+    /// And its weather (stages.json `weather`: smoke, steam, wisps, beacons), a frame on each 60 Hz step.
+    weather: Option<kumite_game::weather::Weather>,
+    /// The eye as it was last drawn (m, in the arena's axes: what the stage's objects that face the camera turn to),
+    /// and its projection of the arena's axes; where the arena was drawn (it follows the fighters).
+    eye: glam::Vec3,
+    view_proj: glam::Mat4,
+    arena: glam::Vec3,
+    /// The arena's objects its code moves by the camera and by chance (stages.json `objects`).
+    objects: Option<kumite_game::arena_motion::ArenaMotion>,
+}
+
+/// What a step moves of the arena (its clock, where it stands, weather, objects and people) and the fighters'
+/// swaying nodes: a replay's seek copies them with the match.
+#[derive(Clone)]
+pub(crate) struct ArenaCopy {
+    frame: u64,
+    arena: glam::Vec3,
+    weather: Option<kumite_game::weather::Weather>,
+    objects: Option<kumite_game::arena_motion::ArenaMotion>,
+    walkers: Vec<kumite_game::crowd::Walker>,
+    cloth: Vec<kumite_game::Cloth>,
+}
+
+/// A Tekken Tag fight's game takes its arena's weather and people, which it runs on its rand() (the scene keeps a copy
+/// to draw, `App::mirror_arena`).
+fn hand_arena(scene: &Scene, game: &mut Game) {
+    if game.fight.data.tag_moves {
+        game.weather = scene.weather.clone();
+        game.people = scene.people.iter().map(|p| p.walker.clone()).collect();
+    }
+}
+
+/// A TAG BRAWL step's effects: the four actors' hits and move effects, the effect objects.
+fn tag_vfx(v: &mut kumite_game::vfx::Vfx, g: &kumite_game::tag::TagGame) {
+    let (eye, _, _) = kumite_game::view_camera(&g.camera.view);
+    let models: Vec<usize> = g.bodies.iter().map(|b| b.model_record).collect();
+    let actors: Vec<(&kumite_sim::Fighter, usize, usize)> = (0..4).map(|i| (&g.melee.actors[i], i, g.melee.facing(i))).collect();
+    let at = |i: usize, node: usize| {
+        let (pose, place) = g.pose(i);
+        Some(place.transform_point3(pose.get(node)?.w_axis.truncate()))
+    };
+    let node = |i: usize, name: &str| g.bodies[i].character.nodes.iter().position(|n| n.name == name);
+    v.step_actors(&g.melee.hits, &models, &actors, eye, &at, &node, false);
+    v.objects(&g.melee.objects, &models);
+}
+
+/// Tekken Tag's lens flare (0x3A1C78): its sun (m, the arena's axes), its strength, its nine discs (picture, size,
+/// brightness of 128).
+struct Flare {
+    sun: glam::Vec3,
+    strength: f32,
+    discs: Vec<(usize, f32, f32)>,
+}
+
+impl Flare {
+    /// The discs as 0x3A1C78 lays them for the eye `eye` and the projection `view_proj` on a screen `aspect` wide: each
+    /// one's picture, its centre and half size as fractions of the screen, and its brightness (1 = the texture's).
+    /// The PS2's screen is 640 x 448 (GS units of 1/16 pixel from its centre, y down); the discs lie on the line from
+    /// the sun through the centre, a sixteenth of 1.5 x the sun's distance from the centre apart (disc 4 at the
+    /// centre); none past 8000 units, fading from 6000; bigger by up to half within 2000 of the centre's height; dimmed
+    /// while one of `blockers` (m) is within 500 mm of the line from the eye to the sun.
+    fn quads(&self, view_proj: glam::Mat4, aspect: f32, eye: glam::Vec3, blockers: &[glam::Vec3]) -> Vec<(usize, [f32; 4], f32)> {
+        let c = view_proj * self.sun.extend(1.0);
+        if c.w <= 0.0 {
+            return vec![];
+        }
+        // (the centre less the sun)
+        let (dx, dy) = (-c.x / c.w * 240.0 * aspect * 16.0, c.y / c.w * 224.0 * 16.0);
+        let reach = (dx * dx + dy * dy).sqrt() * 1.5;
+        if reach > 8000.0 {
+            return vec![];
+        }
+        let mut level = if reach >= 6000.0 { (8000.0 - reach) / 2000.0 } else { 1.0 };
+        let grow = if dy.abs() <= 2000.0 { 1.0 + (2000.0 - dy.abs()) * 0.00025 } else { 1.0 };
+        let toward = (self.sun - eye).normalize_or_zero();
+        let near = blockers.iter().map(|p| ((*p - eye) * 1000.0).reject_from_normalized(toward).length_squared()).fold(1e10f32, f32::min);
+        if near < 250_000.0 {
+            level *= (near / 250_000.0).powi(2);
+        }
+        (self.discs.iter().enumerate())
+            .map(|(k, &(pic, size, bright))| {
+                let along = (k as f32 - 4.0) * 0.1875;
+                // (GS units to fractions of the screen: 480 x aspect units of 16 across, 448 down)
+                let half = 1024.0 * size * grow / 16.0;
+                let at = [0.5 + along * dx / 16.0 / (480.0 * aspect), 0.5 + along * dy / 16.0 / 448.0];
+                (pic, [at[0], at[1], half / (480.0 * aspect), half / 448.0], bright * level * self.strength / 128.0)
+            })
+            .collect()
+    }
+}
+
+/// An arena's background character: its model, where it stands, the clips it plays in turn from frame `start`.
+struct Person {
+    /// Each model it may show (its own and its script's steps'): the model's number, character, GPU model, clip of
+    /// each motion it may play and box (its vertices' least and most corner, m).
+    bodies: Vec<(usize, Arc<kumite_assets::Character>, SkinnedModel, HashMap<usize, usize>, [glam::Vec3; 2])>,
+    /// Its script as it runs.
+    walker: kumite_game::crowd::Walker,
+    /// Not drawn this frame: its box wholly nearer than the fighters (`place_people`).
+    hidden: std::cell::Cell<bool>,
+}
+
+impl Person {
+    /// The body it shows now.
+    fn body(&self) -> Option<&(usize, Arc<kumite_assets::Character>, SkinnedModel, HashMap<usize, usize>, [glam::Vec3; 2])> {
+        let m = self.walker.model();
+        self.bodies.iter().find(|b| b.0 == m)
+    }
 }
 
 /// The attract embu running: the scene and, per slot, a GPU mesh for every cast model.
 struct EmbuRun {
     scene: kumite_game::embu::EmbuScene,
     models: [HashMap<usize, SkinnedModel>; 2],
+}
+
+/// Tekken Tag's ending playing: the staff roll (an arcade clear's: alone, then over the scene), the scene with a GPU
+/// model per cast member (none: Unknown's, a movie), then the front end's page.
+struct EndingRun {
+    scene: Option<kumite_game::ending::EndingScene>,
+    models: Vec<SkinnedModel>,
+    /// The staff roll's frame (None: none, or skipped).
+    roll: Option<u32>,
+    /// START was pressed.
+    skip: bool,
+    back: ttt::Page,
+    /// Per cast member: its texture shows the mark (Jin's, [`kumite_assets::Character::mark`]).
+    marks: Vec<bool>,
+    /// Op 25's props: the object, its meshes in the stage's `sky` with their vertices as made.
+    props: Vec<(usize, Vec<(usize, Vec<StaticVertex>)>)>,
+}
+
+/// Tekken Bowl running: its scene, the bowlers' GPU models, the ball's and each pin's meshes (indices into the stage's
+/// `sky`) with their vertices as made, START pressed since the last step.
+struct BowlRun {
+    scene: kumite_game::bowl::BowlScene,
+    models: Vec<SkinnedModel>,
+    /// Each player's partner's (the strike's pose).
+    partners: Vec<Option<SkinnedModel>>,
+    ball: Vec<(usize, Vec<StaticVertex>)>,
+    pins: Vec<Vec<(usize, Vec<StaticVertex>)>>,
+    start: bool,
+    /// SELECT (BACK) pressed: the hand switched (0x3EAE28).
+    select: bool,
+    /// Each player's model record (its voices).
+    records: Vec<usize>,
+    /// Each player's team's bodies (the bowler, its partner), whose faces the results and TOP 5 BOWLERS show (PCSX2: Kuma's costume 1 PANDA's).
+    bodies: Vec<[usize; 2]>,
+    /// The pause menu (state 9, START in the throw: Tekken Tag's with Bowl's entries): its cursor and player, RESET?
+    /// open (YES chosen), TOP BOWLERS or BOWLING OPTIONS open (its cursor).
+    pause: Option<(usize, usize)>,
+    reset: Option<bool>,
+    page: Option<BowlPage>,
+    /// The teams it started with (RESET starts them again).
+    started: Vec<ttt::Team>,
+    /// The game over: TOP 5 BOWLERS with its players placed (0x3F1408), each one's place.
+    top: Option<(Vec<kumite_game::bowl::Record>, Vec<Option<usize>>)>,
+    /// The game's frame it ended on (the results' fade, 0x3F1370).
+    over_at: u64,
+    /// The steps bowled, their inputs (a replay's: the pad of the player bowling), and a replay's to play.
+    steps: usize,
+    tape: kumite_game::bout::Tape,
+    play: Option<Arc<[kumite_game::bout::StepInput]>>,
+}
+
+impl BowlRun {
+    /// The game over: its players placed among TOP 5 BOWLERS (0x3F1408 -> 0x3F2128), each new one's name to enter.
+    fn place(&mut self) {
+        if self.scene.bowl.phase != kumite_sim::bowl::Phase::Over || self.top.is_some() {
+            return;
+        }
+        let sc = &self.scene;
+        let mut top = ttt::progress().bowlers.unwrap_or_else(|| sc.records.defaults.clone());
+        let mut from = 0;
+        let placed = (sc.bowl.cards.iter().zip(&self.bodies))
+            .map(|(card, team)| {
+                let place = sc.records.insert(&mut top, from, kumite_game::bowl::Record { name: String::new(), bodies: *team, score: card.total(), card: card.clone() });
+                from = place.map_or(from, |p| p + 1);
+                place
+            })
+            .collect();
+        self.top = Some((top, placed));
+        self.over_at = self.scene.bowl.frame;
+    }
+}
+
+/// The Bowl pause's own pages, and the whole score card TRIANGLE shows in the throw's first step (state 9 with
+/// gp-0x6042, any face button closes it).
+#[derive(Clone, Copy)]
+enum BowlPage {
+    /// TOP 5 BOWLERS from the pause, the row under the cursor and whether its SCORE SHEET is open.
+    Top(usize, bool),
+    Options(usize),
+    Card,
+    /// After the results: THE KING OF IRONBOWL, a placed player's name being entered (the player, the letter under
+    /// the cursor).
+    Records(Option<(usize, usize)>),
 }
 
 /// The attract loop's state: its step (0x80097F3E), the embu variant last shown (0x80097F20), the demo list
@@ -203,10 +432,11 @@ static SHADOWS: std::sync::OnceLock<kumite_assets::Shadows> = std::sync::OnceLoc
 
 /// A character's GPU model, with the shadow mesh its model record casts.
 fn skinned_character(r: &Renderer, c: &kumite_assets::Character, record: usize) -> SkinnedModel {
-    let verts: Vec<SkinVertex> = c.vertices.iter().map(|v| SkinVertex { pos: v.pos, uv: v.uv, joints: v.joints, weights: v.weights, normal: v.normal }).collect();
-    let mut model = r.skinned(&verts, &c.indices, r.texture(c.texture.width, c.texture.height, &c.texture.rgba));
+    let verts: Vec<SkinVertex> = c.vertices.iter().map(|v| SkinVertex { pos: v.pos, uv: v.uv, joints: v.joints, weights: v.weights, normal: v.normal, look: v.look }).collect();
+    let texture = if c.filtered { r.texture_smooth(c.texture.width, c.texture.height, &c.texture.rgba) } else { r.texture(c.texture.width, c.texture.height, &c.texture.rgba) };
+    let mut model = r.skinned(&verts, &c.indices, c.blend_from, c.layers, texture);
     if let Some((v, i)) = SHADOWS.get().and_then(|s| s.of(record)).and_then(|m| c.shadow(m)) {
-        let v: Vec<SkinVertex> = v.iter().map(|v| SkinVertex { pos: v.pos, uv: v.uv, joints: v.joints, weights: v.weights, normal: v.normal }).collect();
+        let v: Vec<SkinVertex> = v.iter().map(|v| SkinVertex { pos: v.pos, uv: v.uv, joints: v.joints, weights: v.weights, normal: v.normal, look: v.look }).collect();
         r.set_shadow(&mut model, &v, &i);
     }
     model
@@ -215,21 +445,7 @@ fn skinned_character(r: &Renderer, c: &kumite_assets::Character, record: usize) 
 /// Copy the face animation's rectangles into a fighter's texture where `face` differs from what it shows (`shown`): the
 /// blink's closed or original eyes, the moving pupils' eye strips shifted by their offsets (from the texels as loaded).
 fn apply_face(r: &Renderer, model: &SkinnedModel, atlas: &kumite_assets::Image, data: &kumite_game::face::FaceData, id: usize, face: &kumite_game::face::Face, shown: &mut kumite_game::face::Face) {
-    let copy = |src: [u32; 2], dest: [u32; 4]| {
-        // (u64: sizes from the conversion cannot wrap; a rectangle outside the texels is skipped)
-        let ([x, y, w, h], [sx, sy], aw, ah) = (dest.map(u64::from), src.map(u64::from), u64::from(atlas.width), u64::from(atlas.height));
-        if sx + w > aw || sy + h > ah || x + w > aw || y + h > ah {
-            return;
-        }
-        let mut px = Vec::new();
-        let byte = |texel: u64| usize::try_from(texel.checked_mul(4)?).ok();
-        for row in sy..sy + h {
-            let at = row * aw + sx;
-            let Some(line) = byte(at).zip(byte(at + w)).and_then(|(a, b)| atlas.rgba.get(a..b)) else { return };
-            px.extend_from_slice(line);
-        }
-        r.update_texture(model.texture(), dest, &px);
-    };
+    let copy = |src: [u32; 2], dest: [u32; 4]| copy_texels(r, model, atlas, src, dest);
     if let Some(b) = data.blink.get(&id) {
         if face.closed != shown.closed {
             copy(if face.closed { b.closed } else { [b.dest[0], b.dest[1]] }, b.dest);
@@ -246,6 +462,23 @@ fn apply_face(r: &Renderer, model: &SkinnedModel, atlas: &kumite_assets::Image, 
             }
         }
     }
+}
+
+/// Copy the texels of `atlas` at `src` (as loaded) into `model`'s texture at rectangle `dest` (x, y, w, h).
+fn copy_texels(r: &Renderer, model: &SkinnedModel, atlas: &kumite_assets::Image, src: [u32; 2], dest: [u32; 4]) {
+    // (u64: sizes from the conversion cannot wrap; a rectangle outside the texels is skipped)
+    let ([x, y, w, h], [sx, sy], aw, ah) = (dest.map(u64::from), src.map(u64::from), u64::from(atlas.width), u64::from(atlas.height));
+    if sx + w > aw || sy + h > ah || x + w > aw || y + h > ah {
+        return;
+    }
+    let mut px = Vec::new();
+    let byte = |texel: u64| usize::try_from(texel.checked_mul(4)?).ok();
+    for row in sy..sy + h {
+        let at = row * aw + sx;
+        let Some(line) = byte(at).zip(byte(at + w)).and_then(|(a, b)| atlas.rgba.get(a..b)) else { return };
+        px.extend_from_slice(line);
+    }
+    r.update_texture(model.texture(), dest, &px);
 }
 
 /// What made a match being recorded as a replay (`replay.rs`).
@@ -267,58 +500,70 @@ struct Fight {
     pause: Option<(usize, usize)>,
     /// Ball's rules card is open (the pause menu's RULES).
     rules: bool,
+    /// Tekken Tag's RESET? window is open: YES chosen.
+    reset: Option<bool>,
+    /// Tekken Tag's COMMAND LIST is open (the pause's): each side's.
+    commands: Option<[ttt::CommandList; 2]>,
+    /// Tekken 3's command list: open (the pause's COMMAND or Practice's COMMAND LIST), each side's place in it (kept
+    /// through the fight, 0x800A3618).
+    command_list: bool,
+    scrolls: [commands::Scroll; 2],
     /// Practice mode: its menu, dummy and attack data.
     practice: Option<practice::Practice>,
-    /// What the fight's sounds go by (a replay's seek copies keep it).
+    /// Tekken Tag's practice: its menu and dummy.
+    ttt_practice: Option<ttt::Practice>,
+    /// The fight's sounds' log (a replay's seek copies keep it).
     heard: Heard,
-    /// Sound banks ("m071"), character ids and voice rows (+0x1A) of the two fighters.
-    banks: [String; 2],
+    /// WINS after the winner's own call: the steps until it plays.
+    wins: Option<(u32, kumite_game::sound::Sound)>,
+    /// Character ids of the two fighters.
     characters: [usize; 2],
-    voices: [usize; 2],
     /// The boss-change scene, while it runs.
     cutscene: Option<Cutscene>,
     /// The hanging / flapping joints' go-over between clips (drawing).
     secondary: std::cell::RefCell<[kumite_game::SecondaryBlend; 2]>,
-    /// Force's co-op partner: its sound bank and character id (Ball 2 ON 2: P1's partner).
-    partner: Option<(String, usize)>,
-    /// Ball 2 ON 2: P2's partner's (actor 2) sound bank and character id.
-    extra_voice: Option<(String, usize)>,
+    /// Each drawn model's swaying nodes (Tekken Tag's).
+    cloth: std::cell::RefCell<Vec<kumite_game::Cloth>>,
     /// Ball 2 ON 2: who plays each actor (0, 1 the sides' first, 2 the other side's partner, 3 P1's side's).
     seats: Option<[Option<usize>; 4]>,
+    /// A NEW CHALLENGER: the frames since a player joined, whether the fight stands still yet, and the side joined.
+    challenger: Option<(u32, bool, usize)>,
 }
 
-/// What a fight's sounds go by: each fighter's move before the last step (the sound triggers), and the sounds of each
-/// recorded frame (aligned with the game's replay record), replayed with it.
+/// The sounds of each recorded frame (aligned with the game's replay record), replayed with it; the fight step picks
+/// them ([`kumite_game::Game::sound`]).
 #[derive(Clone, Default)]
 pub(crate) struct Heard {
-    last_moves: kumite_game::sound::SoundState,
     log: std::collections::VecDeque<Vec<kumite_game::sound::Sound>>,
     /// Record frames logged so far this round.
     logged: u64,
 }
 
 impl Fight {
+    /// Fighter `i`'s swaying nodes in `pose` (Tekken Tag's: [`kumite_game::Cloth`]), moved once a game frame.
+    fn sway(&self, i: usize, pose: &mut [glam::Mat4], place: glam::Mat4) {
+        let game = self.cutscene.as_ref().map_or(&self.bout.game, |c| &c.scene.game);
+        let mut cloth = self.cloth.borrow_mut();
+        if cloth.len() <= i {
+            cloth.resize_with(i + 1, Default::default);
+        }
+        // (0x34D258 moves them each drawn frame, the K.O. replay's too: its poses are shown while the fight stands)
+        let frame = self.cutscene.as_ref().map_or(self.bout.frames, |c| c.scene.game.fight.frame);
+        if let (Some(c), Some(body)) = (cloth.get_mut(i), game.bodies.get(i)) {
+            c.apply(&body.character, frame, place, pose);
+        }
+    }
+
     /// The fighters' sounds of the step just made (see [`Heard::step`]).
-    fn step_sounds(&mut self, sound: &kumite_game::sound::SoundData) -> Vec<kumite_game::sound::Sound> {
-        let banks = [self.banks[0].as_str(), self.banks[1].as_str()];
-        let partner = self.partner.as_ref().map(|(b, c)| (b.as_str(), *c));
-        let extra = self.extra_voice.as_ref().map(|(b, c)| (b.as_str(), *c));
-        self.heard.step(sound, &self.bout, banks, self.voices, partner, extra)
+    fn step_sounds(&mut self) -> Vec<kumite_game::sound::Sound> {
+        self.heard.step(&self.bout)
     }
 }
 
 impl Heard {
     /// The fighters' sounds of the step `bout` just made, logged with the frame the game recorded; in the game's
     /// replay of a K.O., the ones logged with its frames.
-    fn step(
-        &mut self,
-        sound: &kumite_game::sound::SoundData,
-        bout: &Bout,
-        banks: [&str; 2],
-        voices: [usize; 2],
-        partner: Option<(&str, usize)>,
-        extra: Option<(&str, usize)>,
-    ) -> Vec<kumite_game::sound::Sound> {
+    fn step(&mut self, bout: &Bout) -> Vec<kumite_game::sound::Sound> {
         let game = &bout.game;
         // the replay plays the sounds recorded with its frames, on each new frame (even half-frames)
         if let Some((k, new)) = bout.replay_frame() {
@@ -331,7 +576,7 @@ impl Heard {
             }
             return replayed;
         }
-        let sounds = sound.step_with_partner(bout, &mut self.last_moves, banks, voices, partner, extra);
+        let sounds = game.sound.as_ref().map(|s| s.heard.clone()).unwrap_or_default();
         // log them with the frame the game just recorded (a new round starts the record again)
         if game.recorded_total < self.logged {
             self.log.clear();
@@ -355,6 +600,10 @@ impl Heard {
 struct App {
     assets: Assets,
     models: [usize; 2],
+    /// The sandbox's tag partners (`--models A,B,C,D`: a tag battle, Tekken Tag's).
+    tag_models: Option<[usize; 2]>,
+    /// Tekken Tag's front end: the run whose fight this is.
+    ttt_run: Option<ttt::Run>,
     stage: usize,
     /// Round-start camera fly-in variant for the sandbox, or None to skip it.
     intro: Option<usize>,
@@ -401,6 +650,9 @@ struct App {
     /// (ctx+0x44 + 2c, the least drawn come first).
     ball_cpu: [bool; 2],
     ball_counts: Vec<u32>,
+    /// Arcade: which sides the CPU plays (its select's: a side nobody plays; a challenger in, neither; after the
+    /// challenge, the loser's).
+    arcade_cpu: [bool; 2],
     /// Force: the run in progress and its data (force.json).
     force: Option<forcerun::ForceRun>,
     /// Testing (`--ko-boss`): a Force boss goes down as soon as it is in.
@@ -423,13 +675,14 @@ struct App {
     egui: Option<EguiLayer>,
     catalog: Catalog,
     ai: Arc<kumite_sim::ai::AiData>,
-    sound: Option<kumite_game::sound::SoundData>,
+    sound: Option<Arc<kumite_game::sound::SoundData>>,
     /// The boss-change scene's data (scenes.json).
     boss_change: Option<kumite_game::scene::BossChangeData>,
     /// The attract loop: its state, the embu's data and the one running, the demo fight's P1 list (character ids).
     attract: Attract,
-    /// The records screen comes next (after a result screen or the demo), and its music (a new record's BGM 2).
-    open_records: bool,
+    /// The records screen comes next (after a result screen or the staff roll) after these black frames, and its
+    /// music (a new record's BGM 2).
+    open_records: Option<u32>,
     records_music: Option<usize>,
     /// EXIT was chosen: steps left until the game closes (its sound plays out first).
     quit_in: Option<u32>,
@@ -439,8 +692,18 @@ struct App {
     roll_music: Option<usize>,
     /// The character id of a lost 1P session under CONTINUE? (counted as played at GAME OVER).
     continue_player: Option<usize>,
+    /// Arcade cleared or a Team Battle match over: the frames the last picture still holds before what follows (round
+    /// state 9, [`load_hold`]).
+    ending_hold: u32,
     embu_data: Option<Arc<kumite_game::embu::EmbuData>>,
     embu: Option<EmbuRun>,
+    /// Tekken Tag's ending playing.
+    ttt_ending: Option<EndingRun>,
+    /// Tekken Bowl, while it plays.
+    bowl: Option<BowlRun>,
+    /// Tekken Tag's select: its 3D characters, and their GPU models by model record.
+    posers: ttt::Posers,
+    poser_models: HashMap<usize, SkinnedModel>,
     attract_demo_list: Vec<usize>,
     /// The attract demo's CPU level (attract.json `demo_fight.ai_level`).
     attract_demo_level: usize,
@@ -451,6 +714,8 @@ struct App {
     pending_renderer: std::rc::Rc<std::cell::RefCell<Option<Renderer>>>,
     /// Hit sparks, dust, shakes, the hit light.
     vfx: Option<kumite_game::vfx::Vfx>,
+    /// Tekken Tag's characters' effect sheets as loaded, by file (none: not readable).
+    effect_sheets: HashMap<String, Option<Arc<kumite_render::Texture>>>,
     /// The pads' vibration (the original's patterns, gamedata/rumble.json), and whether a fight was on last step
     /// (leaving it stops everything, as 0x80028F5C at a mode change).
     rumble: kumite_game::rumble::Rumble,
@@ -461,6 +726,8 @@ struct App {
     hash_every: Option<u64>,
     /// Each stage's light for the fighters (stages.json `light`: the original's table 0x80096C78).
     stage_lights: std::collections::HashMap<usize, (Option<kumite_render::StageLight>, Option<kumite_render::Shadow>, Option<[u8; 3]>)>,
+    /// Tekken Tag's scenes' lights by arena and the characters' greys ([`scene_lights`]).
+    scene_lights: (std::collections::HashMap<usize, kumite_render::StageLight>, Vec<f32>),
     /// Testing: the round's clock (seconds) and the rounds to win, for every fight.
     round_time: Option<u32>,
     rounds: Option<u32>,
@@ -469,6 +736,9 @@ struct App {
     ai_seats: [Option<replay::AiSeat>; 4],
     hash_steps: u64,
     hash_detail: bool,
+    /// `--net-delay`, `--net-jitter`, `--net-loss`: a room's matches over a bad connection (testing).
+    #[cfg(not(target_arch = "wasm32"))]
+    net_bad: (std::time::Duration, std::time::Duration, f32),
     /// Online play (rollback over UDP; the sync test): the fight's frames come from its session.
     net: Option<netplay::NetPlay>,
     /// `--online ROOM`: the room, until the other player is there.
@@ -495,9 +765,10 @@ struct App {
     audio: Option<audio::Audio>,
     /// Android: the app in the background, its window's surface gone (nothing drawn or stepped).
     suspended: bool,
-    /// Android: the Game data screen asked for (its button on the title and the main menu).
-    #[cfg(target_os = "android")]
+    /// The Game data screen asked for (its button on the title and the main menu; a browser's is the page's).
     game_data: bool,
+    /// What the Game data screen says when it opens (a fight that did not load).
+    data_message: Option<String>,
     /// Free-camera drag: last cursor position while the left button is held.
     drag: Option<(f64, f64)>,
     cursor: (f64, f64),
@@ -552,6 +823,106 @@ struct App {
 /// Fight states kept for rewinding (20 s).
 const REWIND_FRAMES: usize = 1200;
 
+/// A mesh of a stage that moves: its place in the scene's `sky`.
+struct Moving {
+    mesh: usize,
+    kind: MovingKind,
+}
+
+enum MovingKind {
+    /// Turned about `pivot` along `axis`, `rate` radians a frame, from the vertices as they were made.
+    Spin { vertices: Vec<StaticVertex>, pivot: glam::Vec3, axis: glam::Vec3, rate: f32, period: Option<u32> },
+    /// Its pictures, each shown for `step` frames.
+    Frames { textures: Vec<Arc<kumite_render::Texture>>, step: u32 },
+    /// Placed by its chain of joints (from its own axes, `vertices`), then by `place` (the stage's placement).
+    Track { vertices: Vec<StaticVertex>, chain: Vec<kumite_assets::Joint>, place: glam::Mat4 },
+}
+
+impl Scene {
+    /// The stage's moving meshes as they are now.
+    /// shortcut: by the game's steps since the stage was loaded (held through a pause), not the fight's frames: they
+    /// do not follow a replay's seeking; upgrade: the fight's frame counter.
+    fn animate(&mut self, r: &Renderer) {
+        let frame = self.frame;
+        // (the camera's turn about y: what King's clouds turn from)
+        let inv = self.view_proj.inverse();
+        let to = inv.project_point3(glam::Vec3::Z) - inv.project_point3(glam::Vec3::ZERO);
+        let places = self.objects.as_ref().map(|m| m.places(to.x.atan2(to.z))).unwrap_or_default();
+        let fades: HashMap<String, f32> = places.iter().map(|(n, _, f)| (n.clone(), *f)).collect();
+        let over: HashMap<String, glam::Mat4> = places.into_iter().map(|(n, m, _)| (n, m)).collect();
+        let shears: HashMap<String, glam::Vec3> = self.objects.as_ref().map(|m| m.shears().into_iter().collect()).unwrap_or_default();
+        // (Tekken Tag's texture channels: the frame's texels into their texture's rectangle when it changes)
+        for (c, texture, frames, shown) in &mut self.channels {
+            let k = match c.channel {
+                // (a still one: as the arena's task (the weather) sets it)
+                Some(n) => self.weather.as_ref().and_then(|w| w.channel_frame(n)).unwrap_or(c.start as usize),
+                None => kumite_assets::channel_frame(c.frames as u32, c.speed, c.start, frame),
+            };
+            if let (false, Some(f)) = (*shown == Some(k), frames.get(k)) {
+                r.update_texture(texture, c.rect, &f.rgba);
+                *shown = Some(k);
+            }
+        }
+        for m in &self.moving {
+            let Some(mesh) = self.sky.get_mut(m.mesh) else { continue };
+            match &m.kind {
+                MovingKind::Spin { vertices, pivot, axis, rate, period } => {
+                    let frame = period.map_or(frame, |p| frame % u64::from(p));
+                    // (the angle kept small: a turn's remainder)
+                    let turn = glam::Quat::from_axis_angle(*axis, (f64::from(*rate) * frame as f64).rem_euclid(std::f64::consts::TAU) as f32);
+                    let moved: Vec<StaticVertex> = vertices.iter().map(|v| StaticVertex { pos: (*pivot + turn * (glam::Vec3::from(v.pos) - *pivot)).to_array(), ..*v }).collect();
+                    r.move_mesh(mesh, &moved);
+                }
+                MovingKind::Frames { textures, step } => {
+                    if let Some(t) = textures.get((frame / u64::from(*step)) as usize % textures.len().max(1)) {
+                        mesh.set_texture(t.clone());
+                    }
+                }
+                MovingKind::Track { vertices, chain, place } => {
+                    let m = kumite_assets::Joint::chain_with(chain, frame, *place, self.eye, &|name| over.get(name).copied());
+                    // (a fading object: its colours times its brightness)
+                    let k = chain.last().and_then(|j| fades.get(&j.name)).copied().unwrap_or(1.0);
+                    // (a swaying lantern: sheared in its own axes by its height)
+                    let shear = chain.last().and_then(|j| shears.get(&j.name)).copied().unwrap_or(glam::Vec3::ZERO);
+                    let moved: Vec<StaticVertex> = (vertices.iter())
+                        .map(|v| {
+                            let p = glam::Vec3::from(v.pos);
+                            StaticVertex { pos: m.transform_point3(p + shear * p.y).to_array(), color: v.color.map(|c| c * k), ..*v }
+                        })
+                        .collect();
+                    r.move_mesh(mesh, &moved);
+                }
+            }
+        }
+    }
+
+    /// The background characters where their scripts have them, moved with the arena by `arena` (m, its drawn
+    /// place: the arena follows the fighters, and its people with it, as PCSX2 shows them far out). Those farther than
+    /// `hud`'s depth (eye, forward, metres) are drawn behind the HUD, the others over it. In a fight (`cut`: the eye,
+    /// the way it looks and [`kumite_game::people_cut`]) one whose box's corners are all nearer than the cut is hidden
+    /// (0x34B3F8 on its eight corners from 0x3D9BE8).
+    fn place_people(&self, r: &Renderer, arena: glam::Vec3, hud: Option<(glam::Vec3, glam::Vec3, f32)>, cut: Option<(glam::Vec3, glam::Vec3, f32)>) {
+        for p in &self.people {
+            let (Some((motion, f, at, heading)), Some((_, ch, model, clips, [lo, hi]))) = (p.walker.now(), p.body()) else { continue };
+            // shortcut: a person is behind or before the HUD as a whole, by its root (the PS2 tests each pixel), upgrade
+            // with a depth-tested 2D
+            model.set_early(hud.is_none_or(|(eye, forward, d)| (at + arena - eye).dot(forward) > d));
+            let Some(&clip) = clips.get(&motion) else { continue };
+            let place = glam::Mat4::from_rotation_translation(glam::Quat::from_rotation_y(heading.to_radians()), at + arena);
+            let corners = (0..8).map(|k| glam::Vec3::select(glam::BVec3::new(k & 1 != 0, k & 2 != 0, k & 4 != 0), *hi, *lo));
+            p.hidden.set(cut.is_some_and(|(eye, forward, d)| corners.map(|c| place.transform_point3(c)).all(|c| (c - eye).dot(forward) < d)));
+            // (0x3D9AA8: the root's motion times the model's scale)
+            let mut pose = ch.pose(clip, f, false);
+            let root = ch.nodes.iter().position(|n| n.parent.is_none()).and_then(|k| pose.get(k)).map_or(glam::Vec3::ZERO, |m| m.w_axis.truncate());
+            let shift = glam::Mat4::from_translation(root * (p.walker.scale() - 1.0));
+            for m in &mut pose {
+                *m = shift * *m;
+            }
+            r.update_bones(model, &ch.skin_matrices(&pose, place));
+        }
+    }
+}
+
 impl App {
     fn game(&self) -> Option<&Game> {
         self.fight.as_ref().map(|f| &f.bout.game)
@@ -574,15 +945,56 @@ impl App {
         };
         let t = Instant::now();
         let mut game = Game::load(&self.assets, models)?;
+        // (an arcade arena or Tekken Ball's court in Tekken Tag: the camera row and floor sounds of the arena it stands in)
+        let court = self.roster.ttt.as_ref().is_some_and(|d| d.ball == Some(stage));
+        let arena = if self.ttt_arcade(stage).is_some() || court { ttt::ARCADE_STAND_IN } else { stage };
+        game.set_arena(arena);
+        // (Tekken Ball there: Tekken 3's camera, as the slice brings it; an older slice keeps Tekken Tag's)
+        let ball_camera = self.assets.root.join("gamedata/ball_camera.json");
+        if court && kumite_fs::exists(&ball_camera) {
+            game.load_camera(&ball_camera)?;
+        }
         game.handicap = setup.as_ref().map_or([100; 2], |s| s.handicap);
+        if let Some(s) = setup.as_ref().filter(|s| s.mode == Mode::Versus) {
+            game.max_health = s.handicap.map(|h| self.roster.vs_max_health(h));
+        }
         if setup.is_none() {
             if let Some(v) = self.intro {
                 game = game.with_intro(v, true);
             }
+            if let Some(p) = self.tag_models {
+                game.start_tag([kumite_game::Actor::load(&self.assets, p[0])?, kumite_game::Actor::load(&self.assets, p[1])?]);
+            }
         }
-        let mut scene = self.stage_scene(r, stage);
+        // Tekken Tag's front end: the run's tag partners, its rules (OPTIONS' FIGHT COUNT and ROUND TIME), the health
+        // carried (Team Battle, Survival)
+        let ttt = self.ttt_run.clone().filter(|_| setup.is_some());
+        let mut ttt_rounds = None;
+        if let (Some(run), Some(d)) = (&ttt, self.roster.ttt.as_ref()) {
+            let model = |(c, k): (usize, usize)| self.roster.characters.get(c).and_then(|ch| ch.costumes.get(k).or(ch.costumes.first())).copied().unwrap_or(0);
+            if let Some(b) = run.bench() {
+                game.tag_carry = run.carry;
+                game.start_tag([kumite_game::Actor::load(&self.assets, model(b[0]))?, kumite_game::Actor::load(&self.assets, model(b[1]))?]);
+            }
+            let (r, clock) = run.rules(&d.round_frames);
+            game.round_frames = clock.unwrap_or(u32::MAX / 2);
+            game.start_health = run.health;
+            (game.guard_damage, game.fight.guard_damage) = (run.guard_damage, run.guard_damage);
+            ttt_rounds = Some(r);
+        }
+        // Mokujin at home (the second side's fighter is the host): the arcade ROM set's hidden arena, which the
+        // arcade game gives no one. Only what is drawn: the fight's stage stays his.
+        // shortcut: the second side's fighter is taken as the host, so Team Battle and the demo (the first side's
+        // home) may show the arena for Yoshimitsu's forest, and the tag brawl never does; upgrade: setups name their host
+        let hidden = setup.as_ref().is_some_and(|s| {
+            let id = self.roster.characters[s.players[1].0].id;
+            id as i64 == kumite_game::COPIER && s.stage == self.roster.home_stage(id, s.players[1].1)
+        });
+        let practice = self.roster.ttt.is_some() && setup.as_ref().is_some_and(|s| s.mode == Mode::Practice);
+        let mut scene = self.stage_scene_with(r, stage, hidden, practice, &|p| p);
         game.fight.walls = scene.walls.clone();
         scene.models = skinned_models(r, &game);
+        scene.bench = game.tag_bench.iter().flatten().map(|a| skinned_body(r, &a.body)).collect();
         // Ball 2 ON 2: the four drawn as Force's actors (a GPU model per actor's body)
         if setup.as_ref().is_some_and(|s| s.partners.is_some()) {
             scene.models.clear();
@@ -590,10 +1002,14 @@ impl App {
         }
         let names: [String; 2] = std::array::from_fn(|i| match &setup {
             Some(s) => self.roster.characters[s.players[i].0].name.clone(),
-            None => game.bodies[i].character.name.split(" (").next().unwrap_or("?").to_string(),
+            // (a model without a name, Tekken Tag's: the roster's)
+            None => match game.bodies[i].character.name.split(" (").next().filter(|n| !n.is_empty()) {
+                Some(n) => n.to_string(),
+                None => self.roster.characters.iter().find(|c| c.costumes.contains(&models[i])).map_or("?".into(), |c| c.name.clone()),
+            },
         });
         // the run's rules: rounds, clock, full health, the health carried over (0x800516CC, rec10 0x800DA910)
-        let mut rounds = self.roster.modes.rounds_to_win;
+        let mut rounds = ttt_rounds.unwrap_or(self.roster.modes.rounds_to_win);
         let run = self.run.as_ref().filter(|r| setup.as_ref().is_some_and(|s| s.mode == r.mode()));
         if let Some(run) = run {
             let (r, clock, max) = run.rules(&self.roster.modes);
@@ -609,6 +1025,14 @@ impl App {
             let (kind, server) = s.ball.unwrap_or((0, 0));
             game.ball = Some(kumite_game::BallSetup { data, kind, server, rounds: 0 });
             game.round_frames = u32::MAX / 2;
+            // (Tekken Tag: Tekken 3's health, which the ball's damage is made for)
+            if self.roster.ttt.is_some() {
+                game.max_health = [self.roster.ball_health; 2];
+            }
+            // (Tekken Tag has no effect atlas: the ball's untextured triangles take a white texel)
+            if scene.effects.is_none() {
+                scene.effects = Some(r.texture(1, 1, &[255; 4]));
+            }
             // 2 ON 2: each side's partner (actor 3 beside P1, actor 2 beside P2), on the court every round
             if let Some(partners) = s.partners {
                 let record = |p: (usize, usize)| {
@@ -641,15 +1065,27 @@ impl App {
             (rounds, game.round_frames, game.max_health, game.start_health) = (p.rounds, p.round_frames, p.max_health, p.start_health);
             kumite_game::bout::set_counters(p.counters);
         }
-        let (counters, round_frames, max_health, start_health) = (kumite_game::bout::counters(), game.round_frames, game.max_health, game.start_health);
+        game.copy_seed = replaying.map_or(self.seed, |p| p.copy_seed);
+        let (counters, round_frames, max_health, start_health, copy_seed) = (kumite_game::bout::counters(), game.round_frames, game.max_health, game.start_health, game.copy_seed);
         let mut bout = Bout::new(game, self.ai.clone(), rounds, setup.is_some());
+        bout.team_lose = ttt.as_ref().is_some_and(|r| r.continues());
+        bout.cpu_poses = setup.as_ref().is_some_and(|s| matches!(s.mode, Mode::TeamBattle | Mode::Survival));
+        // (not in the attract demo, 0x3B5328's callers)
+        bout.team_intro = self.roster.ttt.is_some() && setup.as_ref().is_none_or(|s| s.mode != Mode::Watch);
         match setup.as_ref().map(|s| s.mode) {
+            // a game without its menus yet (Tekken Tag: no screens.json) plays its fight as a match
+            None if self.roster.screens.is_null() => {}
             None => bout = bout.free_fight(),
             Some(Mode::Arcade) => {
                 let Some(s) = setup.as_ref() else { anyhow::bail!("the mode's setup is missing") };
-                bout.set_cpu(1, Some((s.difficulty, s.level)));
-                // the last stage's boss turns into the one it becomes after the human's first round win (0x80051204)
-                bout.interlude_check = self.boss_change.as_ref().is_some_and(|d| s.level == d.trigger.stage_index && self.roster.characters.get(s.players[1].0).is_some_and(|c| c.id != d.becomes));
+                for k in (0..2).filter(|&k| self.arcade_cpu[k]) {
+                    bout.set_cpu(k, Some((s.difficulty, s.level)));
+                }
+                // the last stage's boss turns into the one it becomes after the human's first round win (0x80051204;
+                // one human, no challenger in)
+                // shortcut: 1P's side only; a 2P who won a challenge meets the boss without its scene
+                bout.interlude_check = self.arcade_cpu == [false, true]
+                    && self.boss_change.as_ref().is_some_and(|d| s.level == d.trigger.stage_index && self.roster.characters.get(s.players[1].0).is_some_and(|c| c.id != d.becomes));
             }
             Some(Mode::Versus) => {}
             Some(Mode::ExtraLevels) => {
@@ -665,8 +1101,8 @@ impl App {
             Some(Mode::Force) => {}
             Some(Mode::Ball) => {
                 let Some(s) = setup.as_ref() else { anyhow::bail!("the mode's setup is missing") };
-                for k in 0..2 {
-                    if self.ball_cpu[k] {
+                for (k, &cpu) in self.ball_cpu.iter().enumerate() {
+                    if cpu {
                         bout.set_cpu(k, Some((s.difficulty, s.level)));
                     }
                 }
@@ -691,12 +1127,24 @@ impl App {
                 bout.set_cpu(1, Some((s.difficulty, s.level)));
             }
             Some(Mode::Practice) => {
-                bout = bout.free_fight();
+                // (Tekken Tag's practice starts as a fight does, team intro, TAG BATTLE and READY!, as PCSX2 shows it;
+                // then it never ends)
+                if self.roster.ttt.is_some() {
+                    (bout.free, bout.rounds_to_win) = (true, 1);
+                } else {
+                    bout = bout.free_fight();
+                }
+            }
+        }
+        // Tekken Tag: the CPU plays the sides no player picked for
+        if let (Some(run), Some(s)) = (&ttt, setup.as_ref()) {
+            for k in 0..2 {
+                bout.set_cpu(k, run.cpu(k).then_some((s.difficulty, s.level)));
             }
         }
         if let (Some(p), Some(s)) = (replaying, setup.as_ref()) {
-            for k in 0..2 {
-                bout.set_cpu(k, p.cpu[k].then_some((s.difficulty, s.level)));
+            for (k, &cpu) in p.cpu.iter().enumerate() {
+                bout.set_cpu(k, cpu.then_some((s.difficulty, s.level)));
             }
             bout.interlude_check = p.interlude_check;
         }
@@ -715,12 +1163,14 @@ impl App {
             }
         }
         // every match of a mode with rounds is recorded (its inputs on the bout's tape), saved as a replay at its end
+        // (a Tekken Tag match with its run: both teams)
         let recordable = matches!(setup.as_ref().map(|s| s.mode), Some(Mode::Arcade | Mode::Versus | Mode::TeamBattle | Mode::TimeAttack | Mode::Survival | Mode::Ball | Mode::ExtraLevels));
         self.replay_rec = None;
         if let (None, true, Some(s)) = (replaying, recordable, setup.as_ref()) {
             bout.tape = Some(Default::default());
-            let params = replay::MatchParams { rounds, round_frames, max_health, start_health, cpu: [bout.cpu[0].is_some(), bout.cpu[1].is_some()], interlude_check: bout.interlude_check, counters };
-            let game = replay::Match::Fight { setup: s.clone(), params, ladder: ladder.clone() };
+            let params =
+                replay::MatchParams { rounds, round_frames, max_health, start_health, cpu: [bout.cpu[0].is_some(), bout.cpu[1].is_some()], interlude_check: bout.interlude_check, counters, copy_seed };
+            let game = replay::Match::Fight { setup: s.clone(), params, ladder: ladder.clone(), ttt: ttt.clone() };
             self.replay_rec = Some(ReplayRec { game, online: self.net.is_some() || self.room.is_some() });
         }
         log::info!("{:?} fight {} vs {} on stage {stage} loaded in {:.0} ms", setup.as_ref().map(|s| s.mode), names[0], names[1], t.elapsed().as_secs_f32() * 1000.0);
@@ -735,21 +1185,32 @@ impl App {
             _ => 1,
         };
         // (the selection's BGM id: its descriptor's, 0x8004F2C0)
+        let arcade = self.ttt_arcade(stage).and(ttt::arcade_bgm(stage));
         if let (Some(audio), Some(sound)) = (self.audio.as_mut(), self.sound.as_ref()) {
             let k = if watch { 0 } else { incoming };
             let bgm = self.roster.bgm_of.get(&models[k]).or(self.roster.bgm_of.get(&models[0])).copied();
-            audio.music(bgm.and_then(|b| sound.music(b)).or_else(|| sound.music_for(&names[k])));
+            // (Tekken Tag: the arena's)
+            let arcade = arcade.and_then(|b| sound.music(b));
+            // (Tekken Ball's court in Tekken Tag: Tekken 3 plays the opponent's theme, which Tekken Tag's fighters have
+            // none of; the theme of the arena it stands in)
+            // shortcut: Tekken Tag's music, not Tekken 3's; upgrade: the install brings Tekken 3's themes (440 MB)
+            let track = sound.arena_music(stage).or(arcade).or_else(|| bgm.and_then(|b| sound.music(b))).or_else(|| sound.music_for(&names[k])).or_else(|| sound.arena_music(arena));
+            audio.music(track);
         }
         if watch {
             // the attract demo's fighters have 125 health (0x800516CC)
             for f in &mut bout.game.fight.fighters {
-                f.max_health = 125;
+                f.max_health = 125 * kumite_sim::ONE;
                 f.health = 125 * kumite_sim::ONE;
             }
         }
         self.debug.infinite_health = setup.as_ref().is_some_and(|s| s.mode == Mode::Practice) || (setup.is_none() && self.debug.infinite_health);
+        hand_arena(&scene, &mut bout.game);
         self.scene = Some(scene);
-        self.vfx = Some(kumite_game::vfx::Vfx::new(&self.assets));
+        let mut vfx = kumite_game::vfx::Vfx::new(&self.assets);
+        vfx.set_stage(stage);
+        bout.game.dust = vfx.tag_dust().filter(|_| bout.game.fight.data.tag_moves);
+        self.vfx = Some(vfx);
         let mode = setup.as_ref().map(|s| s.mode);
         let info = HudInfo {
             models,
@@ -759,9 +1220,29 @@ impl App {
             demo: mode == Some(Mode::Watch),
             hidden: mode == Some(Mode::Practice),
             stage: (mode == Some(Mode::Arcade)).then(|| setup.as_ref().map_or(1, |s| s.level as u32 + 1)),
+            partners: self.tag_models.filter(|_| setup.is_none()).map(|p| p.map(|m| self.roster.characters.iter().find(|c| c.costumes.contains(&m)).map_or("?".into(), |c| c.name.clone()))),
             ..Default::default()
         };
         let mut info = info;
+        // arcade with 2P in it: a challenger's match shows no stage (WINNER and LOSER at its end, 0x8003E408); 2P's
+        // run shows it over its own bar, PUSH START over the CPU's
+        if mode == Some(Mode::Arcade) && self.roster.ttt.is_none() && self.arcade_cpu != [false, true] {
+            info.under = if self.arcade_cpu == [true, false] { [hud::Under::Push, hud::Under::Stage(info.stage.unwrap_or(1))] } else { Default::default() };
+            info.winner_labels = self.arcade_cpu == [false, false];
+            info.stage = None;
+        }
+        info.ttt = self.roster.ttt.clone();
+        info.ball_partners = setup.as_ref().and_then(|s| s.partners).map(|d| {
+            d.partners.map(|(c, k)| {
+                let m = self.roster.characters.get(c).and_then(|ch| ch.costumes.get(k).or(ch.costumes.last())).copied().unwrap_or(0);
+                (m, self.roster.costume_of.get(&m).copied().unwrap_or(0))
+            })
+        });
+        if let Some(run) = &ttt {
+            info.stage = run.stage_number();
+            info.time_base = run.timed().then_some(run.frames);
+            info.partners = run.bench().map(|b| b.map(|p| self.roster.characters.get(p.0).map_or_else(String::new, |c| c.name.clone())));
+        }
         if let Some(run) = self.run.as_ref().filter(|r| mode == Some(r.mode())) {
             self.mode_hud(&mut info, run);
         }
@@ -776,14 +1257,16 @@ impl App {
             };
         }
         self.hud.reset(&info);
-        let practice = (mode == Some(Mode::Practice)).then(|| practice::Practice::new(practice::PracticeData::load(&self.roster.screens)));
+        // (Tekken Tag's practice: a free fight, its menus not done)
+        let practice = (mode == Some(Mode::Practice) && self.roster.ttt.is_none()).then(|| practice::Practice::new(practice::PracticeData::load(&self.roster.screens)));
         // the copying character (its voice row: sound.json's) picked with down held as the fight loads is wooden
         // (0x8002AA3C: pad bit 0x4000)
         let copy_row = self.sound.as_ref().and_then(|s| s.copy_row());
-        let last_moves = kumite_game::sound::SoundState { wooden: (0..2).map(|i| Some(voices[i]) == copy_row && self.down_held(i)).collect(), ..Default::default() };
-        if last_moves.wooden.iter().any(|&w| w) {
+        let state = kumite_game::sound::SoundState { wooden: (0..2).map(|i| Some(voices[i]) == copy_row && self.down_held(i)).collect(), arena, ..Default::default() };
+        if state.wooden.iter().any(|&w| w) {
             log::info!("a wooden copying character");
         }
+        bout.game.sound = self.sound.clone().map(|d| Box::new(kumite_game::sound::FightSound::new(d, banks, voices, state)));
         self.fight = Some(Fight {
             bout,
             setup,
@@ -792,16 +1275,20 @@ impl App {
             info,
             pause: None,
             rules: false,
+            reset: None,
+            commands: None,
+            command_list: false,
+            scrolls: Default::default(),
             practice,
-            heard: Heard { last_moves, ..Default::default() },
-            banks,
+            ttt_practice: (mode == Some(Mode::Practice)).then(|| self.roster.ttt.as_deref().map(ttt::Practice::new)).flatten(),
+            heard: Heard::default(),
+            wins: None,
             characters,
-            voices,
             cutscene: None,
-            partner: None,
-            extra_voice: None,
             seats: None,
+            challenger: None,
             secondary: Default::default(),
+            cloth: Default::default(),
         });
         // Ball 2 ON 2: the partners' voices
         if let (Some(f), Some(partners)) = (self.fight.as_mut(), setup_partners) {
@@ -810,7 +1297,9 @@ impl App {
                 let model = c.costumes[p.1.min(c.costumes.len() - 1)];
                 (format!("m{model:03}"), self.roster.voice_of.get(&model).copied().unwrap_or(c.id))
             };
-            (f.partner, f.extra_voice) = (Some(voice(partners.partners[0])), Some(voice(partners.partners[1])));
+            if let Some(s) = f.bout.game.sound.as_mut() {
+                (s.partner, s.extra) = (Some(voice(partners.partners[0])), Some(voice(partners.partners[1])));
+            }
             f.seats = Some(partners.seats);
         }
         self.begin_replay();
@@ -827,6 +1316,8 @@ impl App {
             t.game.play(inputs);
         } else if let Some(f) = self.fight.as_mut() {
             f.bout.play(inputs);
+        } else if let Some(b) = self.bowl.as_mut() {
+            b.play = Some(inputs);
         } else {
             return;
         }
@@ -868,34 +1359,63 @@ impl App {
         self.debug.paused = true;
     }
 
-    /// The replay's match as it is now (a seek's copy).
+    /// The replay's match as it is now, and the arena about it (a seek's copy).
     fn replay_snapshot(&self) -> Option<replay_view::Snapshot> {
-        use replay_view::Snapshot as S;
-        if let Some(t) = self.tag.as_ref() {
-            return Some(S::Tag(Box::new(t.game.clone()), Box::new(t.hud.clone())));
-        }
-        let f = self.fight.as_ref()?;
-        let force = self.force.as_ref().filter(|_| self.force_fight()).map(|run| Box::new(run.clone()));
-        Some(S::Fight { bout: Box::new(f.bout.clone()), force, hud: self.hud.state.clone(), heard: Box::new(f.heard.clone()) })
+        use replay_view::Match as M;
+        let arena = self.scene.as_ref().map(|s| {
+            let cloth = self.fight.as_ref().map(|f| f.cloth.borrow().clone()).or_else(|| self.tag.as_ref().map(|t| t.cloth.borrow().clone())).unwrap_or_default();
+            Box::new(ArenaCopy { frame: s.frame, arena: s.arena, weather: s.weather.clone(), objects: s.objects.clone(), walkers: s.people.iter().map(|p| p.walker.clone()).collect(), cloth })
+        });
+        let game = if let Some(t) = self.tag.as_ref() {
+            M::Tag(Box::new(t.game.clone()), Box::new(t.hud.clone()))
+        } else if let Some(b) = self.bowl.as_ref() {
+            M::Bowl(Box::new(b.scene.clone()), b.steps)
+        } else {
+            let f = self.fight.as_ref()?;
+            let force = self.force.as_ref().filter(|_| self.force_fight()).map(|run| Box::new(run.clone()));
+            M::Fight { bout: Box::new(f.bout.clone()), force, hud: Box::new(self.hud.state.clone()), heard: Box::new(f.heard.clone()) }
+        };
+        Some(replay_view::Snapshot { game, arena, vfx_seed: self.vfx.as_ref().map_or(1, |v| v.seed) })
     }
 
     fn replay_restore(&mut self, snap: replay_view::Snapshot) {
-        use replay_view::Snapshot as S;
-        match snap {
-            S::Tag(g, hud) => {
+        use replay_view::Match as M;
+        match snap.game {
+            M::Tag(g, hud) => {
                 if let Some(t) = self.tag.as_mut() {
                     (t.game, t.hud) = (*g, *hud);
                 }
             }
-            S::Fight { bout, force, hud, heard } => {
+            M::Fight { bout, force, hud, heard } => {
                 if let Some(f) = self.fight.as_mut() {
                     (f.bout, f.heard) = (*bout, *heard);
                 }
                 if let Some(run) = force {
                     self.force = Some(*run);
                 }
-                self.hud.state = hud;
+                self.hud.state = *hud;
             }
+            M::Bowl(scene, steps) => {
+                if let Some(b) = self.bowl.as_mut() {
+                    // (the game over's places: taken again as it ends)
+                    (b.scene, b.steps, b.top) = (*scene, steps, None);
+                }
+            }
+        }
+        if let (Some(a), Some(s)) = (snap.arena, self.scene.as_mut()) {
+            let a = *a;
+            (s.frame, s.arena, s.weather, s.objects) = (a.frame, a.arena, a.weather, a.objects);
+            for (p, w) in s.people.iter_mut().zip(a.walkers) {
+                p.walker = w;
+            }
+            if let Some(f) = self.fight.as_ref() {
+                *f.cloth.borrow_mut() = a.cloth;
+            } else if let Some(t) = self.tag.as_ref() {
+                *t.cloth.borrow_mut() = a.cloth;
+            }
+        }
+        if let Some(v) = self.vfx.as_mut() {
+            v.seed = snap.vfx_seed;
         }
         // (the joins still to come: from this step on)
         let at = self.replay_played() as u64;
@@ -907,7 +1427,7 @@ impl App {
         match (self.tag.as_ref(), self.fight.as_ref()) {
             (Some(t), _) => t.game.played(),
             (None, Some(f)) => f.bout.played(),
-            _ => 0,
+            _ => self.bowl.as_ref().map_or(0, |b| b.steps),
         }
     }
 
@@ -916,15 +1436,16 @@ impl App {
         match (self.tag.as_ref(), self.fight.as_ref()) {
             (Some(t), _) => t.game.finished() && t.game.phase_frame >= TAG_SAVED_AFTER,
             (None, Some(f)) => f.bout.finished(),
-            _ => true,
+            _ => self.bowl.as_ref().is_none_or(|b| b.play.as_ref().is_none_or(|p| b.steps >= p.len())),
         }
     }
 
-    /// The state hash a replay is checked by: the bout's or the tag brawl's.
+    /// The state hash a replay is checked by: the bout's, the tag brawl's, Tekken Bowl's.
     fn match_hash(&self) -> u64 {
-        match (self.tag.as_ref(), self.fight.as_ref()) {
-            (Some(t), _) => t.game.state_hash(),
-            (None, Some(f)) => f.bout.game.state_hash(),
+        match (self.tag.as_ref(), self.fight.as_ref(), self.bowl.as_ref()) {
+            (Some(t), _, _) => t.game.state_hash(),
+            (None, Some(f), _) => f.bout.game.state_hash(),
+            (None, None, Some(b)) => b.scene.bowl.hash(),
             _ => 0,
         }
     }
@@ -953,12 +1474,24 @@ impl App {
         }
     }
 
-    /// One step of the replay's match, its sounds not played and without effects (the run-through, a seek): the
-    /// fight's or the tag brawl's, a Force stage's logic after it, then the HUD's (and the sounds' log).
+    /// One step of the replay's match, its sounds not played (the run-through, a seek): the fight's or the tag
+    /// brawl's, a Force stage's logic after it, then the HUD's (and the sounds' log) and the effects' (cleared after,
+    /// for the rand state they leave).
     fn replay_sim_step(&mut self) {
+        // (the arena as playing it moves it: its first step comes with the match's second, the match loaded in the
+        // step after the arena's)
+        if self.replay_played() > 0 {
+            let _ = self.step_arena(false);
+        }
+        if self.bowl.is_some() {
+            return self.bowl_step(Pad::default());
+        }
         if let Some(t) = self.tag.as_mut() {
             t.game.step([Pad::default(); 4]);
-            t.hud.step(&t.game, self.hud.data.bar_w());
+            t.hud.step(&t.game, self.roster.ttt.as_deref().map_or(self.hud.data.bar_w(), ttt::bar_w));
+            if let Some(v) = self.vfx.as_mut() {
+                tag_vfx(v, &t.game);
+            }
             return;
         }
         self.replay_quiet = true;
@@ -974,10 +1507,14 @@ impl App {
             }
         }
         if let Some(f) = self.fight.as_mut() {
-            if let Some(sound) = self.sound.as_ref() {
-                f.step_sounds(sound);
-            }
+            f.step_sounds();
             self.hud.step(&f.bout);
+            if let Some(v) = self.vfx.as_mut() {
+                match f.bout.replay_frame() {
+                    Some(r) => v.replay(&f.bout.game, r),
+                    None => v.step(&f.bout.game),
+                }
+            }
         }
     }
 
@@ -1005,64 +1542,194 @@ impl App {
             log::warn!("the replay's run-through ended in another state than recorded");
         }
         self.replay_restore(start);
+        if let Some(v) = self.vfx.as_mut() {
+            v.clear();
+        }
         if let Some(v) = self.replay_view.as_mut() {
             (v.snapshots, v.rounds, v.verified) = (snaps, rounds, verified);
         }
     }
 
+    /// Tekken Tag's arcade arena `stage`: the arcade pack's file of it (Tekken 3's stage ids are its own).
+    fn ttt_arcade(&self, stage: usize) -> Option<String> {
+        self.roster.ttt.as_ref().and_then(|_| ttt::arcade_file(stage))
+    }
+
     /// A stage's meshes and the effect atlas (no fighters yet).
     fn stage_scene(&self, r: &Renderer, stage: usize) -> Scene {
-        self.stage_scene_with(r, stage, &|p| p)
+        self.stage_scene_with(r, stage, false, false, &|p| p)
     }
 
     /// The stage's scene, its points placed by `place` (metres; Force's extra stages lay a level along their
     /// route).
-    fn stage_scene_with(&self, r: &Renderer, stage: usize, place: &dyn Fn(glam::Vec3) -> glam::Vec3) -> Scene {
+    /// `hidden`: the arcade pack's hidden arena drawn in the stage's place (where the pack has it and the arcade
+    /// stages are asked for). `practice`: Tekken Tag's practice, whose arena 8 shows its paintings blank.
+    fn stage_scene_with(&self, r: &Renderer, stage: usize, hidden: bool, practice: bool, place: &dyn Fn(glam::Vec3) -> glam::Vec3) -> Scene {
         let mut scene = Scene {
             sky: vec![],
+            moving: vec![],
+            channels: vec![],
+            frame: 0,
             sky_base_y: 0.0,
             sky_y_scale: 1.0,
             sky_first: false,
+            wall_z: None,
+            sky_model: false,
+            sky_cull: false,
+            sky_floor_depth: false,
+            z_guard: false,
+            sky_picture: None,
             background: [0; 3],
             strip: None,
             camera_drum: false,
             floor_patch: None,
             floor_light: None,
+            floor_shading: None,
+            floor_levels: None,
+            fog: None,
             floor_period: None,
             statics: vec![],
             models: vec![],
             force_models: None,
-            effects: effect_atlas(r, &self.assets.root.join("pictures")),
+            bench: vec![],
+            bench_active: [0; 2],
+            bench_posing: None,
+            effects: effect_atlas(r, &self.assets.root.join("pictures/effects/atlas.png"), false),
             faces_shown: Default::default(),
             walls: None,
             camera_walls: None,
             cutaway: false,
             near_cut: None,
-            light: self.stage_lights.get(&stage).and_then(|l| l.0),
+            // (Tekken Tag's fighters and actors lit by the scenes' table, 0x353E60 as the arena loads: in a fight
+            // too, both sides' blocks hold its entry, not 0x416288's (PCSX2, arenas 0, 3, 10 and 14))
+            light: self.scene_lights.0.get(&stage).copied().or_else(|| self.stage_lights.get(&stage).and_then(|l| l.0)),
             shadow: self.stage_lights.get(&stage).and_then(|l| l.1),
             blob: None,
+            people: vec![],
+            flare: None,
+            weather: None,
+            eye: glam::Vec3::ZERO,
+            view_proj: glam::Mat4::IDENTITY,
+            arena: glam::Vec3::ZERO,
+            objects: None,
         };
-        match self.assets.stage(stage) {
+        // the arcade game's stage in its place, when the arcade pack has one and the setting asks for it
+        let hidden = hidden.then(|| self.assets.arcade_hidden()).flatten();
+        // (Tekken Tag: the arcade stages are not its arenas' stand-ins, but arenas of their own)
+        let arcade = (self.graphics.arcade_stages && self.roster.ttt.is_none()).then(|| hidden.or_else(|| self.assets.arcade_stage(stage))).flatten();
+        let arcade = self.ttt_arcade(stage).map(|f| kumite_assets::Stage::load(&self.assets.root.join(f))).or(arcade);
+        let arcade_none = arcade.is_none();
+        // (the arena's own model: its background characters stand in it)
+        if arcade.is_none() {
+            scene.people = self.people(r, stage, None);
+            scene.flare = self.flare(stage);
+            scene.weather = self.stage_json(stage).and_then(|s| kumite_game::weather::Weather::new(&s["weather"]));
+        }
+        match arcade.unwrap_or_else(|| self.assets.stage(stage)) {
             Ok(st) => {
                 let tex: Vec<_> = st
                     .textures
                     .iter()
                     .enumerate()
-                    .map(|(i, t)| if st.filtered.get(i).copied().unwrap_or(false) { r.texture_filtered(t.width, t.height, &t.rgba) } else { r.texture(t.width, t.height, &t.rgba) })
+                    .map(|(i, t)| {
+                        // shortcut: a picture wider than this GPU's textures (an arcade sky on a GPU of 4096) is left
+                        // out, a white texel in its place; upgrade: the converter's sky in slices
+                        if t.width.max(t.height) > r.max_texture() {
+                            log::warn!("stage {stage}: a {} x {} texture is more than this GPU takes ({}): left out", t.width, t.height, r.max_texture());
+                            return r.texture(1, 1, &[255; 4]);
+                        }
+                        if st.filtered.get(i).copied().unwrap_or(false) {
+                            r.texture_filtered(t.width, t.height, &t.rgba)
+                        } else if st.clamped.get(i).copied().unwrap_or(false) {
+                            r.texture_smooth_clamped(t.width, t.height, &t.rgba)
+                        } else if st.smooth.get(i).copied().unwrap_or(false) {
+                            r.texture_smooth_tiled(t.width, t.height, &t.rgba)
+                        } else if st.tiled.get(i).copied().unwrap_or(false) {
+                            r.texture_tiled(t.width, t.height, &t.rgba)
+                        } else {
+                            r.texture(t.width, t.height, &t.rgba)
+                        }
+                    })
                     .collect();
                 let walls = |w: &kumite_assets::StageWalls| Arc::new(kumite_sim::Walls { origin: w.origin, cell: w.cell, size: w.size, rows: w.rows.clone() });
                 (scene.walls, scene.camera_walls) = (st.walls.as_ref().map(walls), st.camera_walls.as_ref().map(walls));
-                let conv =
-                    |m: &kumite_assets::Mesh| -> Vec<StaticVertex> { m.vertices.iter().map(|v| StaticVertex { pos: place(glam::Vec3::from(v.pos)).to_array(), uv: v.uv, color: v.color }).collect() };
-                scene.sky = st.sky.iter().map(|m| r.sorted_mesh(&conv(m), &m.indices, tex[m.texture].clone())).collect();
+                let conv = |m: &kumite_assets::Mesh| -> Vec<StaticVertex> {
+                    m.vertices.iter().map(|v| StaticVertex { pos: place(glam::Vec3::from(v.pos)).to_array(), uv: v.uv, color: v.color, cell: v.cell, normal: v.normal }).collect()
+                };
+                // Tekken Tag's arena 8 in practice: its paintings (the 1024 x 256 added and shading strips) blank, as
+                // PCSX2 shows them there (painted in a fight)
+                // shortcut: picked by the pictures' size, the cause (practice's uploads over their texels) not traced;
+                // upgrade: the converter marks what practice's uploads overwrite
+                let blank = |m: &kumite_assets::Mesh| practice && stage == 8 && m.blend > 0 && st.textures.get(m.texture).is_some_and(|t| (t.width, t.height) == (1024, 256));
+                scene.sky = (st.sky.iter()).map(|m| r.sorted_mesh(&conv(m), if blank(m) { &[0, 0, 0] } else { &m.indices }, tex[m.texture].clone()).blended(m.blend)).collect();
+                let moving = |(mesh, m): (usize, &kumite_assets::Mesh)| {
+                    let kind = match m.motion.clone()? {
+                        kumite_assets::Motion::Spin { pivot, axis, rate, period } => {
+                            MovingKind::Spin { vertices: conv(m), pivot: place(pivot), axis: (place(pivot + axis) - place(pivot)).normalize_or_zero(), rate, period }
+                        }
+                        kumite_assets::Motion::Frames { frames, step } => MovingKind::Frames { textures: tex.get(m.texture..m.texture + frames)?.to_vec(), step },
+                        kumite_assets::Motion::Track(chain) => {
+                            // (the placement as an affine map: its origin and axes)
+                            let o = place(glam::Vec3::ZERO);
+                            let place = glam::Mat4::from_cols((place(glam::Vec3::X) - o).extend(0.0), (place(glam::Vec3::Y) - o).extend(0.0), (place(glam::Vec3::Z) - o).extend(0.0), o.extend(1.0));
+                            let vertices = m.vertices.iter().map(|v| StaticVertex { pos: v.pos, uv: v.uv, color: v.color, cell: v.cell, normal: v.normal }).collect();
+                            MovingKind::Track { vertices, chain, place }
+                        }
+                    };
+                    Some(Moving { mesh, kind })
+                };
+                scene.moving = st.sky.iter().enumerate().filter_map(moving).collect();
+                scene.channels = (st.channels.iter()).filter_map(|c| Some((c.clone(), tex.get(c.image)?.clone(), st.textures.get(c.first..c.first + c.frames)?.to_vec(), None))).collect();
+                if let Some(w) = scene.weather.as_mut() {
+                    for c in &st.channels {
+                        w.sign_frames(c.channel.unwrap_or(usize::MAX), c.frames);
+                    }
+                }
+                // (the moved objects' places in their parents as the stage stands)
+                let rest = |name: &str| {
+                    let mut chains = scene.moving.iter().filter_map(|m| if let MovingKind::Track { chain, .. } = &m.kind { Some(chain) } else { None });
+                    let chain = chains.find(|c| c.last().is_some_and(|j| j.name == name))?;
+                    Some(kumite_assets::Joint::chain(chain, 0, glam::Mat4::IDENTITY, glam::Vec3::ZERO))
+                };
+                scene.objects = arcade_none.then(|| self.stage_json(stage)).flatten().and_then(|j| kumite_game::arena_motion::ArenaMotion::new(&j, rest));
                 (scene.sky_base_y, scene.sky_y_scale, scene.sky_first, scene.floor_period) = (st.sky_base_y, st.sky_y_scale, st.sky_first, st.floor_period);
+                // (a mesh carries the glb's whole vertex list: its own are the ones its indices name)
+                scene.wall_z = st.sky.first().and_then(|m| m.vertices.get(*m.indices.first()? as usize)).filter(|_| st.backdrop_wall).map(|v| place(glam::Vec3::from(v.pos)).z);
+                (scene.sky_model, scene.sky_cull, scene.sky_floor_depth) = (st.sky_model, st.sky_cull, st.sky_floor_depth);
+                scene.z_guard = st.sky_floor_depth && stage != 12;
+                scene.sky_picture = st
+                    .sky_picture
+                    .filter(|p| st.textures.get(p.image).is_some_and(|t| t.width.max(t.height) <= r.max_texture()))
+                    // (a sky held at max_y has its top never shown in the arcade: above it here the top row's colour)
+                    .map(|mut p| {
+                        if let (Some(_), Some(t)) = (p.max_y, st.textures.get(p.image)) {
+                            let row = t.rgba.as_chunks::<4>().0.iter().take(t.width as usize);
+                            let n = row.len().max(1) as u32;
+                            let sum = row.fold([0u32; 3], |a, x| [a[0] + u32::from(x[0]), a[1] + u32::from(x[1]), a[2] + u32::from(x[2])]);
+                            p.top = Some(sum.map(|c| (c / n) as u8));
+                        }
+                        p
+                    })
+                    .and_then(|p| Some((p, tex.get(p.image)?.clone(), st.textures.get(p.image).map(|t| [t.width as f32, t.height as f32])?, r.texture(1, 1, &[255; 4]))));
                 scene.background = st.background;
-                (scene.camera_drum, scene.floor_patch, scene.floor_light) = (st.camera_drum, st.floor_patch, st.floor_light);
+                (scene.camera_drum, scene.floor_patch, scene.floor_light, scene.floor_levels, scene.fog) = (st.camera_drum, st.floor_patch, st.floor_light, st.floor_levels, st.fog);
+                scene.floor_shading = st.floor_shading.clone();
                 if let Some((m, at)) = st.strip.as_ref().filter(|(m, _)| !m.indices.is_empty()) {
-                    scene.sky = vec![r.sorted_mesh(&conv(m), &m.indices, tex[m.texture].clone())];
+                    // the strip flat on the screen, as the original's sprites: x in its texels, y 0..1 its height
+                    // (the stage's fill above it); `stage_view` places it. Four turns: two as the original repeats
+                    // them, one mirrored on each side for a window wider than 4:3 (the picture's ends do not meet)
+                    let w = st.textures.get(m.texture).map_or(1024.0, |t| t.width as f32);
+                    let template = m.vertices.first().map(|v| StaticVertex { pos: [0.0; 3], uv: [0.0; 2], color: v.color, cell: v.cell, normal: v.normal });
+                    let quad: Vec<StaticVertex> =
+                        template.into_iter().flat_map(|t| STRIP_TURNS.into_iter().flat_map(move |(x, u)| [0.0, 1.0].map(|y| StaticVertex { pos: [x * w, y, 0.0], uv: [u, 1.0 - y], ..t }))).collect();
+                    let indices: Vec<u32> = (0..4).flat_map(|i| [0, 2, 1, 2, 3, 1].map(|k| 2 * i + k)).collect();
+                    scene.sky = vec![r.sorted_mesh(&quad, &indices, tex[m.texture].clone())];
+                    // above it the original's fill (record 8 0x800B59AC)
+                    scene.background = [0x21, 0x3A, 0x94];
+                    scene.moving.clear();
                     scene.strip = Some(*at);
                 }
-                scene.statics = st.meshes.iter().map(|m| r.static_mesh(&conv(m), &m.indices, tex[m.texture].clone())).collect();
+                scene.statics = st.meshes.iter().map(|m| r.static_mesh(&conv(m), &m.indices, tex[m.texture].clone()).blended(m.blend)).collect();
                 log::info!("stage {stage}: {}", st.name);
             }
             Err(e) => {
@@ -1073,6 +1740,86 @@ impl App {
         scene
     }
 
+    /// Stage `stage`'s background characters (stages.json `people`, Tekken Tag's 0x114FC8), or those of `set` (an
+    /// ending's: `people` and `walk` as stages.json's): each one's model `stages/stage_NN_pK.glb` with the clips of
+    /// `stage_NN_mK.glb` it plays, run by its script (`kumite_game::crowd`). One whose files are missing or bad is left
+    /// out (logged).
+    fn people(&self, r: &Renderer, stage: usize, set: Option<&serde_json::Value>) -> Vec<Person> {
+        let Some(mut json) = self.stage_json(stage) else { return vec![] };
+        if let Some(set) = set {
+            (json["people"], json["walk"]) = (set["people"].clone(), set["walk"].clone());
+        }
+        let Some(list) = json["people"].as_array() else { return vec![] };
+        // each person's models: its own and its steps' (0x3D87A8)
+        let wears = |q: &serde_json::Value| -> Vec<u64> {
+            let base = q["model"].as_u64().unwrap_or(0);
+            let steps = q["script"].as_array().into_iter().flatten().map(|s| s["model"].as_i64().unwrap_or(0));
+            let mut out: Vec<u64> = std::iter::once(0).chain(steps).filter_map(|d| base.checked_add_signed(d)).collect();
+            out.sort_unstable();
+            out.dedup();
+            out
+        };
+        let mut models: std::collections::BTreeMap<u64, Option<Arc<kumite_assets::Character>>> = Default::default();
+        let mut out = vec![];
+        for p in list {
+            let Some(motions) = p["motions"].as_array() else { continue };
+            let motions: Vec<u64> = motions.iter().filter_map(serde_json::Value::as_u64).collect();
+            let mut bodies = vec![];
+            for k in wears(p) {
+                let ch = models.entry(k).or_insert_with(|| {
+                    // the model with every clip of its arena's people who may wear it
+                    let ch = kumite_assets::Character::load(&self.assets.root.join(format!("stages/stage_{stage:02}_p{k}.glb")));
+                    let mut ch = ch.map_err(|e| log::warn!("stage {stage}'s person {k}: {e:#}")).ok()?;
+                    let used: std::collections::BTreeSet<u64> =
+                        (list.iter().filter(|q| wears(q).contains(&k))).flat_map(|q| q["motions"].as_array().into_iter().flatten().filter_map(serde_json::Value::as_u64)).collect();
+                    for m in used {
+                        let file = self.assets.root.join(format!("stages/stage_{stage:02}_m{m}.glb"));
+                        if let Err(e) = kumite_fs::read(&file).map_err(anyhow::Error::from).and_then(|b| ch.add_motions(&b)) {
+                            log::warn!("stage {stage}'s motion {m}: {e:#}");
+                        }
+                    }
+                    Some(Arc::new(ch))
+                });
+                let Some(ch) = ch.clone() else { continue };
+                let clips: HashMap<usize, usize> = motions.iter().filter_map(|&m| Some((m as usize, ch.clip(&format!("stage_{stage:02}_m{m}"))?))).collect();
+                if clips.is_empty() {
+                    continue;
+                }
+                let verts: Vec<SkinVertex> = ch.vertices.iter().map(|v| SkinVertex { pos: v.pos, uv: v.uv, joints: v.joints, weights: v.weights, normal: v.normal, look: v.look }).collect();
+                let model = r.skinned(&verts, &ch.indices, ch.blend_from, ch.layers, r.texture(ch.texture.width, ch.texture.height, &ch.texture.rgba));
+                let corner = |f: fn(glam::Vec3, glam::Vec3) -> glam::Vec3| ch.vertices.iter().map(|v| glam::Vec3::from(v.pos)).reduce(f).unwrap_or_default();
+                let bounds = [corner(glam::Vec3::min), corner(glam::Vec3::max)];
+                bodies.push((k as usize, ch, model, clips, bounds));
+            }
+            if bodies.is_empty() {
+                continue;
+            }
+            // (each its own random numbers, the same each time the arena loads)
+            let mut walker = kumite_game::crowd::Walker::new(p, &json["walk"], &json["scales"], out.len() as u32 + 1);
+            for (k, ch, _, clips, _) in &bodies {
+                walker.frames.extend(clips.iter().map(|(&m, &c)| ((*k, m), ch.clips.get(c).map_or(1, |c| c.frames.max(1) as i32))));
+            }
+            out.push(Person { bodies, walker, hidden: Default::default() });
+        }
+        out
+    }
+
+    /// Stage `stage`'s entry of stages.json, when it has one.
+    fn stage_json(&self, stage: usize) -> Option<serde_json::Value> {
+        let mut json: serde_json::Value = kumite_fs::read(&self.assets.root.join("gamedata/stages.json")).ok().and_then(|b| serde_json::from_slice(&b).ok())?;
+        let list = json["stages"].as_array_mut()?;
+        let k = list.iter().position(|s| s["id"].as_u64() == Some(stage as u64))?;
+        Some(list.swap_remove(k))
+    }
+
+    /// Stage `stage`'s lens flare (stages.json `flare`), when it has one.
+    fn flare(&self, stage: usize) -> Option<Flare> {
+        let f = &self.stage_json(stage)?["flare"];
+        let n = |v: &serde_json::Value| v.as_f64().map(|x| x as f32);
+        let discs = f["discs"].as_array()?.iter().filter_map(|d| Some((d[0].as_u64()? as usize, n(&d[1])?, n(&d[2])?))).collect();
+        Some(Flare { sun: glam::Vec3::new(n(&f["sun"][0])?, n(&f["sun"][1])?, n(&f["sun"][2])?), strength: n(&f["strength"])?, discs })
+    }
+
     /// A menu is open (a screen, a pause, practice's menu, a match's end): the keys move its cursor, not a fighter.
     fn in_menu(&self) -> bool {
         // (a replay playing and the replays' list: their controls are the menu keys)
@@ -1080,7 +1827,18 @@ impl App {
             || self.replays.is_some()
             || self.replay_view.is_some()
             || self.tag.as_ref().is_some_and(|t| t.pause.is_some())
-            || self.fight.as_ref().is_some_and(|f| f.pause.is_some() || f.practice.as_ref().is_some_and(|p| p.open) || matches!(f.bout.phase, Phase::MatchOver { .. }))
+            || self
+                .fight
+                .as_ref()
+                .is_some_and(|f| f.pause.is_some() || f.practice.as_ref().is_some_and(|p| p.open) || f.ttt_practice.as_ref().is_some_and(|p| p.open) || matches!(f.bout.phase, Phase::MatchOver { .. }))
+    }
+
+    /// A pause (the pause menu, practice's menu, Bowl's pause pages): the whole game holds its frame, the arena's
+    /// motion and weather with the fighters.
+    fn game_paused(&self) -> bool {
+        self.tag.as_ref().is_some_and(|t| t.pause.is_some())
+            || self.bowl.as_ref().is_some_and(|b| b.pause.is_some() || b.page.is_some())
+            || self.fight.as_ref().is_some_and(|f| f.pause.is_some() || f.practice.as_ref().is_some_and(|p| p.open) || f.ttt_practice.as_ref().is_some_and(|p| p.open))
     }
 
     /// The soft reset (0x8005101C): START held with SELECT pressed (nothing else held but L1 / R1) leaves a fight,
@@ -1108,6 +1866,7 @@ impl App {
             _ => 1,
         };
         log::info!("soft reset: the main menu");
+        self.ttt_run = None;
         // (a session without a room, `--net-local`: over too)
         self.net = None;
         if let Some(a) = self.audio.as_mut() {
@@ -1155,6 +1914,11 @@ impl App {
         }
     }
 
+    /// Tekken Tag's SELECT (COMMAND CAPTURE): Backspace or the first gamepad's SELECT held.
+    fn select_held(&self) -> bool {
+        self.keys.contains(&KeyCode::Backspace) || self.gamepads.as_ref().and_then(|g| g.held()[0].clone()).is_some_and(|h| h.contains(&controls::PadButton::Select))
+    }
+
     /// The keyboard's pads (KEY CONFIG's layouts): one player alone has both, two players one each.
     fn keyboard_pads(&self, two_players: bool) -> [Pad; 2] {
         self.records.controls.keyboard_pads(two_players, |k| self.keys.contains(&k) || self.tapped.contains(&k))
@@ -1163,10 +1927,11 @@ impl App {
     /// The players' pads: keyboard (VS uses the two-player layouts) merged with their gamepads (players 3 and 4:
     /// gamepads 3 and 4).
     fn pads(&mut self) -> [Pad; 4] {
-        let coop = self.fight.as_ref().is_some_and(|f| f.partner.is_some());
+        let coop = self.fight.as_ref().is_some_and(|f| f.bout.game.fight.partner.is_some());
         // (online: two players at this computer split the keyboard too)
         let two_here = self.room.as_ref().is_some_and(|r| r.mine().len() > 1);
-        let versus = coop || two_here || self.fight.as_ref().and_then(|f| f.setup.as_ref()).is_some_and(|s| s.mode == Mode::Versus);
+        let two_bowl = self.bowl.as_ref().is_some_and(|b| b.scene.bowl.players.len() > 1);
+        let versus = coop || two_here || two_bowl || self.arcade_keys().1 || self.fight.as_ref().and_then(|f| f.setup.as_ref()).is_some_and(|s| s.mode == Mode::Versus);
         let kb = self.keyboard_pads(versus);
         let pads = self.gamepads.as_mut().map_or([None; 4], |g| g.pads4(&self.records.controls));
         std::array::from_fn(|i| {
@@ -1175,8 +1940,107 @@ impl App {
         })
     }
 
+    /// A Tekken Tag fight's arena weather and people as its game runs them, into the scene that draws them.
+    fn mirror_arena(&mut self) {
+        let (Some(f), Some(s)) = (self.fight.as_ref(), self.scene.as_mut()) else { return };
+        let g = &f.bout.game;
+        if g.fight.data.tag_moves {
+            s.weather.clone_from(&g.weather);
+            for (p, w) in s.people.iter_mut().zip(&g.people) {
+                p.walker.clone_from(w);
+            }
+        }
+    }
+
+    /// The fighters' swaying nodes and the arena's step (its clock, weather, objects and people), before the match's
+    /// (`paused`: the arena held); the thunder it started. What a replay's seek runs too.
+    fn step_arena(&mut self, paused: bool) -> Vec<u16> {
+        // (the swaying nodes move each frame, drawn or not: a frame not drawn would hold them)
+        if let Some(fight) = self.fight.as_ref() {
+            let game = fight.cutscene.as_ref().map_or(&fight.bout.game, |c| &c.scene.game);
+            for i in 0..game.bodies.len() {
+                let (mut pose, place) = game.pose(i);
+                fight.sway(i, &mut pose, place);
+            }
+        }
+        if let Some(t) = self.tag.as_ref() {
+            for i in 0..t.game.bodies.len() {
+                let (mut pose, place) = t.game.pose(i);
+                t.sway(i, &mut pose, place);
+            }
+        }
+        // (the fighters and the last frame's landings, for the arena's leaves)
+        let fighters: Vec<glam::Vec3> = match (self.fight.as_ref(), self.tag.as_ref()) {
+            (Some(fight), _) => fight.bout.game.fight.fighters.iter().map(|a| a.root() / kumite_game::UNITS).collect(),
+            (None, Some(t)) => t.game.melee.actors.iter().map(|a| a.root() / kumite_game::UNITS).collect(),
+            _ => vec![],
+        };
+        // (the landings the effects take from the same move effects, `Vfx::step_actors`)
+        let landed = |a: &&kumite_sim::Fighter| a.effects.iter().any(|e| matches!(e, kumite_sim::MoveEffect::GroundImpact | kumite_sim::MoveEffect::LandingImpact));
+        let landings: Vec<glam::Vec3> = match (self.fight.as_ref(), self.tag.as_ref()) {
+            (Some(fight), _) => fight.bout.game.fight.fighters.iter().chain(fight.bout.game.fight.partner.as_deref()).filter(landed).map(|a| a.root() / kumite_game::UNITS).collect(),
+            (None, Some(t)) => t.game.melee.actors.iter().filter(landed).map(|a| a.root() / kumite_game::UNITS).collect(),
+            _ => vec![],
+        };
+        // (and where the arena is drawn: about what the camera frames, `stage_view`)
+        let arena = match (self.fight.as_ref(), self.tag.as_ref()) {
+            (Some(fight), _) => {
+                let g = &fight.bout.game;
+                let shown = |i: usize| g.display.map_or(g.fight.fighters[i].root(), |d| d[i].root);
+                Some((shown(0) + shown(1)) / 2.0)
+            }
+            (None, Some(t)) => Some(t.game.framing_points().iter().sum::<glam::Vec3>() / 2.0),
+            _ => None,
+        };
+        // (and the fight camera, what the arena's objects see by when nothing is drawn between steps)
+        let view = match (self.fight.as_ref(), self.tag.as_ref(), self.ttt_ending.as_ref().and_then(|e| e.scene.as_ref())) {
+            (Some(fight), _, _) => Some(kumite_game::view_camera(&fight.bout.game.camera.view)),
+            (None, Some(t), _) => Some(kumite_game::view_camera(&t.game.camera.view)),
+            (None, None, Some(e)) => Some(e.camera()).map(|(eye, target, fov)| (eye, (target - eye).normalize_or_zero(), fov)),
+            _ => None,
+        };
+        let mut thunder = vec![];
+        if let Some(s) = self.scene.as_mut().filter(|_| !paused) {
+            s.frame += 1;
+            if let Some(mid) = arena {
+                s.arena = glam::Vec3::new(mid.x, 0.0, mid.z) / kumite_game::UNITS;
+            }
+            if let Some((eye, forward, fov)) = view {
+                let look = glam::camera::rh::view::look_at_mat4(eye, eye + forward, glam::Vec3::Y);
+                let proj = glam::camera::rh::proj::directx::perspective(fov, 640.0 / 448.0, 0.05, 400.0) * look;
+                (s.eye, s.view_proj) = (eye - s.arena, proj * glam::Mat4::from_translation(s.arena));
+            }
+            // (a Tekken Tag fight runs its arena's weather and people itself, `hand_arena`: the thunder its last step
+            // started)
+            let game = self.fight.as_ref().map(|f| &f.bout.game).filter(|g| g.fight.data.tag_moves);
+            let own = game.is_none();
+            if let Some(w) = game.and_then(|g| g.weather.as_ref()) {
+                thunder.clone_from(&w.sounds);
+            }
+            if let Some(w) = s.weather.as_mut().filter(|_| own) {
+                w.step();
+                w.flash(s.view_proj);
+                thunder = std::mem::take(&mut w.sounds);
+            }
+            if let Some(m) = s.objects.as_mut() {
+                m.step(s.eye, s.view_proj, &fighters, &landings);
+            }
+            for p in s.people.iter_mut().filter(|_| own) {
+                p.walker.step();
+            }
+        }
+        thunder
+    }
+
     /// One fixed 60 Hz logic step.
     fn step(&mut self) {
+        let thunder = self.step_arena(self.game_paused() || self.ending_hold > 0);
+        // (arena 4's thunder, 0x374D30)
+        if let (Some(audio), Some(sound)) = (self.audio.as_mut(), self.sound.as_ref()) {
+            for s in thunder.into_iter().filter_map(|code| sound.tag_entry(code, 0, 4)) {
+                audio.sfx(&s.file, s.volume, s.speed);
+            }
+        }
         // a save that failed (a full disk, the browser's storage full): the player is told, once each time
         if let Some(why) = save::take_failure() {
             self.debug.say(why);
@@ -1231,11 +2095,46 @@ impl App {
             (None, Some(d)) => format!("recording: {} steps", d.len()),
             (None, None) => "demo: not recording".into(),
         };
+        // Tekken Tag's BGM / SE VOLUME and SPEAKER OUT on OpenKumite's levels
+        if let (Some((bgm, se, mono)), Some(audio)) = (self.roster.ttt.as_deref().and_then(|d| ttt::volumes(d, &ttt::progress())), self.audio.as_mut()) {
+            (audio.music_volume, audio.sfx_volume, audio.mono) = (0.55 * bgm, 0.9 * se, mono);
+            // (paused: the music to half and back over 120 frames, 0x36E0F0)
+            audio.pause_level = (0.5, 120);
+        }
+        // a fight's pause or practice menu: the music quieter (one call a step: the fade goes on after it)
+        let ducked = self.game_paused() && self.bowl.is_none();
+        let fighting = self.fight.is_some() || self.tag.is_some();
+        // Tekken Bowl's game over with nobody among TOP 5 BOWLERS: the music out over 240 frames (0x3F1764)
+        let faded = self.bowl.as_ref().is_some_and(|b| b.top.as_ref().is_some_and(|(_, placed)| placed.iter().all(Option::is_none)));
+        // Tekken 3's match call fades the music out over 180 frames (0x8003E060 -> 0x8006B6C8), YOU LOSE's only where
+        // the fights go on (ctx+0xA: Team Battle, Survival; PS1 t3sim52: not in Arcade nor Time Attack)
+        let called = self.fight.as_ref().is_some_and(|f| {
+            let b = &f.bout;
+            let you_lose = |w: usize| b.cpu[w].is_some() && b.cpu[1 - w].is_none() && f.setup.as_ref().is_none_or(|s| !matches!(s.mode, Mode::TeamBattle | Mode::Survival));
+            b.game.rounds.is_none() && b.decided() && matches!(b.phase, Phase::Result { winner } | Phase::MatchOver { winner } if !winner.is_some_and(you_lose))
+        });
+        let joined = self.fight.as_ref().is_some_and(|f| f.challenger.is_some());
+        if let Some(audio) = self.audio.as_mut() {
+            // Tekken 3's voices keyed off in a pause and out of a fight (0x8004B688)
+            if ducked || !fighting {
+                audio.voices_off(fighting);
+            }
+            let pause = audio.pause_level;
+            if faded || called {
+                audio.pause_level = (0.0, if faded { 240 } else { 180 });
+            }
+            // A NEW CHALLENGER: the music out (Tekken 3: over 30 frames; Tekken Tag: stopped, 0x35B170)
+            if joined {
+                audio.pause_level = (0.0, if self.roster.ttt.is_some() { 1 } else { 30 });
+            }
+            audio.duck(ducked || faded || called || joined);
+            audio.pause_level = pause;
+        }
         // the menus' sounds queued since the last step
         for code in menu::sfx::take() {
             if let (Some(sound), Some(audio)) = (self.sound.as_ref(), self.audio.as_mut()) {
                 if let Some(s) = sound.system(code) {
-                    audio.sfx(&s.file, s.volume);
+                    audio.sfx(&s.file, s.volume, s.speed);
                 }
             }
         }
@@ -1246,19 +2145,36 @@ impl App {
         } else {
             [false; 2]
         };
+        // Tekken 3's command list: each human's held direction repeats, the lists ease (0x80078550)
+        if self.fight.as_ref().is_some_and(|f| f.command_list || f.practice.as_ref().is_some_and(|p| p.commands)) {
+            let p = self.pads();
+            let dir = |p: Pad| [(p.down, Key::Down), (p.up, Key::Up), (p.right, Key::Right), (p.left, Key::Left)].into_iter().find_map(|(on, k)| on.then_some(k));
+            let d = &self.roster.screens["hud"]["commands"];
+            let repeat = [0, 1].map(|k| self.roster.screens["records"]["entry"]["repeat"][k].as_u64().unwrap_or(1) as u32);
+            if let Some(f) = self.fight.as_mut() {
+                for k in 0..2 {
+                    // (Practice: the player's list only)
+                    let human = if f.practice.is_some() { k == 0 } else { f.bout.cpu[k].is_none() };
+                    if f.scrolls[k].step(d, f.bout.game.bodies[k].model_record, dir(p[k]).filter(|_| human), repeat) {
+                        menu::sfx::play(menu::sfx::cursor());
+                    }
+                }
+            }
+        }
+        // Team Battle's select: each side's held direction for the pad's auto-repeat
+        if matches!(self.screen, Some(Screen::Grid(_))) {
+            let p = self.pads();
+            let dir = |p: Pad| [(p.left, Key::Left), (p.right, Key::Right), (p.up, Key::Up), (p.down, Key::Down)].into_iter().find_map(|(on, k)| on.then_some(k));
+            if let Some(Screen::Grid(g)) = &mut self.screen {
+                g.hold([dir(p[0]), dir(p[1])], &self.roster);
+            }
+        }
         if let Some(screen) = &mut self.screen {
             // the continue countdown is spoken: "continue?", the seconds, then the end
             if let (Screen::Continue { countdown, .. }, Some(sound), Some(audio)) = (&*screen, self.sound.as_ref(), self.audio.as_mut()) {
-                use kumite_game::sound::Call;
-                let step = menu::CONTINUE_STEP;
-                let call = match *countdown {
-                    menu::CONTINUE_FRAMES => Some(Call::ContinueStart),
-                    c if c % step == 0 && c > 0 && c < menu::CONTINUE_FRAMES - step => Some(Call::Count(c / step)),
-                    1 => Some(Call::ContinueZero),
-                    _ => None,
-                };
+                let call = menu::continue_call(*countdown);
                 if let Some(s) = call.and_then(|c| sound.call(c)) {
-                    audio.sfx(&s.file, s.volume);
+                    audio.sfx(&s.file, s.volume, s.speed);
                 }
             }
             // the result screens: a tick per row / count, the final line, then the records
@@ -1269,7 +2185,7 @@ impl App {
                     modes::ResultEvent::Banner | modes::ResultEvent::Voice => menu::sfx::play(self.roster.modes.result_sfx.1),
                     modes::ResultEvent::Done => {
                         self.run = None;
-                        self.open_records = true;
+                        self.open_records = Some(records::RESULTS_LOAD);
                     }
                 }
             }
@@ -1299,20 +2215,22 @@ impl App {
                     theater::RollEvent::Sfx(code) => {
                         if let (Some(sound), Some(audio)) = (self.sound.as_ref(), self.audio.as_mut()) {
                             if let Some(f) = sound.file(code, "r301") {
-                                audio.sfx(f, 1.0);
+                                audio.sfx(f, 1.0, 1.0);
                             }
                         }
                     }
                     theater::RollEvent::Music(id) => self.roll_music = Some(id),
                     theater::RollEvent::Done => {
                         self.roll_music = None;
-                        self.open_records = true;
+                        self.open_records = Some(0);
                     }
                 }
             }
-            if self.open_records {
-                self.open_records = false;
+            if let Some(wait) = self.open_records.take() {
                 self.start_records();
+                if let Some(Screen::Records(r)) = self.screen.as_mut() {
+                    r.wait = wait;
+                }
                 return;
             }
             let Some(screen) = &mut self.screen else { return };
@@ -1321,18 +2239,46 @@ impl App {
                 if let Some(code) = sfx {
                     menu::sfx::play(code);
                 }
+                // then the records (result.ovl goes to the ranking, state 16, as the other results do; Tekken Tag's:
+                // its RECORDS, as after its GAME OVER)
                 if done {
-                    *screen = Screen::title();
+                    match self.roster.ttt {
+                        Some(_) => *screen = Screen::Ttt(Box::new(ttt::Front { page: ttt::Page::Records { page: 0, scroll: 0, attract: true }, frame: 0 })),
+                        None => self.open_records = Some(records::RESULTS_LOAD),
+                    }
+                }
+            }
+            // an arcade select: the CPU plays the sides nobody plays on it (a challenger's: neither)
+            if let Screen::Select(s) = &*screen {
+                if s.mode == Mode::Arcade {
+                    self.arcade_cpu = s.sides.map(|x| x.state == menu::SideState::Off);
                 }
             }
             let was_playing = matches!(screen, Screen::Movie(m, _) if m.playing);
             // (the main menu waits while the replays are open over it: no idle return to the title)
-            let outcome = if self.replays.is_some() && matches!(screen, Screen::Menu(_)) { Outcome::None } else { screen.tick(&self.roster, &mut self.seed) };
+            let outcome = if self.replays.is_some() && matches!(screen, Screen::Menu(_) | Screen::Ttt(_)) { Outcome::None } else { screen.tick(&self.roster, &mut self.seed) };
+            // Tekken Tag's select: its 3D characters follow it (their bodies dropped once it is left)
+            match (&*screen, self.roster.ttt.as_deref()) {
+                (Screen::Ttt(f), Some(d)) if matches!(f.page, ttt::Page::Select(_)) => {
+                    if let ttt::Page::Select(s) = &f.page {
+                        self.posers.step(&self.assets, d, &self.roster, s);
+                    }
+                }
+                _ if !self.posers.shown.is_empty() => {
+                    self.posers = Default::default();
+                    self.poser_models.clear();
+                }
+                _ => {}
+            }
             // a movie's soundtrack starts with its pictures (once enough of it has arrived)
             if let (Screen::Movie(m, _), false, Some(audio)) = (&*screen, was_playing, self.audio.as_mut()) {
                 if m.playing {
-                    audio.music(m.audio.as_deref().map(|p| (p, m.looped)));
+                    audio.music(m.audio.as_deref().map(|p| kumite_game::sound::Track::plain(p, m.looped)).as_ref());
                 }
+            }
+            // a lost Force run: GAME OVER, then the ranking after its load (PS1: as after the result)
+            if matches!(screen, Screen::GameOver { frames, records: true } if *frames >= menu::GAME_OVER_FRAMES) {
+                self.open_records = Some(records::RESULTS_LOAD);
             }
             if matches!(screen, Screen::GameOver { .. }) {
                 if let Some(id) = self.continue_player.take() {
@@ -1345,9 +2291,12 @@ impl App {
                 self.vs_record = g.record;
             }
             // CONTINUE? and GAME OVER show over the loser shot, which keeps running; other screens end the fight
-            if matches!(screen, Screen::Continue { .. } | Screen::GameOver { .. }) {
+            if matches!(screen, Screen::Continue { .. } | Screen::GameOver { .. }) || screen.ttt_over_fight() || screen.ttt_over_arena() {
                 if let Some(f) = self.fight.as_mut() {
                     f.bout.step([Pad::default(); 2]);
+                    if matches!(screen, Screen::Continue { .. } | Screen::GameOver { .. }) {
+                        self.hud.step(&f.bout); // (its blinks go on)
+                    }
                 }
             } else if self.fight.is_some() || self.tag.is_some() {
                 self.fight = None;
@@ -1356,21 +2305,27 @@ impl App {
             }
             self.tapped.clear();
             // menu music (traced): none on the title, the main menu and OPTION (record 10 starts no BGM, and its
-            // load stops what played: the attract demo's BGM 0), the select screen BGM 1 (0x80110034)
+            // load stops what played: the attract demo's BGM 0), the select screen BGM 1 (0x80110034; Tekken Tag's
+            // select's, BGM 0: its BGM 1 is the EMBU's)
             if let (Some(audio), Some(sound)) = (self.audio.as_mut(), self.sound.as_ref()) {
+                let select = self.roster.ttt.as_deref().map_or(Some(1), ttt::select_bgm);
                 let id = match screen {
-                    Screen::Select(_) | Screen::Grid(_) | Screen::Tag(_) => Some(1),
+                    Screen::Select(_) | Screen::Grid(_) | Screen::Tag(_) => select,
                     Screen::Results(r) => Some(r.music()),
                     Screen::ForceResults(_) => Some(6),
                     _ => None,
                 };
                 match screen {
                     // a movie's own soundtrack, once (a looping ending's, over and over)
-                    Screen::Movie(m, _) => audio.music(m.audio.as_deref().filter(|_| m.playing).map(|p| (p, m.looped))),
+                    Screen::Movie(m, _) => audio.music(m.audio.as_deref().filter(|_| m.playing).map(|p| kumite_game::sound::Track::plain(p, m.looped)).as_ref()),
                     // the Theater's music player (the menu itself is silent)
                     Screen::Theater(_) => audio.music(self.theater_music.and_then(|(id, col)| sound.music_column(id, col))),
                     // the staff roll's music once it started
                     Screen::StaffRoll(_) => audio.music(self.roll_music.and_then(|id| sound.music(id))),
+                    // Tekken Tag's music player
+                    Screen::Ttt(f) => {
+                        audio.music(f.music(self.roster.ttt.as_deref()).and_then(|id| sound.music(id)));
+                    }
                     // the records: a new record's BGM 2 until its fade; else whatever played goes on
                     Screen::Records(r) => {
                         if r.entry.is_some() || self.records_music.is_some() {
@@ -1388,6 +2343,15 @@ impl App {
             self.step_embu();
             return;
         }
+        if self.ttt_ending.is_some() {
+            self.tapped.clear();
+            self.step_ttt_ending();
+            return;
+        }
+        if self.bowl.is_some() {
+            self.step_bowl();
+            return;
+        }
         if self.fight.as_ref().is_some_and(|f| f.bout.phase == Phase::Interlude) {
             self.tapped.clear();
             self.step_cutscene();
@@ -1403,35 +2367,92 @@ impl App {
         let p1 = if self.script.is_empty() || !fighting { kb1 } else { self.script.remove(0) };
         let p2_script = (!self.p2_script.is_empty() && fighting).then(|| self.p2_script.remove(0));
         self.tapped.clear();
-        let Some(fight) = self.fight.as_mut() else { return };
-        if let Some(audio) = self.audio.as_mut() {
-            audio.duck(fight.pause.is_some());
+        let select = self.select_held();
+        // the arcade cleared, a Team Battle match over: the picture holds while what follows loads
+        if self.ending_hold > 0 {
+            self.ending_hold -= 1;
+            if self.ending_hold == 0 {
+                self.save_replay();
+                self.match_over();
+            }
+            return;
         }
+        let Some(fight) = self.fight.as_mut() else { return };
         if fight.pause.is_some() {
+            return;
+        }
+        // Tekken Tag's practice: its menu pauses the fight
+        if fight.ttt_practice.as_ref().is_some_and(|p| p.open) {
             return;
         }
         // practice: its menu pauses the fight (and opens by itself on the first fighting frame)
         if let Some(p) = fight.practice.as_mut() {
             p.step(fight.bout.phase == Phase::Fight);
-            if let Some(audio) = self.audio.as_mut() {
-                audio.duck(p.open);
-            }
             if p.open {
                 return;
             }
         }
         let mode = fight.setup.as_ref().map(|s| s.mode);
         // P2: the second keyboard player in VS, a script, the debug dummy modes (sandbox / practice), or the CPU
-        let p2_human = mode == Some(Mode::Versus) || (matches!(mode, Some(Mode::TeamBattle | Mode::Ball)) && fight.bout.cpu[1].is_none());
+        let p2_human = mode == Some(Mode::Versus) || (matches!(mode, Some(Mode::TeamBattle | Mode::Ball | Mode::Arcade)) && fight.bout.cpu[1].is_none());
         let mut pads = self.debug.pads(p1, p2_script.or(p2_human.then_some(kb2)));
         if mode == Some(Mode::Practice) {
             fight.bout.game.fight.clock = kumite_sim::ROUND_FRAMES;
         }
-        if matches!(mode, Some(Mode::Arcade | Mode::Watch | Mode::TimeAttack | Mode::Survival | Mode::Force | Mode::ExtraLevels)) && p2_script.is_none() {
+        if matches!(mode, Some(Mode::Watch | Mode::TimeAttack | Mode::Survival | Mode::Force | Mode::ExtraLevels)) && p2_script.is_none() {
             pads[1] = Pad::default(); // the CPU decides
         }
-        if matches!(mode, Some(Mode::TeamBattle | Mode::Ball)) && fight.bout.cpu[1].is_some() && p2_script.is_none() {
+        if matches!(mode, Some(Mode::TeamBattle | Mode::Ball | Mode::Arcade)) && fight.bout.cpu[1].is_some() && p2_script.is_none() {
             pads[1] = Pad::default();
+        }
+        // (arcade: 2P won a challenge, the CPU plays 1P's side)
+        if mode == Some(Mode::Arcade) && fight.bout.cpu[0].is_some() {
+            pads[0] = Pad::default();
+        }
+        // A NEW CHALLENGER (Tekken 3: 0x80050710's sub-states 13-14, 66 frames; Tekken Tag: 0x35A6A0's 14-15, 82):
+        // the fight runs on until it stands still, once past its round call or 16 frames in; then the select
+        if let Some((n, still, side)) = fight.challenger {
+            fight.challenger = Some((n + 1, still || fight.bout.phase != Phase::Call || n >= 16, side));
+            if n + 1 >= if self.roster.ttt.is_some() { 0x52 } else { 0x4A - 8 } {
+                self.challenge();
+                return;
+            }
+            if still {
+                return;
+            }
+        }
+        // Tekken Tag's practice dummy: its TRAINING DUMMY, the second pad (CONTROLLER), or VS CPU's CPU
+        if let (Some(p), Some(d), None) = (fight.ttt_practice.as_ref(), self.roster.ttt.as_deref(), p2_script) {
+            let dummy = p.dummy(d);
+            // (AUTO GUARD and CONTROLLER guard without the input, 0x37AF30's +0x12C; VS CPU's CPU as set_cpu has it)
+            if p.mode != 1 {
+                fight.bout.game.fight.fighters[1].guard_input = matches!(dummy, 5 | 11);
+            }
+            let f = &fight.bout.game.fight;
+            pads[1] = match dummy {
+                _ if p.mode == 1 => Pad::default(),
+                11 => kb2,
+                dummy => ttt::practice_pad(dummy, f, 1),
+            };
+        }
+        // FREESTYLE's COMMAND CAPTURE: SELECT (Backspace, a gamepad's SELECT) with the player's pad; what it plays is
+        // the dummy's pad
+        if let (Some(p), Some(d), None) = (fight.ttt_practice.as_mut(), self.roster.ttt.as_deref(), p2_script) {
+            let f = &fight.bout.game.fight;
+            if let Some(pad) = p.capture_step(d, select, pads[0], f.facing_right(0), f.facing_right(1)) {
+                pads[1] = pad;
+            }
+            // COMBO TRAINING's demo: SELECT; the player stands still while a side plays the combo
+            let play = p.combo_step(d, select, f);
+            if p.demo_on() {
+                pads[0] = Pad::default();
+            }
+            if let Some((k, pad)) = play {
+                pads[k] = pad;
+            }
+            if let Some((k, distance)) = p.put_back(d) {
+                fight.bout.game.put_apart(k, distance);
+            }
         }
         // the practice dummy: its TRAINING DUMMY action, the second pad (CONTROLLER) or the CPU (VS CPU)
         if let (Some(p), None) = (fight.practice.as_ref(), p2_script) {
@@ -1448,7 +2469,7 @@ impl App {
             };
         }
         // Force's co-op partner: the second player's pad (or the P2 script); 3P and 4P theirs
-        if fight.partner.is_some() {
+        if fight.bout.game.fight.partner.is_some() {
             fight.bout.partner_pad = p2_script.unwrap_or(kb2);
         }
         if mode == Some(Mode::Force) {
@@ -1582,6 +2603,17 @@ impl App {
             let (t, c, dx) = self.roster.modes.game_over.clone();
             fight.info.under[0] = hud::Under::GameOver(t, c, dx);
         }
+        // arcade lost: GAME OVER over the CPU's bar from the K.O. that decides it (record 5 0x800B1CA8, ctx+0x12); a
+        // challenger's match: over the loser's (PCSX-Redux)
+        if mode == Some(Mode::Arcade) && fight.bout.decided() {
+            let b = &fight.bout;
+            let lost = (0..2).find(|&k| !self.arcade_cpu[k] && b.wins[k] < b.rounds_to_win);
+            if let Some(k) = lost {
+                let (t, c, dx) = self.roster.modes.game_over.clone();
+                let over = if self.arcade_cpu.contains(&true) { 1 - k } else { k };
+                fight.info.under[over] = hud::Under::GameOver(t, c, dx);
+            }
+        }
         // scripted moves (--play): own set first, then the common set (not online: one computer's fight only)
         while self.net.is_none() && self.play_script.first().is_some_and(|p| p.0 <= self.steps + 1) {
             let (_, player, anim) = self.play_script.remove(0);
@@ -1639,13 +2671,20 @@ impl App {
             self.debug.history_len = self.history.len();
         }
         self.hud.step(&fight.bout);
+        if let (Some(p), Some(d)) = (fight.ttt_practice.as_mut(), self.roster.ttt.as_deref()) {
+            p.hits(&fight.bout.game.fight.hits);
+            p.chain_step(d, ttt::command_body(&fight.bout, 0), fight.bout.game.fight.fighters[0].alias);
+        }
         if let Some(p) = fight.practice.as_mut() {
             // a side acts on its own again (its own moves, not a reaction) once its combo is over
             let neutral = std::array::from_fn(|i| fight.bout.game.fight.fighters[i].current.bank == kumite_sim::data::Bank::Own);
             p.hits(&fight.bout.game.fight.hits, neutral);
         }
         if let Some(v) = self.vfx.as_mut() {
-            v.step(&fight.bout.game);
+            match fight.bout.replay_frame() {
+                Some(r) => v.replay(&fight.bout.game, r),
+                None => v.step(&fight.bout.game),
+            }
         }
         // the pads' vibration: not in a replay or the attract demo (0x800954A4, battle type 6)
         if fight.bout.replay_frame().is_none() && mode != Some(Mode::Watch) {
@@ -1653,13 +2692,49 @@ impl App {
             self.rumble.fight(g, &g.data, &[(&g.fighters[0], 0, 1), (&g.fighters[1], 1, 0)]);
         }
         if let Some(sound) = &self.sound {
-            let mut sounds = fight.step_sounds(sound);
+            // a new round, the K.O. replay and START ending the win pose key the voices off (0x8004B688)
+            let reset = fight.bout.game.recorded_total < fight.heard.logged || matches!(fight.bout.replay_frame(), Some((0, true))) || fight.bout.start_ended;
+            let mut sounds = fight.step_sounds();
+            // WINS after the winner's own call, once the name has played (0x8006F1D4's task)
+            match fight.wins.take() {
+                Some((n, s)) if n > 1 => fight.wins = Some((n - 1, s)),
+                Some((_, s)) => sounds.push(s),
+                None => {}
+            }
             // the announcer: round calls, results, the match winner (YOU WIN if a human won)
             let humans = [fight.bout.cpu[0].is_none(), fight.bout.cpu[1].is_none()];
-            sounds.extend(fight.bout.events.iter().filter_map(|&e| sound.announce(e, humans)));
+            // (Team Battle and Survival call no round, only FIGHT: 0x8003DA8C's battle types 2 and 4 enter at 0x8003DBA0)
+            use kumite_game::bout::Announcement as A;
+            let call = !matches!(mode, Some(Mode::TeamBattle | Mode::Survival));
+            // (Tekken 3's attract demo calls nothing: no 0x80040C00 in it, PCSX-Redux)
+            let demo = mode == Some(Mode::Watch) && self.roster.ttt.is_none();
+            let events = fight.bout.events.iter().filter(|e| !demo && (call || !matches!(e, A::Round(_) | A::RoundNumber(_) | A::FinalRound)));
+            // the match's winner in Team Battle or between two humans: its own call (0x8003E060 -> 0x800757A8), but
+            // YOU WIN for Tiger (selection 34)
+            let own = self.roster.ttt.is_none() && (humans == [true; 2] || mode == Some(Mode::TeamBattle));
+            let call = |w: usize| {
+                let fs = fight.bout.game.sound.as_ref()?;
+                let tiger = fight.setup.as_ref().and_then(|s| s.players.get(w)).is_some_and(|&(i, c)| self.roster.characters.get(i).is_some_and(|ch| ch.id * 4 + c == 34));
+                (!tiger).then(|| sound.winner_voice(fs.banks.get(w)?, *fs.voices.get(w)?)).flatten()
+            };
+            let mut wins = None;
+            sounds.extend(events.filter_map(|&e| match e {
+                A::Wins(w) if own => match call(w) {
+                    Some(name) => {
+                        wins = sound.wins_after(&name);
+                        Some(name)
+                    }
+                    None => sound.announce(e, [true; 2]),
+                },
+                _ => sound.announce(e, humans),
+            }));
+            fight.wins = wins.or(fight.wins.take());
             if let Some(audio) = self.audio.as_mut() {
+                if reset {
+                    audio.voices_off(false);
+                }
                 for s in sounds {
-                    audio.sfx(&s.file, s.volume);
+                    audio.sound(&s);
                 }
             }
         }
@@ -1699,6 +2774,13 @@ impl App {
                 self.replay_ended();
                 return;
             }
+            // (the sides the players play, not the AI's seats: `--ai 1` holds as a player would)
+            let cpu = if fight.setup.as_ref().is_some_and(|s| s.mode == Mode::Arcade) { self.arcade_cpu } else { [false, true] };
+            let hold = load_hold(fight.setup.as_ref(), fight.ladder.len(), fight.bout.phase, cpu);
+            if hold > 0 {
+                self.ending_hold = hold;
+                return;
+            }
             self.save_replay();
             self.match_over();
         }
@@ -1707,11 +2789,12 @@ impl App {
     /// The match just over, saved as a replay (its tape and what made it): a fight, a tag brawl, a Force stage.
     fn save_replay(&mut self) {
         let Some(rec) = self.replay_rec.take() else { return };
-        let name = |c: usize| self.roster.characters.get(c).map_or_else(|| "?".to_string(), |c| c.name.clone());
+        // (a costume's own name: Panda, not "Kuma / Panda")
+        let name = |(c, k): (usize, usize)| self.roster.characters.get(c).and_then(|c| c.costumes.get(k)).map_or_else(|| "?".to_string(), |&m| self.roster.model_name(m));
         let (tape, title, result) = if let Some(t) = self.tag.as_mut() {
             let Some(tape) = t.game.tape.take() else { return };
             let s = t.setup.match_slots();
-            let names: Vec<String> = s.iter().map(|p| name(p.character)).collect();
+            let names: Vec<String> = s.iter().map(|p| name((p.character, p.costume))).collect();
             let title = if t.game.teams == [0, 0, 1, 1] { format!("TAG BRAWL · {} & {} vs {} & {}", names[0], names[1], names[2], names[3]) } else { format!("TAG BRAWL · {}", names.join(", ")) };
             let winner = match t.game.phase {
                 kumite_game::tag::TagPhase::MatchOver { winner } => winner,
@@ -1730,9 +2813,11 @@ impl App {
                 replay::Match::Force { start, .. } => {
                     let number = self.force.as_ref().and_then(|r| r.card().0);
                     let stage = number.map_or_else(|| "FINAL STAGE".to_string(), |n| format!("STAGE {}", n + 1));
-                    (tape, format!("FORCE · {} · {}", name(start.player.0), stage), if winner == Some(0) { "STAGE CLEAR".into() } else { "GAME OVER".into() })
+                    // (a round won on the clock is the clock run out: GAME OVER)
+                    let cleared = winner == Some(0) && self.force.as_ref().and_then(|r| r.stage.as_ref()).is_some_and(|s| force_cleared(s.state, s.tally_done));
+                    (tape, format!("FORCE · {} · {}", name(start.player), stage), if cleared { "STAGE CLEAR".into() } else { "GAME OVER".into() })
                 }
-                replay::Match::Fight { setup, .. } => {
+                replay::Match::Fight { setup, ttt, .. } => {
                     let mode = match setup.mode {
                         Mode::Arcade => "ARCADE",
                         Mode::Versus => "VS",
@@ -1745,11 +2830,22 @@ impl App {
                     };
                     let online = if rec.online { "ONLINE " } else { "" };
                     let score = format!("{}–{}", f.bout.wins[0], f.bout.wins[1]);
-                    let result = winner.map_or_else(|| format!("DRAW {score}"), |w| format!("{} WINS {score}", f.names[w.min(1)]));
-                    (tape, format!("{online}{mode} · {} vs {}", f.names[0], f.names[1]), result)
+                    let names = setup.players.map(name);
+                    let result = winner.map_or_else(|| format!("DRAW {score}"), |w| format!("{} WINS {score}", names[w.min(1)]));
+                    // (a Tekken Tag tag battle: each side's pair)
+                    let bench = ttt.as_ref().and_then(ttt::Run::bench);
+                    let side = |k: usize| bench.map_or_else(|| names[k].clone(), |b| format!("{} & {}", names[k], name(b[k])));
+                    (tape, format!("{online}{mode} · {} vs {}", side(0), side(1)), result)
                 }
-                replay::Match::Tag { .. } => return,
+                replay::Match::Tag { .. } | replay::Match::Bowl { .. } => return,
             }
+        } else if let Some(b) = self.bowl.as_ref() {
+            let names: Vec<String> = b.records.iter().map(|&m| self.roster.model_name(m)).collect();
+            let result = match b.scene.bowl.winner() {
+                Some(w) if names.len() > 1 => format!("{} WINS {}", names.get(w).map_or("?", String::as_str), b.scene.bowl.cards.get(w).map_or(0, |c| c.total())),
+                _ => b.scene.bowl.cards.iter().map(|c| c.total().to_string()).collect::<Vec<_>>().join("–"),
+            };
+            (b.tape.clone(), format!("BOWL · {}", names.join(" vs ")), result)
         } else {
             return;
         };
@@ -1803,8 +2899,11 @@ impl App {
         (self.debug.paused, self.debug.speed, self.debug.free_cam) = (false, 1.0, None);
         self.replay_joins.clear();
         match game {
-            replay::Match::Fight { setup, ladder, .. } => self.load_fight(setup, ladder),
-            replay::Match::Tag { setup, stage } => {
+            replay::Match::Fight { setup, ladder, ttt, .. } => {
+                self.ttt_run = ttt;
+                self.load_fight(setup, ladder);
+            }
+            replay::Match::Tag { setup, stage, .. } => {
                 self.replay_tag_stage = Some(self.tag_stage);
                 self.tag_stage = Some(stage);
                 self.start_tag(setup);
@@ -1818,6 +2917,13 @@ impl App {
                 self.force = Some(forcerun::ForceRun::from_start(data, &start));
                 self.replay_joins = joins;
                 self.load_fight(setup, Vec::new());
+            }
+            replay::Match::Bowl { teams, seed } => {
+                self.seed = seed;
+                if let Err(e) = self.start_bowl(&teams) {
+                    self.replay_next = None;
+                    self.debug.say(format!("Tekken Bowl: {e:#}"));
+                }
             }
         }
     }
@@ -1921,7 +3027,7 @@ impl App {
         let Some(v) = self.replay_view.take() else { return };
         kumite_game::bout::set_counters(v.counters_before);
         (self.debug.paused, self.debug.speed, self.debug.free_cam) = (false, 1.0, None);
-        (self.fight, self.scene, self.tag, self.force) = (None, None, None, None);
+        (self.fight, self.scene, self.tag, self.force, self.ttt_run, self.bowl) = (None, None, None, None, None, None);
         if let Some(stage) = self.replay_tag_stage.take() {
             self.tag_stage = stage;
         }
@@ -1932,7 +3038,7 @@ impl App {
         if let Some(a) = self.audio.as_mut() {
             a.music(None);
         }
-        self.screen = Some(Screen::menu(menu::difficulty()));
+        self.screen = Some(if self.roster.ttt.is_some() { Screen::Ttt(Box::new(ttt::Front::menu_on(&self.roster, ttt::REPLAYS))) } else { Screen::menu(menu::difficulty()) });
         self.replays = Some(replay_view::Browser::new(self.assets.fingerprint(), Some(&v.id)));
     }
 
@@ -2043,11 +3149,13 @@ impl App {
         let Some(room) = self.room.as_mut() else { return };
         let mut events = room.poll();
         // the setup's clock: nobody keeps the others waiting (the host's running out finishes the setup everywhere)
-        let on_setup = matches!(self.screen, Some(Screen::Grid(_) | Screen::Tag(_))) && self.fight.is_none() && self.tag.is_none();
+        let on_setup = matches!(self.screen, Some(Screen::Grid(_) | Screen::Tag(_) | Screen::Ttt(_))) && self.fight.is_none() && self.tag.is_none();
         if !on_setup {
             self.setup_clock = None;
         } else {
-            let left = self.setup_clock.get_or_insert(room::SETUP_SECONDS * 60);
+            // (Tekken Tag: its select's own timer, which it shows)
+            let full = self.roster.ttt.as_deref().and_then(ttt::select_frames).filter(|_| matches!(self.screen, Some(Screen::Ttt(_))));
+            let left = self.setup_clock.get_or_insert(full.unwrap_or(room::SETUP_SECONDS * 60));
             *left = left.saturating_sub(1);
             if *left == 0 && room.host() {
                 self.setup_clock = Some(u32::MAX);
@@ -2079,6 +3187,7 @@ impl App {
                         // the two-player select: player k is side k
                         Some(Screen::Grid(g)) if player < 2 => Some(g.key(player, key, &self.roster)),
                         Some(Screen::Tag(t)) => Some(t.key(player, key, &self.roster)),
+                        Some(Screen::Ttt(f)) if player < 2 => Some(f.key(player, key, &self.roster, &mut self.seed)),
                         _ => None,
                     };
                     match outcome {
@@ -2093,6 +3202,7 @@ impl App {
                             None
                         }
                         Some(Screen::Tag(t)) => Some(t.finish(&self.roster)),
+                        Some(Screen::Ttt(f)) => f.finish(&self.roster),
                         _ => None,
                     };
                     queue.extend(self.host_start(outcome));
@@ -2151,6 +3261,7 @@ impl App {
         self.waiting = None;
         self.fight = None;
         self.tag = None;
+        self.ttt_run = None;
         self.scene = None;
         self.online_mode = None;
         if let Some(a) = self.audio.as_mut() {
@@ -2166,7 +3277,7 @@ impl App {
         if room.host() {
             room.back();
         }
-        let mut rs = room::RoomScreen { note, ..Default::default() };
+        let mut rs = room::RoomScreen { note, modes: room::OnlineMode::list(self.roster.ttt.as_deref()), ..Default::default() };
         rs.update(room);
         self.screen = Some(Screen::Room(Box::new(rs)));
     }
@@ -2200,6 +3311,7 @@ impl App {
         let setup = match outcome {
             Some(Outcome::Fight(f, _)) => room::MatchSetup::Fight(f),
             Some(Outcome::StartTag(t)) => room::MatchSetup::Tag(t),
+            Some(Outcome::TttFight(r)) => room::MatchSetup::Ttt(r),
             _ => return Vec::new(),
         };
         let mut out = Vec::new();
@@ -2248,12 +3360,22 @@ impl App {
                 }
                 self.load_fight(setup, Vec::new());
             }
+            // (Tekken Tag's VS BATTLE: its run's pairs and rules, as a run's fight loads)
+            room::MatchSetup::Ttt(run) => {
+                if let Some(d) = self.roster.ttt.clone() {
+                    let setup = run.setup(&d);
+                    // (TEKKEN BALL: both sides played, 2 ON 2's partners the CPU's)
+                    self.ball_cpu = [false; 2];
+                    self.ttt_run = Some(*run);
+                    self.load_fight(setup, Vec::new());
+                }
+            }
             room::MatchSetup::Tag(mut setup) => {
                 for s in &mut setup.slots {
                     s.player = here(s.player);
                 }
                 if setup.mode == tagrun::TagMode::Force {
-                    self.start_room_force(&setup);
+                    self.start_force_setup(&setup);
                 } else {
                     self.start_tag(setup);
                 }
@@ -2263,20 +3385,20 @@ impl App {
         self.open_room_session();
     }
 
-    /// Online: a Force run for the room's players: 1P's fighter plays the player, 2P's the partner, 3P's and
-    /// 4P's beside them (all from the first stage).
-    fn start_room_force(&mut self, setup: &tagrun::TagSetup) {
-        let players = self.room.as_ref().map_or(1, |r| r.players());
+    /// A Force run from TAG BRAWL's setup in its Force mode (online's, or offline once 3P or 4P joined): 1P's
+    /// fighter plays the player, 2P's the partner, 3P's and 4P's beside them (all from the first stage); a player in
+    /// no slot stays out.
+    fn start_force_setup(&mut self, setup: &tagrun::TagSetup) {
         let pick = |p: usize| setup.slots.iter().find(|s| s.player == Some(p)).map(|s| (s.character, s.costume));
         let p1 = pick(0).unwrap_or((setup.slots[0].character, setup.slots[0].costume));
-        self.new_force_run(p1, 1);
+        self.new_force_run(p1, setup.difficulty);
         let costume_num = |p: (usize, usize)| {
             let c = &self.roster.characters[p.0];
             let model = c.costumes[p.1.min(c.costumes.len() - 1)];
             self.roster.costume_of.get(&model).copied().unwrap_or(0)
         };
-        let partner = (players > 1).then(|| pick(1)).flatten();
-        let more: [Option<(usize, usize, usize)>; 2] = std::array::from_fn(|j| (players > 2 + j).then(|| pick(2 + j)).flatten().map(|p| (p.0, p.1, costume_num(p))));
+        let partner = pick(1);
+        let more: [Option<(usize, usize, usize)>; 2] = std::array::from_fn(|j| pick(2 + j).map(|p| (p.0, p.1, costume_num(p))));
         if let Some(run) = self.force.as_mut() {
             run.partner = partner;
             run.more_players = more;
@@ -2298,7 +3420,13 @@ impl App {
         let Some(room) = self.room.as_mut() else { return };
         let me = room.seat();
         let players: Vec<Option<netplay::NetAddr>> = (0..room.players()).map(|p| room.owner(p).filter(|&s| Some(s) != me).map(|s| netplay::NetAddr::Seat(s as u8))).collect();
-        match netplay::NetPlay::p2p(netlink::LinkSocket::open(room.link.clone(), room.matches), &players) {
+        let socket = netlink::LinkSocket::open(room.link.clone(), room.matches);
+        #[cfg(not(target_arch = "wasm32"))]
+        let session =
+            if self.net_bad == Default::default() { netplay::NetPlay::p2p(socket, &players) } else { netplay::NetPlay::p2p(netplay::LossySocket::new(socket, self.net_bad, room.matches), &players) };
+        #[cfg(target_arch = "wasm32")]
+        let session = netplay::NetPlay::p2p(socket, &players);
+        match session {
             Ok(n) => self.net = Some(n),
             // (no session: the match would run alone here, unchecked; the room is left, saying why)
             // (the host: back to the room, the guests called back; a guest: out of the room, the others told)
@@ -2323,6 +3451,7 @@ impl App {
         self.waiting = None;
         self.fight = None;
         self.tag = None;
+        self.ttt_run = None;
         self.scene = None;
         self.online_mode = None;
         if let Some(a) = self.audio.as_mut() {
@@ -2438,6 +3567,7 @@ impl App {
             let setup = self.fight.as_ref().and_then(|f| f.setup.clone());
             self.fight = None;
             self.scene = None;
+            self.ttt_run = None;
             match (self.online_mode, setup) {
                 // BALL 2 ON 2: its four-slot setup again, the same seats
                 (Some(room::OnlineMode::Ball2), Some(s)) => self.screen = Some(Screen::Tag(Box::new(tagrun::TagSelect::ball_again(&self.roster, &s)))),
@@ -2464,8 +3594,47 @@ impl App {
             self.fight = Some(fight); // sandbox: keep going
             return;
         };
+        // Tekken Tag's front end: its run decides (the next fight, CONTINUE?, the results); the unlocks are saved
+        if let (Some(run), Some(d)) = (self.ttt_run.take(), self.roster.ttt.clone()) {
+            let f = &fight.bout.game.fight;
+            let (health, max) = (f.fighters.each_ref().map(|x| x.health), f.fighters.each_ref().map(|x| x.max_health));
+            // (a tag battle's members in their run order, the fighting one's health its fighter's)
+            let tag = f.teams.as_deref().map(|t| {
+                std::array::from_fn(|k| {
+                    std::array::from_fn(|m| {
+                        let x = &t[k].members[m];
+                        (if m == t[k].active { f.fighters[k].health } else { x.health }, x.cap, x.max_health)
+                    })
+                })
+            });
+            let mut progress = ttt::progress();
+            let next = run.after(&d, &self.roster, &mut progress, winner, health, max, tag, self.hud.run_frames(), &mut self.seed);
+            ttt::set_progress(progress.clone());
+            self.records.ttt = progress;
+            self.records.save();
+            // (CONTINUE? over the fight's scene and HUD, which keep running)
+            let over_fight = matches!(next, ttt::Next::Screen(ttt::Page::Continue { .. } | ttt::Page::NameEntry { .. } | ttt::Page::SurvivalResults { .. }));
+            if over_fight {
+                self.fight = Some(fight);
+            } else {
+                self.scene = None;
+            }
+            match next {
+                ttt::Next::Fight(r) => self.outcome(Outcome::TttFight(r)),
+                ttt::Next::Screen(page) => self.screen = Some(Screen::Ttt(Box::new(ttt::Front { page, frame: 0 }))),
+                ttt::Next::Ending(e, costume, page) => self.start_ttt_ending(e, costume, true, page),
+            }
+            return;
+        }
         // a lost arcade match keeps its scene: CONTINUE? shows over the loser shot
-        let continues = matches!(setup.mode, Mode::Arcade | Mode::TimeAttack) && winner != Some(0);
+        // (arcade: the side its player plays; a challenger's match: None)
+        let human = match self.arcade_cpu {
+            [false, true] => Some(0),
+            [true, false] => Some(1),
+            _ => None,
+        }
+        .filter(|_| setup.mode == Mode::Arcade);
+        let continues = (setup.mode == Mode::TimeAttack && winner != Some(0)) || human.is_some_and(|h| winner != Some(h));
         if !continues {
             self.scene = None;
         }
@@ -2510,15 +3679,40 @@ impl App {
             }
             return;
         }
+        let h = human.unwrap_or(0);
+        // the run's next fight: its player on its side against the ladder's (the CPU yields in a mirror match)
+        let ladder_fight = |roster: &Roster, h: usize, level: usize| {
+            let mut next = menu::arcade_setup(roster, setup.players[h], setup.difficulty, &fight.ladder, level);
+            menu::distinct_models(roster, &mut next);
+            if h == 1 {
+                next.players.swap(0, 1);
+            }
+            next
+        };
         match setup.mode {
-            Mode::Arcade if winner == Some(0) && setup.level + 1 >= fight.ladder.len() => {
+            // a challenger's match (0x800B134C, two players): the loser drops out, the winner goes on with the
+            // run's fight
+            Mode::Arcade if human.is_none() => {
+                self.records.two_player(ids, winner);
+                self.records.save();
+                if let Some(w) = winner {
+                    self.arcade_cpu[1 - w] = true;
+                }
+                log::info!("arcade: a challenger's match won by {winner:?}");
+                let next = match winner {
+                    Some(w) => ladder_fight(&self.roster, w, setup.level),
+                    None => setup,
+                };
+                self.start_fight(next, fight.ladder);
+            }
+            Mode::Arcade if winner == Some(h) && setup.level + 1 >= fight.ladder.len() => {
                 self.continue_player = None;
-                self.records.played(ids[0]);
+                self.records.played(ids[h]);
                 self.records.save();
                 // the champion's ending movie, then the ending screen
                 // the ending flags (0x800B1E88), then the champion's ending movie (0x800FEFD4) and the staff roll
-                let id = fight.characters[0];
-                let costume = self.roster.costume_of.get(&fight.bout.game.bodies[0].model_record).copied().unwrap_or(0);
+                let id = fight.characters[h];
+                let costume = self.roster.costume_of.get(&fight.bout.game.bodies[h].model_record).copied().unwrap_or(0);
                 self.screen = Some(match self.roster.theater.clone() {
                     Some(t) => {
                         t.clear(id, costume, &mut self.records.endings, &mut self.records.alternate);
@@ -2531,19 +3725,22 @@ impl App {
                             .and_then(|p| t.params(p))
                             .and_then(|p| movie::Movie::with(&self.assets.root, &p).map_err(|e| log::warn!("ending movie: {e:#}")).ok());
                         match m {
-                            Some(m) => Screen::Movie(Box::new(m), menu::AfterMovie::Credits),
+                            Some(mut m) => {
+                                m.wait = menu::ENDING_BLACK;
+                                Screen::Movie(Box::new(m), menu::AfterMovie::Credits)
+                            }
                             None => Screen::StaffRoll(Box::new(theater::StaffRoll::new(t))),
                         }
                     }
                     None => Screen::title(),
                 });
             }
-            Mode::Arcade if winner == Some(0) => {
-                let next = menu::arcade_setup(&self.roster, setup.players[0], setup.difficulty, &fight.ladder, setup.level + 1);
+            Mode::Arcade if winner == Some(h) => {
+                let next = ladder_fight(&self.roster, h, setup.level + 1);
                 self.start_fight(next, fight.ladder);
             }
             Mode::Arcade => {
-                self.continue_player = Some(ids[0]);
+                self.continue_player = Some(ids[h]);
                 // the loser shot keeps running under CONTINUE?
                 self.screen = Some(Screen::Continue { setup, ladder: fight.ladder.clone(), countdown: menu::CONTINUE_FRAMES });
                 self.fight = Some(fight);
@@ -2588,6 +3785,20 @@ impl App {
         }
     }
 
+    /// A NEW CHALLENGER's text over: the select, where the challenger picks and the run's player keeps its fighter
+    /// (Tekken 3: sub-state 0, 0x800AE484 kept; Tekken Tag: 0x35B254's sub-state 0).
+    fn challenge(&mut self) {
+        let Some(fight) = self.fight.take() else { return };
+        self.scene = None;
+        let side = fight.challenger.map_or(1, |c| c.2);
+        if let (Some(run), Some(d)) = (self.ttt_run.take(), self.roster.ttt.clone()) {
+            self.screen = Some(Screen::Ttt(Box::new(ttt::Front { page: run.challenger(&d, side, &mut self.seed), frame: 0 })));
+            return;
+        }
+        let Some(setup) = fight.setup else { return };
+        self.screen = Some(Screen::Select(Box::new(menu::Select::challenger(&self.roster, &setup, fight.ladder, side, self.seed))));
+    }
+
     /// The boss-change scene: started when the bout stops for it, one frame per step, then the swap.
     fn step_cutscene(&mut self) {
         if self.fight.as_ref().is_some_and(|f| f.cutscene.is_none()) {
@@ -2619,8 +3830,9 @@ impl App {
         let data = self.boss_change.clone().context("no scenes.json")?;
         let f = self.fight.as_ref().context("no fight")?;
         let human = (0..2).find(|&i| f.bout.cpu[i].is_none()).unwrap_or(0);
-        // the second-to-last stage's opponents always wear costume 0 here (the arcade ladder's)
-        let body = data.body_model(f.characters[human], 0).context("no body model")?;
+        // in the second-to-last stage's boss's costume: 1 when the player's isn't 0 (PS1, t3sim47: Heihachi's suit)
+        let costume = f.setup.as_ref().and_then(|s| s.players.get(human)).map_or(0, |p| usize::from(p.1 != 0));
+        let body = data.body_model(f.characters[human], costume).context("no body model")?;
         let mut models = [0; 2];
         models[human] = body;
         models[1 - human] = f.bout.game.bodies[1 - human].model_record;
@@ -2734,6 +3946,7 @@ impl App {
         self.debug.say(format!("arcade stage {} against {opponent}", level + 1));
         self.fight = None;
         self.scene = None;
+        self.arcade_cpu = [false, true];
         self.start_fight(setup, ladder);
     }
 
@@ -2776,9 +3989,41 @@ impl App {
         let Some(data) = self.force_data.clone() else { return };
         let c = &self.roster.characters[player.0];
         let model = c.costumes[player.1.min(c.costumes.len() - 1)];
-        let selection = c.id * 4 + self.roster.costume_of.get(&model).copied().unwrap_or(0);
+        // (Tekken Tag's selections: body x 8 + costume, as the slice's boss routes are)
+        let stride = if self.roster.ttt.is_some() { 8 } else { 4 };
+        let selection = c.id * stride + self.roster.costume_of.get(&model).copied().unwrap_or(0);
         let drb = false;
-        self.force = Some(forcerun::ForceRun::new(data, player, selection, c.id, difficulty, self.records.force_keys, self.records.force_hiscore, drb));
+        let (keys, hiscore) = self.force_best();
+        self.force = Some(forcerun::ForceRun::new(data, player, selection, c.id, difficulty, keys, hiscore, drb));
+    }
+
+    /// Tekken Force's keys and hi-score: Tekken 3's records', or under Tekken Tag its save's (apart).
+    fn force_best(&self) -> (u32, u32) {
+        match self.roster.ttt {
+            Some(_) => {
+                let p = ttt::progress();
+                (p.force_keys, p.force_hiscore)
+            }
+            None => (self.records.force_keys, self.records.force_hiscore),
+        }
+    }
+
+    /// A Force run's keys and score kept (the best of them), saved; and (Tekken 3) its character played. The
+    /// hi-score now.
+    fn keep_force(&mut self, keys: u32, score: u32, played: Option<usize>) -> u32 {
+        let (k, h) = self.force_best();
+        let (keys, hiscore) = (k.max(keys), h.max(score));
+        if self.roster.ttt.is_some() {
+            ttt::set_progress(ttt::Progress { force_keys: keys, force_hiscore: hiscore, ..ttt::progress() });
+            self.records.ttt = ttt::progress();
+        } else {
+            (self.records.force_keys, self.records.force_hiscore) = (keys, hiscore);
+            if let Some(c) = played {
+                self.records.played(c);
+            }
+        }
+        self.records.save();
+        hiscore
     }
 
     /// `--mode`: start a mode straight away, past its menus (debugging; see `launch.rs`).
@@ -2792,6 +4037,7 @@ impl App {
             a.music(None);
         }
         (self.fight, self.tag, self.force, self.run, self.scene, self.embu, self.screen) = (None, None, None, None, None, None, None);
+        self.bowl = None;
         // the AI's seats (`random`: a style from the game's seed, as the menus draw)
         for k in 0..4 {
             self.ai_seats[k] = spec.ai[k].then(|| {
@@ -2804,7 +4050,7 @@ impl App {
             });
         }
         // VS `--p2-cpu`: 2P the game's CPU, an AI seat like the others (so its replay has it)
-        if spec.mode == L::Versus && spec.p2_cpu && self.ai_seats[1].is_none() {
+        if matches!(spec.mode, L::Versus | L::TttVersus) && spec.p2_cpu && self.ai_seats[1].is_none() {
             self.ai_seats[1] = Some(replay::AiSeat { style: kumite_sim::ai::Style::Classic, difficulty: spec.difficulty, level: 5 });
         }
         log::info!("--ai: {:?}", self.ai_seats);
@@ -2822,8 +4068,8 @@ impl App {
             L::Arcade => {
                 let mut ladder = menu::arcade_ladder(roster, id(p1), &mut self.seed);
                 let level = spec.level.min(ladder.len().saturating_sub(1));
-                if spec.given[1] {
-                    ladder[level] = id(p2);
+                if let (true, Some(l)) = (spec.given[1], ladder.get_mut(level)) {
+                    *l = id(p2);
                 }
                 let mut setup = menu::arcade_setup(roster, p1, spec.difficulty, &ladder, level);
                 if spec.given[1] {
@@ -2832,6 +4078,7 @@ impl App {
                 if let Some(s) = spec.stage {
                     setup.stage = s;
                 }
+                self.arcade_cpu = [false, true];
                 self.load_fight(setup, ladder);
             }
             L::Versus | L::Practice | L::Ball => {
@@ -2914,6 +4161,10 @@ impl App {
                 if spec.force_coop {
                     let n = self.roster.characters[p1.0].costumes.len().max(1);
                     run.partner = Some(if spec.given[1] { p2 } else { (p1.0, (p1.1 + 1) % n) });
+                    // (--fighters' third and fourth: 3P and 4P)
+                    for j in 0..2 {
+                        run.more_players[j] = spec.given[2 + j].then_some((spec.players[2 + j].0, spec.players[2 + j].1, 0));
+                    }
                 }
                 let setup = FightSetup {
                     mode: Mode::Force,
@@ -2967,12 +4218,29 @@ impl App {
                 self.start_tag(setup);
                 self.tag_stage = None;
             }
+            L::TttVersus | L::TttArcade => {
+                // Tekken Tag's VS as its select starts it: --fighters' four a tag battle (A & C vs B & D), else 1 ON 1;
+                // its ARCADE: --player and --opponent the pair
+                let Some(d) = roster.ttt.clone() else {
+                    log::error!("--mode ttt-vs / ttt-arcade: not Tekken Tag's game data");
+                    return;
+                };
+                let tag = spec.given[2] && spec.given[3];
+                let (mode, teams) = match spec.mode {
+                    L::TttArcade => (ttt::ARCADE, [vec![p1, p2], vec![]]),
+                    _ if tag => (ttt::VS, [vec![p1, p3], vec![p2, p4]]),
+                    _ => (ttt::ONE_VS, [vec![p1], vec![p2]]),
+                };
+                let mut run = ttt::Run::new(&d, roster, &ttt::progress(), mode, teams, &mut self.seed);
+                run.stage = spec.stage.unwrap_or(run.stage);
+                self.outcome(Outcome::TttFight(Box::new(run)));
+            }
         }
     }
 
     fn outcome(&mut self, o: Outcome) {
         match o {
-            Outcome::None | Outcome::Quit | Outcome::Exit => {}
+            Outcome::None | Outcome::Quit | Outcome::Exit | Outcome::TagBrawl | Outcome::TttOnline => {}
             // online: both picked on the VS select; player 1 decides the match and sends it
             // online: the host's select decides (its match goes to every computer); the others wait for it
             Outcome::Fight(setup, _) if self.room.is_some() => {
@@ -2989,7 +4257,35 @@ impl App {
                 }
                 self.room_events(out);
             }
+            Outcome::TttFight(run) if self.room.is_some() => {
+                let mut out = Vec::new();
+                if let Some(room) = self.room.as_mut().filter(|r| r.host() && self.fight.is_none() && self.net.is_none()) {
+                    room.start(room::MatchSetup::Ttt(run), &self.roster, &mut out);
+                }
+                self.room_events(out);
+            }
             Outcome::Fight(setup, ladder) => self.start_fight(setup, ladder),
+            Outcome::TttFight(run) if run.mode == ttt::BOWL => {
+                if let Err(e) = self.start_bowl(&run.teams) {
+                    self.load_failed("Tekken Bowl", &e);
+                }
+            }
+            Outcome::TttFight(run) => {
+                // (Tekken Tag's front end runs only with its data)
+                let Some(d) = self.roster.ttt.clone() else { return };
+                let setup = run.setup(&d);
+                self.ttt_run = Some(*run);
+                self.start_fight(setup, Vec::new());
+            }
+            Outcome::TttEnding(e, costume, cursor) => self.start_ttt_ending(e, costume, false, ttt::Page::Theater { cursor }),
+            Outcome::TttMovie(file, back) => self.start_ttt_movie(file, menu::AfterMovie::Ttt(back)),
+            Outcome::TttRoll(back) => self.start_ttt_roll(*back),
+            Outcome::TttEmbu(cast, cursor) => self.start_ttt_embu(cast, ttt::Page::Theater { cursor }),
+            Outcome::TttSaved => {
+                self.records.ttt = ttt::progress();
+                self.records.save();
+            }
+            Outcome::StartTag(setup) if setup.mode == tagrun::TagMode::Force => self.start_force_setup(&setup),
             Outcome::StartTag(setup) => self.start_tag(setup),
             Outcome::StartOnline(setup) => self.start_online(*setup),
             Outcome::CancelOnline => {
@@ -2998,8 +4294,12 @@ impl App {
                     r.leave();
                 }
             }
-            Outcome::StartForce(player, difficulty) => {
+            Outcome::StartForce(player, difficulty, partner) => {
                 self.new_force_run(player, difficulty);
+                // (co-op: 2P's pick)
+                if let Some(run) = self.force.as_mut() {
+                    run.partner = partner;
+                }
                 self.start_force_stage();
             }
             Outcome::Run(run) => {
@@ -3141,7 +4441,7 @@ impl App {
             let mut models: [HashMap<usize, SkinnedModel>; 2] = Default::default();
             for slot in &mut models {
                 for (&m, ch) in &scene.characters {
-                    slot.insert(m, skinned_character(&r, ch, m));
+                    slot.insert(m, skinned_character(&r, ch, kumite_game::embu::record(m)));
                 }
             }
             if let Some(v) = self.vfx.as_mut() {
@@ -3180,7 +4480,7 @@ impl App {
                     }
                 }
                 kumite_game::embu::EmbuEvent::Effect { op, pos, model } => {
-                    let record = |m: usize| 71 + 4 * m;
+                    let record = kumite_game::embu::record;
                     let other = models.iter().copied().find(|&m| m != model).unwrap_or(model);
                     if let Some(v) = self.vfx.as_mut() {
                         v.effect_at(op, pos, record(model), record(other), eye);
@@ -3196,6 +4496,358 @@ impl App {
             self.scene = None;
             self.screen = Some(Screen::Title { frame: menu::WHITE_HOLD, difficulty: menu::difficulty() });
         }
+    }
+
+    /// Tekken Tag's movie `file` (video/NN.avi), then `after`; where it does not load, the front end stays.
+    fn start_ttt_movie(&mut self, file: usize, after: menu::AfterMovie) {
+        match movie::Movie::load(&self.assets.root, file) {
+            Ok(m) => {
+                self.theater_music = None;
+                self.screen = Some(Screen::Movie(Box::new(m), after));
+            }
+            Err(e) => log::warn!("movie {file}: {e:#}"),
+        }
+    }
+
+    /// Tekken Tag's staff roll alone (BGM 6), then the page `back`.
+    fn start_ttt_roll(&mut self, back: ttt::Page) {
+        let Some(data) = self.roster.ttt.as_ref().and_then(|d| d.endings.clone()) else { return };
+        if let (Some(audio), Some(sound)) = (self.audio.as_mut(), self.sound.as_ref()) {
+            audio.music(sound.music(data.raw["staff_roll"]["bgm"].as_u64().unwrap_or(6) as usize));
+        }
+        (self.screen, self.fight) = (None, None);
+        self.ttt_ending = Some(EndingRun { scene: None, models: Vec::new(), roll: Some(0), skip: false, back, marks: Vec::new(), props: Vec::new() });
+    }
+
+    /// Tekken Tag's ending `e`, the player's costume `costume` (0x3AA8A8): its arena and cast on its camera path; an
+    /// arcade clear `roll`s the staff first (BGM 6), Theater plays BGM 7; then the page `back`. Unknown's is a movie
+    /// (then the staff roll, from an arcade clear).
+    fn start_ttt_ending(&mut self, e: usize, costume: usize, roll: bool, back: ttt::Page) {
+        let Some(data) = self.roster.ttt.as_ref().and_then(|d| d.endings.clone()) else {
+            self.screen = Some(Screen::Ttt(Box::new(ttt::Front { page: back, frame: 0 })));
+            return;
+        };
+        let movie = data.raw["playback"]["unknown"].as_u64() == Some(e as u64);
+        if let (true, Some(file)) = (movie, data.raw["playback"]["unknown_movie"].as_u64()) {
+            let after = if roll { menu::AfterMovie::TttRoll(Box::new(back.clone())) } else { menu::AfterMovie::Ttt(Box::new(back.clone())) };
+            self.start_ttt_movie(file as usize, after);
+            if matches!(self.screen, Some(Screen::Movie(..))) {
+                return;
+            }
+        }
+        let shown = if movie { None } else { self.ttt_scene(kumite_game::ending::EndingScene::new(&self.assets, &data, e, costume)) };
+        let props = shown.as_ref().map(|(s, _)| self.scene_props(s)).unwrap_or_default();
+        // (Unknown's movie not there: the staff roll alone)
+        if shown.is_none() && !roll {
+            self.screen = Some(Screen::Ttt(Box::new(ttt::Front { page: back, frame: 0 })));
+            return;
+        }
+        let bgm = if roll { data.raw["staff_roll"]["bgm"].as_u64().unwrap_or(6) } else { data.raw["playback"]["ending_bgm"].as_u64().unwrap_or(7) };
+        if let (Some(audio), Some(sound)) = (self.audio.as_mut(), self.sound.as_ref()) {
+            audio.music(sound.music(bgm as usize));
+        }
+        let (scene, models) = shown.map_or((None, Vec::new()), |(s, m)| (Some(s), m));
+        (self.screen, self.fight) = (None, None);
+        self.ttt_ending = Some(EndingRun { scene, models, roll: roll.then_some(0), skip: false, back, marks: Vec::new(), props });
+    }
+
+    /// A Tekken Tag scene (an ending, the EMBU) on its arena, with its cast's GPU models; None (and a log line) where it
+    /// does not load.
+    fn ttt_scene(&mut self, s: Result<kumite_game::ending::EndingScene>) -> Option<(kumite_game::ending::EndingScene, Vec<SkinnedModel>)> {
+        let s = s.map_err(|e| log::warn!("the scene: {e:#}")).ok()?;
+        let r = self.renderer.take()?;
+        let mut stage = self.stage_scene(&r, s.arena);
+        stage.models.clear();
+        if let (None, Some(w)) = (s.ending, stage.weather.as_mut()) {
+            w.without_lightning();
+        }
+        // (the people the scene shows instead of the arena's, 0x3D85D8)
+        stage.people = s.people.as_ref().map_or_else(Vec::new, |p| self.people(&r, s.arena, Some(p)));
+        let models = s.characters.iter().zip(&s.records).map(|(c, &record)| skinned_character(&r, c, record)).collect();
+        (self.scene, self.renderer) = (Some(stage), Some(r));
+        let mut vfx = kumite_game::vfx::Vfx::new(&self.assets);
+        vfx.set_stage(s.arena);
+        self.vfx = Some(vfx);
+        Some((s, models))
+    }
+
+    /// The props a scene holds (op 25), their meshes joined to the stage's (each its texture); a missing one (an older
+    /// pack) is left out.
+    fn scene_props(&mut self, s: &kumite_game::ending::EndingScene) -> Vec<(usize, Vec<(usize, Vec<StaticVertex>)>)> {
+        let (Some(r), Some(stage)) = (self.renderer.as_ref(), self.scene.as_mut()) else { return Vec::new() };
+        let mut out = Vec::new();
+        for (k, file) in s.prop_files() {
+            let Ok(st) = kumite_assets::Stage::load(&self.assets.root.join(&file)).map_err(|e| log::warn!("{file}: {e:#}")) else { continue };
+            let tex: Vec<_> = st.textures.iter().map(|t| r.texture(t.width, t.height, &t.rgba)).collect();
+            let meshes = st.sky.iter().filter_map(|m| {
+                let v: Vec<StaticVertex> = m.vertices.iter().map(|v| StaticVertex { pos: v.pos, uv: v.uv, color: v.color, cell: v.cell, normal: v.normal }).collect();
+                stage.sky.push(r.sorted_mesh(&v, &m.indices, tex.get(m.texture)?.clone()).blended(m.blend));
+                Some((stage.sky.len() - 1, v))
+            });
+            out.push((k, meshes.collect()));
+        }
+        out
+    }
+
+    /// Tekken Tag's EMBU with cast `cast` (Theater's EMBU, 0x3A97B0), then the page `back`.
+    fn start_ttt_embu(&mut self, cast: usize, back: ttt::Page) {
+        let Some(data) = self.roster.ttt.as_ref().and_then(|d| d.endings.clone()) else { return };
+        if let Some((s, models)) = self.ttt_scene(kumite_game::ending::EndingScene::embu(&self.assets, &data, cast)) {
+            if let Some(a) = self.audio.as_mut() {
+                a.music(None);
+            }
+            (self.screen, self.fight) = (None, None);
+            self.ttt_ending = Some(EndingRun { scene: Some(s), models, roll: None, skip: false, back, marks: Vec::new(), props: Vec::new() });
+        }
+    }
+
+    /// One frame of Tekken Tag's ending: the staff roll alone for its first 77 s (START skips it), then the scene under
+    /// it (START ends it), then the roll to its end (START); then its page.
+    fn step_ttt_ending(&mut self) {
+        let Some(data) = self.roster.ttt.as_ref().and_then(|d| d.endings.clone()) else { return };
+        let Some(run) = self.ttt_ending.as_mut() else { return };
+        let alone = data.raw["staff_roll"]["frames"].as_u64().unwrap_or(4620) as u32;
+        let skip = std::mem::take(&mut run.skip);
+        let over = match (run.roll, run.scene.as_mut()) {
+            // START: the music jumps to BGM 7 (the same stream further on, 0x3AA8A8)
+            (Some(f), Some(_)) if f < alone && skip => {
+                run.roll = None;
+                if let (Some(audio), Some(sound)) = (self.audio.as_mut(), self.sound.as_ref()) {
+                    audio.music(sound.music(data.raw["playback"]["ending_bgm"].as_u64().unwrap_or(7) as usize));
+                }
+                false
+            }
+            (Some(f), _) if f < alone && !skip => {
+                run.roll = Some(f + 1);
+                false
+            }
+            (_, Some(s)) if !s.done && !skip => {
+                s.step();
+                if let Some(v) = self.vfx.as_mut() {
+                    v.tick();
+                    for b in &s.bursts {
+                        match b.kind {
+                            4 => v.effect_at(6, b.pos, b.model, 0, glam::Vec3::ZERO),
+                            _ => v.burst_at(b.kind, b.pos, b.dir, b.high, b.spin),
+                        }
+                    }
+                    // op 16's beams at their full width (0x378600 in a scene); on their first frame the start alone
+                    for k in 0..2 {
+                        match s.beams.iter().find(|b| b.0 == k) {
+                            Some(&(_, model, kind, line, eyes)) => {
+                                let (p, q) = line.unwrap_or((eyes, eyes));
+                                v.laser(8 + k, model, p, q, eyes, 1.0, kind != 1);
+                            }
+                            None => v.laser_off(8 + k),
+                        }
+                    }
+                }
+                // (the EMBU starts its music from its script)
+                if let (Some(bgm), Some(audio), Some(sound)) = (s.music.take(), self.audio.as_mut(), self.sound.as_ref()) {
+                    audio.music(sound.music(bgm));
+                }
+                run.roll = run.roll.map(|f| f + 1);
+                false
+            }
+            (Some(f), _) if f < ttt::roll_frames(&data) && !skip => {
+                run.roll = Some(f + 1);
+                false
+            }
+            _ => true,
+        };
+        if over {
+            if let Some(run) = self.ttt_ending.take() {
+                self.scene = None;
+                if let Some(a) = self.audio.as_mut() {
+                    a.music(None);
+                }
+                self.screen = Some(Screen::Ttt(Box::new(ttt::Front { page: run.back, frame: 0 })));
+            }
+        }
+    }
+
+    /// Tekken Bowl (mode 8, 0x3F0C00): the bowling hall, each player's bowler, the ball and the ten pins
+    /// (`stages/bowl_*.glb`, moved with the hall's model), the pin deck's machinery, its music.
+    fn start_bowl(&mut self, started: &[ttt::Team]) -> Result<()> {
+        let teams = started;
+        let pick = |&(i, costume): &(usize, usize)| {
+            let c = self.roster.characters.get(i)?;
+            Some((*c.costumes.get(costume).or(c.costumes.first())?, c.id))
+        };
+        let players: Vec<(usize, usize)> = teams.iter().filter_map(|t| t.first()).filter_map(pick).collect();
+        let partners: Vec<Option<(usize, usize)>> = teams.iter().filter(|t| !t.is_empty()).map(|t| t.get(1).and_then(pick)).collect();
+        let r = self.renderer.take().context("no renderer")?;
+        let result = (|| -> Result<()> {
+            let scene = kumite_game::bowl::BowlScene::new(&self.assets, &players, &partners, self.seed)?;
+            let mut stage = self.stage_scene(&r, kumite_game::bowl::ARENA);
+            stage.models.clear();
+            let models = scene.characters.iter().zip(&players).map(|(ch, p)| skinned_character(&r, ch, p.0)).collect();
+            let mates = scene.partners.iter().zip(&partners).map(|(m, p)| Some(skinned_character(&r, &m.as_ref()?.0, p.as_ref()?.0))).collect();
+            // a model's meshes join the hall's (each its texture), with their vertices as made (cell.w -1: an object,
+            // not the scenery the throw's z guard cuts), drawn after the hall's strips as the PS2's objects
+            let add = |file: &str, stage: &mut Scene| -> Result<Vec<(usize, Vec<StaticVertex>)>> {
+                let st = kumite_assets::Stage::load(&self.assets.root.join(file))?;
+                let tex: Vec<_> = st.textures.iter().map(|t| r.texture(t.width, t.height, &t.rgba)).collect();
+                let meshes = st.sky.iter().filter_map(|m| {
+                    let v: Vec<StaticVertex> = m.vertices.iter().map(|v| StaticVertex { pos: v.pos, uv: v.uv, color: v.color, cell: [0.0, 0.0, 0.0, -1.0], normal: v.normal }).collect();
+                    stage.sky.push(r.sorted_mesh(&v, &m.indices, tex.get(m.texture)?.clone()).blended(m.blend).late());
+                    Some((stage.sky.len() - 1, v))
+                });
+                Ok(meshes.collect())
+            };
+            let ball = add(&scene.ball_model, &mut stage)?;
+            let pins = (0..10).map(|_| add(&scene.pin_model, &mut stage)).collect::<Result<_>>()?;
+            // the pin deck's machinery, where the arena's object table puts it (an older pack has none)
+            let _ = add(&scene.deck_model, &mut stage);
+            if let (Some(audio), Some(sound)) = (self.audio.as_mut(), self.sound.as_ref()) {
+                // (the JUKEBOX's track, else the hall's)
+                let juke = self.roster.ttt.as_deref().and_then(ttt::jukebox).and_then(|id| sound.music(id));
+                audio.music(juke.or(sound.arena_music(kumite_game::bowl::ARENA)));
+            }
+            log::info!("Tekken Bowl: {} player(s)", players.len());
+            self.scene = Some(stage);
+            // (the effects' atlas, for the hall's smoke and SPECIAL EFFECTS' burst)
+            self.vfx = Some(kumite_game::vfx::Vfx::new(&self.assets));
+            let body = |(model, id): (usize, usize)| self.roster.ttt.as_ref().map_or(id, |d| d.body(model, id));
+            let bodies = players.iter().zip(&partners).map(|(&p, m)| [body(p), body(m.unwrap_or(p))]).collect();
+            self.bowl = Some(BowlRun {
+                scene,
+                models,
+                partners: mates,
+                ball,
+                pins,
+                start: false,
+                select: false,
+                records: players.iter().map(|p| p.0).collect(),
+                bodies,
+                pause: None,
+                reset: None,
+                page: None,
+                started: started.to_vec(),
+                top: None,
+                over_at: 0,
+                steps: 0,
+                tape: Default::default(),
+                play: None,
+            });
+            self.screen = None;
+            self.fight = None;
+            Ok(())
+        })();
+        self.renderer = Some(r);
+        // (recorded as a replay, or a replay's to play)
+        self.replay_rec = (result.is_ok() && self.replay_next.is_none()).then(|| ReplayRec { game: replay::Match::Bowl { teams: started.to_vec(), seed: self.seed }, online: false });
+        if result.is_ok() {
+            self.begin_replay();
+        }
+        result
+    }
+
+    /// One Tekken Bowl frame with the pad of the player bowling, and its sounds.
+    fn step_bowl(&mut self) {
+        let pads = self.pads();
+        self.tapped.clear();
+        let Some(run) = self.bowl.as_mut().filter(|r| r.pause.is_none() && r.page.is_none()) else { return };
+        let who = run.scene.bowl.current;
+        let (start, select) = (std::mem::take(&mut run.start), std::mem::take(&mut run.select));
+        let pad = pads[who.min(1)];
+        self.bowl_step(Pad { start, buttons: pad.buttons | if select { kumite_sim::bowl::SELECT } else { 0 }, ..pad });
+        if let Some(n) = self.hash_every.filter(|&n| n > 0 && self.bowl.is_some()) {
+            self.hash_steps += 1;
+            if self.hash_steps.is_multiple_of(n) {
+                log::info!("HASH {} {:016x}", self.hash_steps, self.match_hash());
+            }
+        }
+        if self.replay_view.is_some() && self.replay_finished() {
+            self.replay_ended();
+        }
+        let Some(run) = self.bowl.as_ref() else { return };
+        let Some(audio) = self.audio.as_mut() else { return };
+        for e in &run.scene.bowl.events {
+            let (code, player) = match *e {
+                kumite_sim::bowl::Event::Sound(code) => (code, who),
+                kumite_sim::bowl::Event::Voice { player, id } => (id, player),
+            };
+            let record = run.records.get(player).copied().unwrap_or(0);
+            if let Some(s) = self.sound.as_ref().and_then(|d| d.tag_entry(code, record, kumite_game::bowl::ARENA)) {
+                audio.sfx(&s.file, s.volume, s.speed);
+            }
+        }
+    }
+
+    /// One Tekken Bowl step with `pad` (a replay's: its input), recorded; the hall's burst, the spectators the ball hit;
+    /// the game over, saved as a replay.
+    fn bowl_step(&mut self, pad: Pad) {
+        let Some(run) = self.bowl.as_mut() else { return };
+        let pad = match run.play.as_ref() {
+            Some(inputs) => inputs.get(run.steps).map_or_else(Pad::default, |s| s.pads[0]),
+            None => pad,
+        };
+        if run.play.is_none() {
+            run.tape.push(kumite_game::bout::StepInput { pads: [pad, Pad::default()], ..Default::default() });
+        }
+        run.steps += 1;
+        // (BOWLING OPTIONS' SPECIAL EFFECTS, as set now: a run-through's and a seek's steps too)
+        run.scene.bowl.effects = !ttt::progress().bowl_off[1];
+        let over = run.scene.bowl.phase == kumite_sim::bowl::Phase::Over;
+        run.scene.step(pad);
+        if let (Some(at), Some(w)) = (run.scene.burst.take(), self.scene.as_mut().and_then(|s| s.weather.as_mut())) {
+            w.burst(at);
+        }
+        run.place();
+        // the game over with a player placed among TOP 5 BOWLERS: BGM 5, the name entry's (0x3F1754)
+        if !over && run.top.as_ref().is_some_and(|(_, placed)| placed.iter().any(Option::is_some)) {
+            if let (Some(a), Some(s)) = (self.audio.as_mut(), self.sound.as_ref()) {
+                a.music(s.music(5));
+            }
+        }
+        // (a spectator the ball hit leaves the hall)
+        if let Some(s) = self.scene.as_mut() {
+            for q in run.scene.bowl.knocked.iter().filter_map(|&k| run.scene.bowl.people.get(k)) {
+                let near = |p: &&mut Person| (p.walker.home().x * kumite_game::UNITS - q[0]).abs() < 1.0 && (p.walker.home().z * kumite_game::UNITS - q[1]).abs() < 1.0;
+                s.people.iter_mut().filter(near).for_each(|p| p.walker.leave());
+            }
+        }
+        if !over && run.scene.bowl.phase == kumite_sim::bowl::Phase::Over && run.play.is_none() {
+            self.save_replay();
+        }
+    }
+
+    /// Tekken Bowl over or left: a finished game's TOP 5 BOWLERS kept (its players placed and named) with the bonuses a
+    /// placed game keeps (0x3F1570: 200 or more the JUKEBOX's, 300 the perfect's, with the announcer's 0x1058), then
+    /// THANKS FOR PLAYING MISHIMA LANE! and the main menu.
+    fn end_bowl(&mut self) {
+        let Some(run) = self.bowl.take() else { return };
+        self.scene = None;
+        if let Some(a) = self.audio.as_mut() {
+            a.music(None);
+        }
+        let sc = &run.scene;
+        let mut perfect = false;
+        if let Some((mut top, placed)) = run.top {
+            let mut progress = ttt::progress();
+            let bonus = &sc.records.bonus;
+            for ((card, place), &model) in sc.bowl.cards.iter().zip(&placed).zip(&run.records) {
+                let Some(r) = place.and_then(|k| top.get_mut(k)) else { continue };
+                // (a name left unentered: the bowler's three letters, its costume's: PAN for Panda)
+                if r.name.is_empty() {
+                    r.name = self.roster.model_name(model).to_uppercase().chars().take(3).collect();
+                }
+                progress.bowl_bonus[0] |= card.total() >= bonus.jukebox;
+                perfect |= card.total() >= bonus.perfect;
+            }
+            progress.bowl_bonus[1] |= perfect;
+            progress.bowlers = Some(top);
+            ttt::set_progress(progress);
+            self.records.ttt = ttt::progress();
+            self.records.save();
+        }
+        if let (true, Some(audio), Some(s)) = (perfect, self.audio.as_mut(), self.sound.as_ref().and_then(|d| d.tag_entry(0x1058, 0, kumite_game::bowl::ARENA))) {
+            audio.sfx(&s.file, s.volume, s.speed);
+        }
+        let lines = vec![sc.text("thanks", "THANKS FOR PLAYING MISHIMA LANE!")];
+        self.screen =
+            Some(Screen::Ttt(Box::new(ttt::Front { page: ttt::Page::Message { lines, frame: 0, then: Box::new(ttt::Page::Menu { cursor: 0, scroll: 0, idle: 0 }), music: None }, frame: 0 })));
     }
 
     /// The attract demo fight (battle type 6, 0x800D2E3C): P1 the next of the demo list (unlocked only), P2 picked
@@ -3232,8 +4884,11 @@ impl App {
                 self.ball_cpu = [d.seats[0].is_none(), d.seats[1].is_none()];
             }
         }
-        // no model twice on screen (the CPU's picks: Survival's, Ball's opponent, the demo's)
-        menu::distinct_models(&self.roster, &mut setup);
+        // no model twice on screen (the CPU's picks: Survival's, the demo's); Ball's opponent may be the player's
+        // own (0x800B4DC8: the PS1's first Ball match of a Gon is against Gon)
+        if setup.mode != Mode::Ball {
+            menu::distinct_models(&self.roster, &mut setup);
+        }
         // (a browser: the fight's files arrive while the VS screen shows)
         kumite_fs::prefetch(&self.fight_files(&setup));
         let run = self.run.as_ref().filter(|r| r.mode() == setup.mode);
@@ -3241,6 +4896,7 @@ impl App {
         let humans = match setup.mode {
             Mode::Versus => 2,
             Mode::Watch => 0,
+            Mode::Arcade => self.ttt_run.as_ref().map_or(self.arcade_cpu, |r| r.humans.map(|h| !h)).iter().filter(|c| !**c).count(),
             _ => run.map_or(1, |r| r.humans().iter().filter(|h| **h).count()),
         };
         let teams = match run.map(|r| &r.kind) {
@@ -3248,7 +4904,9 @@ impl App {
             _ => None,
         };
         let force = (setup.mode == Mode::Force).then(|| self.force.as_ref().map(|r| r.card())).flatten();
-        let extra = Box::new(menu::VsExtra { humans, teams, force });
+        let bench = self.ttt_run.as_ref().and_then(|r| r.bench());
+        let stage = self.ttt_run.as_ref().map(|r| r.card());
+        let extra = Box::new(menu::VsExtra { humans, teams, force, bench, stage });
         self.screen = Some(Screen::Versus { setup, ladder, frame: 0, number, extra });
     }
 
@@ -3337,6 +4995,7 @@ impl App {
         }
         bout.partner_cpu = seats[1].map(|a| a.ai(0));
         let mut st = kumite_game::force::ForceStage::new(data.clone(), i, soldiers, run.selection, run.player_char, run.keys, run.score, run.hiscore, run.kills);
+        st.player_scores = run.player_scores;
         if let Some(e) = run.extra {
             st = st.extra_stage(e);
         }
@@ -3348,9 +5007,7 @@ impl App {
             let boss = data.constants.last.character;
             let model = self.roster.by_id(boss).and_then(|c| c.costumes.first().copied()).with_context(|| format!("no character {boss}: the final stage's boss"))?;
             let actor = kumite_game::Actor::load(&self.assets, model)?;
-            st.set_boss(&mut bout.game, &actor, (boss, 0));
-            // (set_boss leaves a boss fight, 6: back to the final stage's own start, 8)
-            st.state = 8;
+            st.final_start(&mut bout.game, &actor, (boss, 0));
         }
         run.stage = Some(st);
         run.clear_frames = 0;
@@ -3359,7 +5016,7 @@ impl App {
         // off); walls between the camera and the fighters cut away
         let mut scene = match &route {
             Some(route) => {
-                let mut scene = self.stage_scene_with(r, setup.stage, &|p| route.local(p));
+                let mut scene = self.stage_scene_with(r, setup.stage, false, false, &|p| route.local(p));
                 (scene.walls, scene.camera_walls, scene.cutaway) = (None, None, true);
                 // the walls on the camera's side of the route: gone, so they never stand before the fight
                 scene.near_cut = Some(route.half_width + 0.5);
@@ -3375,7 +5032,7 @@ impl App {
         let name = c.name.clone();
         // the player's music; the final stage its own
         if let (Some(audio), Some(sound)) = (self.audio.as_mut(), self.sound.as_ref()) {
-            let own = self.roster.music_of(c.id, 0).and_then(|b| sound.music(b));
+            let own = self.roster.music_of(c.id, 0).and_then(|b| sound.music(b)).or_else(|| ttt::theme(self.roster.ttt.as_deref(), sound, &name));
             audio.music(if i == data.final_index() { sound.music(data.constants.last.bgm) } else { own.or_else(|| sound.music_for(&name)) });
         }
         let models = [player_model, bout.game.bodies[1].model_record];
@@ -3385,14 +5042,19 @@ impl App {
         let num = |k: &str| t[k].as_f64().unwrap_or(0.0);
         let text = art::printf(t["text"].as_str().unwrap_or_default(), &[number.map_or(0, |n| n as u32 + 1)]);
         let intro = (text, num("font") as usize, num("colour") as u32, num("x") as f32, num("y") as f32);
-        let info = HudInfo { models, names: names.clone(), humans: [true, false], hidden: true, intro: Some(intro), no_result: true, ..Default::default() };
+        // (Tekken Tag: the run's HUD in its pictures, forcerun's)
+        let info = HudInfo { models, names: names.clone(), humans: [true, false], hidden: true, intro: Some(intro), no_result: true, ttt: self.roster.ttt.clone(), ..Default::default() };
         self.hud.reset(&info);
+        hand_arena(&scene, &mut bout.game);
         self.scene = Some(scene);
-        self.vfx = Some(kumite_game::vfx::Vfx::new(&self.assets));
+        let vfx = kumite_game::vfx::Vfx::new(&self.assets);
+        bout.game.dust = vfx.tag_dust().filter(|_| bout.game.fight.data.tag_moves);
+        self.vfx = Some(vfx);
         let banks = models.map(|m| format!("m{m:03}"));
         let characters = [player_char, soldier_char];
         // (the soldiers' voice row: their +0x1A)
         let voices = [self.roster.voice_of.get(&player_model).copied().unwrap_or(player_char), self.roster.voice_of.get(&soldier_record).copied().unwrap_or(soldier_char)];
+        bout.game.sound = self.sound.clone().map(|d| Box::new(kumite_game::sound::FightSound::new(d, banks, voices, Default::default())));
         self.fight = Some(Fight {
             bout,
             setup: Some(setup),
@@ -3401,16 +5063,20 @@ impl App {
             info,
             pause: None,
             rules: false,
+            reset: None,
+            commands: None,
+            command_list: false,
+            scrolls: Default::default(),
             practice: None,
+            ttt_practice: None,
             heard: Heard::default(),
-            banks,
+            wins: None,
             characters,
-            voices,
             cutscene: None,
-            partner: None,
-            extra_voice: None,
             seats: None,
+            challenger: None,
             secondary: Default::default(),
+            cloth: Default::default(),
         });
         self.screen = None;
         // a co-op partner goes on with the run (and 3P, 4P)
@@ -3437,6 +5103,14 @@ impl App {
         Ok(())
     }
 
+    /// Force or Ball 2 ON 2 for more than two (OpenKumite's own): TAG BRAWL's setup in `mode`, `player` (3P, 4P)
+    /// seated.
+    fn tag_setup(&mut self, difficulty: usize, player: usize, mode: tagrun::TagMode) {
+        let mut t = tagrun::TagSelect::new(&self.roster, difficulty, self.seed, mode);
+        t.key(player, Key::Start, &self.roster);
+        self.screen = Some(Screen::Tag(Box::new(t)));
+    }
+
     /// A player joining a Force stage being recorded (1 the co-op partner, 2 and 3 for 3P and 4P): noted with the
     /// step it comes before.
     fn note_force_join(&mut self, who: u8) {
@@ -3446,15 +5120,18 @@ impl App {
         }
     }
 
-    /// Force for more than two: the soldiers' places and their CPUs for every player (two a player).
+    /// Force for more than two: the soldiers' places and their CPUs for every player (two a player); 3P's and
+    /// 4P's AI seats (`--ai 3,4`, a replay's).
     fn widen_force(&mut self) {
+        let seats = self.ai_seats();
         let (Some(run), Some(fight)) = (self.force.as_mut(), self.fight.as_mut()) else { return };
         let Some(st) = run.stage.as_mut() else { return };
         st.widen(&mut fight.bout.game);
         let n = fight.bout.game.fight.more.len();
         let (d, l) = (run.difficulty, run.data.ai_level(run.index));
         if fight.bout.more_cpu.len() < n {
-            fight.bout.more_cpu = (4..4 + n).map(|k| (!kumite_sim::Fight::is_player(k)).then(|| kumite_sim::ai::Ai::new(d, l, 1))).collect();
+            let cpu = |k: usize| if kumite_sim::Fight::is_player(k) { seats[k - 2].map(|a| a.ai(0)) } else { Some(kumite_sim::ai::Ai::new(d, l, 1)) };
+            fight.bout.more_cpu = (4..4 + n).map(cpu).collect();
             fight.bout.more_human = vec![None; n];
         }
     }
@@ -3465,14 +5142,20 @@ impl App {
         self.note_force_join(p as u8);
         self.widen_force();
         let (Some(run), Some(fight)) = (self.force.as_mut(), self.fight.as_mut()) else { return };
-        let n = self.roster.characters.len().max(1);
-        let (ch, cos) = run.more_players[p - 2].map(|(c, k, _)| (c, k)).unwrap_or(((run.player.0 + 3 * p + 1) % n, 0));
+        let (ch, cos) = run.more_players[p - 2].map_or_else(|| run.other_pick(p, self.roster.characters.len()), |(c, k, _)| (c, k));
         let c = &self.roster.characters[ch];
         let model = c.costumes[cos.min(c.costumes.len() - 1)];
         match kumite_game::Actor::load(&self.assets, model) {
             Ok(actor) => {
                 fight.bout.game.join_player(p, &actor);
+                // (an AI 3P / 4P guards with guard moves, as a CPU does)
+                if let (Some(Some(_)), Some(f)) = (fight.bout.more_cpu.get(p - 2), fight.bout.game.fight.actor_mut(2 + p)) {
+                    f.guard_input = false;
+                }
                 run.more_players[p - 2] = Some((ch, cos, self.roster.costume_of.get(&model).copied().unwrap_or(0)));
+                if let Some(s) = fight.bout.game.sound.as_mut() {
+                    s.more[p - 2] = Some((format!("m{model:03}"), self.roster.voice_of.get(&model).copied().unwrap_or(c.id)));
+                }
                 if !self.replay_quiet {
                     menu::sfx::play(menu::sfx::start());
                 }
@@ -3482,9 +5165,60 @@ impl App {
         }
     }
 
+    /// TARGET's markers (more than two on the stage, while the round is fought): each human player (0..3), the point
+    /// over the head of the foe it fights (metres), and whether it is locked on.
+    fn target_marks(&self) -> Vec<(usize, glam::Vec3, bool)> {
+        // (at a fixed height over the floor: steady through jumps, throws and bows)
+        let over = |f: &kumite_sim::Fighter| (!f.inactive && f.health > 0).then(|| glam::Vec3::new(f.root().x / kumite_game::UNITS, 2.0, f.root().z / kumite_game::UNITS));
+        if let Some(t) = self.tag.as_ref().filter(|t| t.game.phase == kumite_game::tag::TagPhase::Fight) {
+            let (m, slots) = (&t.game.melee, t.setup.match_slots());
+            return (0..m.actors.len()).filter_map(|i| Some((slots.get(i)?.player?, over(&m.actors[m.facing(i)])?, m.locked[i]))).collect();
+        }
+        let Some(f) = self.fight.as_ref().filter(|f| f.bout.phase == Phase::Fight) else { return Vec::new() };
+        let (b, g) = (&f.bout, &f.bout.game.fight);
+        // (actor, player): Ball 2 ON 2's by its seats, Force's players in the fight (1P..4P: actors 0, 3, 4, 5)
+        let players: Vec<(usize, usize)> = match f.seats {
+            Some(s) => (0..4).filter_map(|k| Some((k, s[k]?))).collect(),
+            None if self.force_fight() => b.game.players().into_iter().filter_map(|k| Some((k, [0, 3, 4, 5].iter().position(|&a| a == k)?))).collect(),
+            None => return Vec::new(),
+        };
+        let human = |k: usize| match k {
+            0 | 1 => b.cpu[k].is_none(),
+            2 => b.extra_cpu.is_none(),
+            3 => b.partner_cpu.is_none(),
+            _ => b.more_cpu.get(k - 4).is_some_and(Option::is_none),
+        };
+        let lone = self.force.as_ref().and_then(|r| r.stage.as_ref()).is_some_and(|s| s.locked);
+        players
+            .into_iter()
+            .filter(|&(k, _)| human(k))
+            .filter_map(|(k, p)| {
+                // (no co-op melee: Force's one player, its target in position 1)
+                let (o, locked) = match &g.coop {
+                    Some(m) => (m.facing(k), m.locked.get(k).copied().unwrap_or(false)),
+                    None if k == 0 && self.force_fight() => (1, lone),
+                    None => return None,
+                };
+                Some((p, over(g.actor(o)?)?, locked))
+            })
+            .collect()
+    }
+
     /// The fight on is a Force stage.
     fn force_fight(&self) -> bool {
         self.force.is_some() && self.fight.as_ref().is_some_and(|f| f.setup.as_ref().is_some_and(|s| s.mode == Mode::Force))
+    }
+
+    /// An arcade fight or its select: the second keyboard layout's START is 2P's (a challenger's), and with 2P in
+    /// the run each layout plays its own player.
+    fn arcade_keys(&self) -> (bool, bool) {
+        let fight = self.fight.as_ref().is_some_and(|f| f.setup.as_ref().is_some_and(|s| s.mode == Mode::Arcade));
+        let select = matches!(&self.screen, Some(Screen::Select(s)) if s.mode == Mode::Arcade);
+        let two = match &self.ttt_run {
+            Some(r) => r.humans != [true, false],
+            None => self.arcade_cpu != [false, true],
+        };
+        (fight || select, fight && two)
     }
 
     /// Force's co-op (OpenKumite's own): the second player comes in beside the player, as the player's
@@ -3506,22 +5240,16 @@ impl App {
                 if let (Some(_), Some(p)) = (fight.bout.partner_cpu.as_ref(), fight.bout.game.fight.partner.as_mut()) {
                     p.guard_input = false;
                 }
-                if let Some(st) = run.stage.as_mut() {
-                    st.widen(&mut fight.bout.game);
-                }
-                let n = fight.bout.game.fight.more.len();
-                let (d, l) = (run.difficulty, run.data.ai_level(run.index));
-                if fight.bout.more_cpu.len() < n {
-                    fight.bout.more_cpu = (4..4 + n).map(|k| (!kumite_sim::Fight::is_player(k)).then(|| kumite_sim::ai::Ai::new(d, l, 1))).collect();
-                    fight.bout.more_human = vec![None; n];
-                }
                 run.partner = Some((ch, cos));
                 run.partner_costume = self.roster.costume_of.get(&model).copied().unwrap_or(0);
-                fight.partner = Some((format!("m{model:03}"), self.roster.voice_of.get(&model).copied().unwrap_or(c.id)));
+                if let Some(s) = fight.bout.game.sound.as_mut() {
+                    s.partner = Some((format!("m{model:03}"), self.roster.voice_of.get(&model).copied().unwrap_or(c.id)));
+                }
                 if !self.replay_quiet {
                     menu::sfx::play(menu::sfx::start());
                 }
                 log::info!("Force: 2P joins as {} ({model})", c.name);
+                self.widen_force();
             }
             Err(e) => log::warn!("the co-op partner {model}: {e:#}"),
         }
@@ -3535,11 +5263,6 @@ impl App {
         let shown = force_sim(&self.roster, &self.assets, &self.actor_cache, &ctx, &mut fight.bout, st, self.force_ko_boss);
         run.step_hud(&fight.bout.game);
         self.force_shown(shown);
-        // an AI 2P down gets up again: its START, as a person's (the join is recorded; a replay has it)
-        let down = |f: &Fight| f.bout.partner_cpu.is_some() && f.bout.phase == Phase::Fight && f.bout.game.fight.partner.as_ref().is_some_and(|p| p.health <= 0);
-        if self.replay_view.is_none() && self.fight.as_ref().is_some_and(down) {
-            self.join_force_partner();
-        }
     }
 
     /// Force's events for the eyes and ears: sounds, the music's fade, the boss's music.
@@ -3554,7 +5277,7 @@ impl App {
                 }
                 kumite_game::force::ForceEvent::Boss(ch, _) => {
                     if let (Some(audio), Some(sound), Some(c)) = (self.audio.as_mut(), self.sound.as_ref(), self.roster.by_id(ch)) {
-                        audio.music(self.roster.music_of(ch, 0).and_then(|b| sound.music(b)).or_else(|| sound.music_for(&c.name)));
+                        audio.music(self.roster.music_of(ch, 0).and_then(|b| sound.music(b)).or_else(|| ttt::theme(self.roster.ttt.as_deref(), sound, &c.name)).or_else(|| sound.music_for(&c.name)));
                     }
                 }
                 _ => {}
@@ -3576,20 +5299,19 @@ impl App {
                 run.clock = f.bout.game.fight.clock;
             }
             let more = run.next();
-            self.records.force_keys = self.records.force_keys.max(run.keys);
+            let (keys, score, player) = (run.keys, run.score, run.player_char);
+            let new = !more && score > self.force_best().1;
+            let hiscore = self.keep_force(keys, if more { 0 } else { score }, (!more).then_some(player));
+            let Some(run) = self.force.as_mut() else { return };
+            run.new_hiscore |= new;
             self.fight = None;
             self.scene = None;
             if more {
                 self.start_force_stage();
             } else {
-                run.new_hiscore = run.score > self.records.force_hiscore;
-                self.records.force_hiscore = self.records.force_hiscore.max(run.score);
-                self.records.save();
-                self.records.played(run.player_char);
-                self.records.save();
                 let r = forcerun::ForceResults {
                     score: run.score,
-                    hiscore: self.records.force_hiscore,
+                    hiscore,
                     new_hiscore: run.new_hiscore,
                     flags: run.flags,
                     bosses: run.bosses.clone(),
@@ -3598,21 +5320,29 @@ impl App {
                     frame: 0,
                     fade: 0,
                     leaving: false,
+                    players: run.shares(run.player_scores),
                 };
                 self.force = None;
-                self.screen = Some(Screen::ForceResults(Box::new(r)));
+                // (Tekken Tag without Tekken 3's HUD in its extras: its message page, the run's score, the players')
+                self.screen = Some(match (&self.roster.ttt, self.art.as_ref().is_some_and(|a| a.t3.is_some())) {
+                    (Some(_), false) => force_message("TEKKEN FORCE", r.score, &r.players),
+                    _ => Screen::ForceResults(Box::new(r)),
+                });
             }
             return;
         }
         // lost: the hi-score is kept, GAME OVER
-        self.records.played(run.player_char);
-        let score = run.stage.as_ref().map_or(run.score, |s| s.score);
-        self.records.force_hiscore = self.records.force_hiscore.max(score);
-        self.records.save();
+        let (score, player) = (run.stage.as_ref().map_or(run.score, |s| s.score), run.player_char);
+        log::info!("Force: GAME OVER ({}), score {score}", if winner == Some(0) { "the clock ran out" } else { "all players down" });
+        let players = run.shares(run.stage.as_ref().map_or(run.player_scores, |s| s.player_scores));
+        self.keep_force(0, score, Some(player));
         self.force = None;
         self.fight = None;
         self.scene = None;
-        self.screen = Some(Screen::GameOver { frames: 0 });
+        self.screen = Some(match self.roster.ttt {
+            Some(_) => force_message("GAME OVER", score, &players),
+            None => Screen::GameOver { frames: 0, records: true },
+        });
     }
 
     /// The HUD of a run's fight: the under-bar kinds per side, the intro text, the team icons.
@@ -3666,7 +5396,7 @@ impl App {
             if let Some(run) = self.force.as_ref().filter(|r| r.extra.is_none()) {
                 let first = data.boss(run.selection, run.player_char, run.index.min(data.final_index()));
                 let model_of = |(c, k): (usize, usize)| self.roster.by_id(c).and_then(|r| r.costumes.get(k.min(r.costumes.len().saturating_sub(1))).copied());
-                records.extend(force_boss_picks(data, &ForceCtx::of(run), first, 4).into_iter().filter_map(model_of));
+                records.extend(std::iter::once(first).chain(force_boss_picks(&self.roster, data, &ForceCtx::of(run), first, 4)).filter_map(model_of));
             }
         }
         for &(c, costume) in setup.partners.iter().flat_map(|d| d.partners.iter()).filter(|p| p.0 < self.roster.characters.len()) {
@@ -3676,7 +5406,7 @@ impl App {
         let mut files: Vec<std::path::PathBuf> = records.iter().flat_map(|&r| kumite_game::model_files(&self.assets, r)).collect();
         // the HUD's name plates
         files.extend(records.iter().map(|r| self.assets.root.join(format!("pictures/names/model_{r:03}_index.png"))));
-        files.push(self.assets.root.join(format!("stages/stage_{:02}.glb", setup.stage)));
+        files.push(self.assets.root.join(self.ttt_arcade(setup.stage).unwrap_or_else(|| format!("stages/stage_{:02}.glb", setup.stage))));
         files
     }
 
@@ -3703,8 +5433,21 @@ impl App {
         // (the AI's seats: their own level, then their style)
         let seats = self.ai_seats();
         let slots: [_; 4] = std::array::from_fn(|k| kumite_game::tag::Slot { record: model(&picks[k]), cpu: seats[k].map(|a| (a.difficulty, a.level)).or(picks[k].player.is_none().then_some(level)) });
+        // each round's clock: a replay's as recorded; Tekken Tag's ROUND TIME (online: the default), as its fights'
+        // (0x36D640 at every round, whatever the mode); `--round-time` (testing, offline)
+        let recorded = self.replay_next.as_ref().and_then(|n| match &n.0.file.game {
+            replay::Match::Tag { round_frames, .. } => Some(round_frames.unwrap_or(kumite_sim::ROUND_FRAMES)),
+            _ => None,
+        });
+        let option = roster.ttt.as_deref().map(|d| {
+            let options = if self.room.is_some() { ttt::Progress::online().options(d) } else { ttt::progress().options(d) };
+            d.round_frames.get(options[2]).copied().unwrap_or(u32::MAX / 2)
+        });
+        let testing = self.round_time.filter(|_| self.room.is_none()).map(|t| t * 60);
+        let round_frames = recorded.or(testing).or(option).unwrap_or(kumite_sim::ROUND_FRAMES);
         match kumite_game::tag::TagGame::load(&self.assets, slots, setup.mode.teams(), self.ai.clone(), self.roster.modes.rounds_to_win) {
-            Ok(mut game) => {
+            Ok(game) => {
+                let mut game = game.with_round_frames(round_frames);
                 for (k, a) in seats.iter().enumerate() {
                     if let Some(a) = a {
                         game.cpu[k] = Some(a.ai(usize::from(k >= 2)));
@@ -3713,21 +5456,29 @@ impl App {
                 let home = &picks[2];
                 // (`--stage N` with `--screen tag`: a test's stage)
                 let stage = self.tag_stage.unwrap_or_else(|| roster.home_stage(roster.characters[home.character].id, home.costume));
+                // (Tekken Tag: the camera row of the arena, an arcade arena's stand-in's)
+                if roster.ttt.is_some() {
+                    game.set_arena(if self.ttt_arcade(stage).is_some() { ttt::ARCADE_STAND_IN } else { stage });
+                }
                 let mut scene = self.stage_scene(&r, stage);
                 scene.models = game.bodies.iter().map(|b| skinned_body(&r, b)).collect();
                 self.scene = Some(scene);
                 self.vfx = Some(kumite_game::vfx::Vfx::new(&self.assets));
                 if let (Some(audio), Some(sound)) = (self.audio.as_mut(), self.sound.as_ref()) {
                     let c = &roster.characters[home.character];
-                    audio.music(roster.music_of(c.id, home.costume).and_then(|b| sound.music(b)).or_else(|| sound.music_for(&c.name)));
+                    // (Tekken Tag: the arena's)
+                    let arena = roster.ttt.as_ref().and_then(|_| sound.arena_music(stage));
+                    audio.music(arena.or_else(|| roster.music_of(c.id, home.costume).and_then(|b| sound.music(b))).or_else(|| sound.music_for(&c.name)));
                 }
                 // every brawl is recorded (its inputs on the game's tape), saved as a replay at its end; or a replay plays
                 self.replay_rec = None;
                 if self.replay_next.is_none() {
                     game.tape = Some(Default::default());
-                    self.replay_rec = Some(ReplayRec { game: replay::Match::Tag { setup: setup.clone(), stage }, online: self.net.is_some() || self.room.is_some() });
+                    self.replay_rec = Some(ReplayRec { game: replay::Match::Tag { setup: setup.clone(), stage, round_frames: Some(round_frames) }, online: self.net.is_some() || self.room.is_some() });
                 }
-                self.tag = Some(tagrun::TagRun::new(game, setup, &self.roster));
+                let mut run = tagrun::TagRun::new(game, setup, &self.roster);
+                run.sound.arena = stage;
+                self.tag = Some(run);
                 self.fight = None;
                 self.screen = None;
                 self.begin_replay();
@@ -3777,13 +5528,10 @@ impl App {
         }
         self.tapped.clear();
         let Some(t) = self.tag.as_mut() else { return };
-        if let Some(audio) = self.audio.as_mut() {
-            audio.duck(t.pause.is_some());
-        }
         if t.pause.is_some() {
             return;
         }
-        let pads = t.setup.slots.map(|s| s.player.map_or(Pad::default(), |p| by_player[p]));
+        let pads = t.setup.pads(by_player);
         if let (Some(net), Some(room)) = (self.net.as_mut(), self.room.as_mut()) {
             netplay_ready(net, room);
         }
@@ -3806,43 +5554,33 @@ impl App {
             }
             None => t.game.step(pads),
         }
-        t.hud.step(&t.game, self.hud.data.bar_w());
+        if let Some(n) = self.hash_every.filter(|&n| n > 0) {
+            self.hash_steps += 1;
+            if self.hash_steps.is_multiple_of(n) {
+                log::info!("HASH {} {:016x}", self.hash_steps, t.game.state_hash());
+            }
+        }
+        t.hud.step(&t.game, self.roster.ttt.as_deref().map_or(self.hud.data.bar_w(), ttt::bar_w));
         let g = &t.game;
         if let Some(v) = self.vfx.as_mut() {
-            let (eye, _, _) = kumite_game::view_camera(&g.camera.view);
-            let models: Vec<usize> = g.bodies.iter().map(|b| b.model_record).collect();
-            let actors: Vec<(&kumite_sim::Fighter, usize, usize)> = (0..4).map(|i| (&g.melee.actors[i], i, g.melee.facing(i))).collect();
-            let at = |i: usize, node: usize| {
-                let (pose, place) = g.pose(i);
-                Some(place.transform_point3(pose.get(node)?.w_axis.truncate()))
-            };
-            let node = |i: usize, name: &str| g.bodies[i].character.nodes.iter().position(|n| n.name == name);
-            v.step_actors(&g.melee.hits, &models, &actors, eye, &at, &node);
+            tag_vfx(v, g);
         }
         if let Some(sound) = &self.sound {
-            let fighters: Vec<&kumite_sim::Fighter> = g.melee.actors.iter().collect();
-            let opponents: Vec<usize> = (0..4).map(|i| g.melee.facing(i)).collect();
             let banks: Vec<&str> = t.banks.iter().map(String::as_str).collect();
-            let mut sounds = sound.step_actors(&fighters, &opponents, &[0, 1, 2, 3], &g.melee.hits, &g.melee.fight.data, g.melee.fight.frame, &mut t.sound, &banks, &t.characters);
+            let models: Vec<usize> = g.bodies.iter().map(|b| b.model_record).collect();
+            let mut sounds = sound.step_melee(&g.melee, &models, &mut t.sound, &banks, &t.characters);
             sounds.extend(g.events.iter().filter_map(|&e| {
                 let (e, humans) = t.announcement(e);
                 sound.announce(e, humans)
             }));
             // TAG ARCADE's continue count is spoken: "continue?", the seconds, then the end
             if let Some(c) = t.cont {
-                use kumite_game::sound::Call;
-                let step = menu::CONTINUE_STEP;
-                let call = match c {
-                    menu::CONTINUE_FRAMES => Some(Call::ContinueStart),
-                    c if c % step == 0 && c > 0 && c < menu::CONTINUE_FRAMES - step => Some(Call::Count(c / step)),
-                    1 => Some(Call::ContinueZero),
-                    _ => None,
-                };
+                let call = menu::continue_call(c);
                 sounds.extend(call.and_then(|c| sound.call(c)));
             }
             if let Some(audio) = self.audio.as_mut() {
                 for s in sounds {
-                    audio.sfx(&s.file, s.volume);
+                    audio.sound(&s);
                 }
             }
         }
@@ -3933,8 +5671,8 @@ impl App {
         self.renderer = Some(r);
     }
 
-    /// A match did not load: said; back to the title, or online out of the room (the others would wait for this
-    /// computer's session for good).
+    /// A match did not load: said; back to the title and the Game data screen, where the game can be converted again,
+    /// or online out of the room (the others would wait for this computer's session for good).
     fn load_failed(&mut self, what: &str, e: &anyhow::Error) {
         log::error!("loading {what}: {e:#}");
         self.debug.say(format!("loading failed: {e:#}"));
@@ -3942,6 +5680,8 @@ impl App {
             self.leave_online("THE MATCH DID NOT LOAD");
         } else {
             self.screen = Some(Screen::title());
+            self.data_message = Some(format!("The fight did not load ({e:#}): its game data is incomplete. Choose the game and CONVERT AGAIN."));
+            self.game_data = true;
         }
     }
 
@@ -3972,12 +5712,37 @@ impl App {
             if self.room.is_some() {
                 return true;
             }
-            if let Some(Screen::Tag(t)) = self.screen.as_mut() {
-                t.key(player, key, &self.roster);
-            } else if key == Key::Start && self.screen.is_none() && self.force_fight() && self.net.is_none() {
+            match self.screen.as_mut() {
+                Some(Screen::Tag(t)) => {
+                    t.key(player, key, &self.roster);
+                }
+                // Force's select: 3P's or 4P's START goes on to TAG BRAWL's setup in its Force mode, where each
+                // player picks a fighter (1P's slot first, 3P or 4P seated)
+                Some(Screen::Select(s)) if key == Key::Start && s.mode == Mode::Force => {
+                    let d = s.difficulty;
+                    self.tag_setup(d, player, tagrun::TagMode::Force);
+                }
+                // (TEKKEN FORCE's and TEKKEN BALL's select alike: Ball's setup is its 2 ON 2)
+                Some(Screen::Ttt(f)) if key == Key::Start => {
+                    if let (ttt::Page::Select(s), Some(d)) = (&f.page, self.roster.ttt.as_deref()) {
+                        let mode = match s.mode {
+                            ttt::FORCE => Some(tagrun::TagMode::Force),
+                            ttt::BALL => Some(tagrun::TagMode::Ball),
+                            _ => None,
+                        };
+                        if let Some(mode) = mode.filter(|_| s.online.is_none()) {
+                            let difficulty = ttt::progress().options(d)[0].min(2);
+                            self.tag_setup(difficulty, player, mode);
+                        }
+                    }
+                }
+                _ => {}
+            }
+            // a Force stage: START drops in (one life a stage: a player down stays down until the next)
+            if key == Key::Start && self.screen.is_none() && self.force_fight() && self.net.is_none() {
                 let Some(fight) = self.fight.as_ref() else { return true };
-                let down = fight.bout.game.fight.actor(2 + player.min(3)).is_none_or(|p| p.health <= 0 || p.inactive);
-                if down && fight.pause.is_none() && fight.bout.phase == Phase::Fight {
+                let out = !fight.bout.game.players().contains(&(2 + player.min(3)));
+                if out && fight.pause.is_none() && fight.bout.phase == Phase::Fight {
                     self.join_force_player(player.min(3));
                 }
             }
@@ -4012,6 +5777,106 @@ impl App {
             }
             return true;
         }
+        if let Some(run) = self.ttt_ending.as_mut() {
+            run.skip |= key == Key::Start;
+            return true;
+        }
+        // Tekken Bowl: START skips a strike's pose or a replay and ends a finished game; in the throw it pauses
+        // (state 9: Tekken Tag's pause with TOP BOWLERS and BOWLING OPTIONS; RESET starts the game again); BACK
+        // (SELECT) switches the hand of those who can in the position step (0x3EAE08), else leaves for the main menu
+        if let (Some(b), Some(d)) = (self.bowl.as_mut(), self.roster.ttt.clone()) {
+            use kumite_sim::bowl::Phase as P;
+            let item = b.pause.and_then(|(c, _)| ttt::BOWL_PAUSE_ITEMS.get(c).copied());
+            match (b.page.as_mut(), key) {
+                // (0x3F3118: up and down move the cursor round the five, a button opens the row's SCORE SHEET and
+                // closes it, START leaves)
+                (Some(BowlPage::Top(c, false)), Key::Up | Key::Down) => {
+                    menu::sfx::play(menu::sfx::cursor());
+                    *c = (*c + if key == Key::Up { 4 } else { 1 }) % 5;
+                }
+                (Some(BowlPage::Top(_, open)), Key::Button(_)) => {
+                    if !*open {
+                        menu::sfx::play(menu::sfx::pick());
+                    }
+                    *open = !*open;
+                }
+                (Some(BowlPage::Top(..)), Key::Start) | (Some(BowlPage::Card), Key::Button(_)) => b.page = None,
+                (Some(BowlPage::Top(..)), _) => {}
+                (Some(BowlPage::Card), _) => {}
+                // the name entry (0x3F2EB8, Tekken Tag's letters: 0x3D0450): the letters go round, a button takes the
+                // one under the cursor ("<" the last back, "=" ends), three end it; then the next placed player's
+                (Some(BowlPage::Records(Some((p, letter)))), _) => {
+                    let letters = ttt::record_letters(&d);
+                    let n = letters.len().max(1);
+                    let Some((top, placed)) = b.top.as_mut() else { return true };
+                    let Some(r) = placed.get(*p).copied().flatten().and_then(|k| top.get_mut(k)) else { return true };
+                    let mut done = key == Key::Start;
+                    match (key, letters.get(*letter)) {
+                        (Key::Left | Key::Right | Key::Up | Key::Down, _) => {
+                            menu::sfx::play(menu::sfx::cursor());
+                            *letter = (*letter + if matches!(key, Key::Left | Key::Down) { n - 1 } else { 1 }) % n;
+                        }
+                        (Key::Button(_), Some('<')) | (Key::Back, _) => {
+                            r.name.pop();
+                        }
+                        (Key::Button(_), Some('=')) => done = true,
+                        (Key::Button(_), Some(&c)) => {
+                            menu::sfx::play(menu::sfx::pick());
+                            r.name.push(c);
+                            done = r.name.chars().count() >= 3;
+                        }
+                        _ => {}
+                    }
+                    if done {
+                        let next = (*p + 1..placed.len()).find(|&k| placed[k].is_some());
+                        b.page = Some(BowlPage::Records(next.map(|k| (k, 0))));
+                    }
+                }
+                (Some(BowlPage::Records(None)), Key::Start | Key::Button(_) | Key::Back) => self.end_bowl(),
+                (Some(BowlPage::Records(None)), _) => {}
+                (Some(BowlPage::Options(c)), _) => {
+                    let before = ttt::jukebox(&d);
+                    if ttt::bowl_options_key(&d, c, key) {
+                        b.page = None;
+                    }
+                    // (the JUKEBOX's track plays at once)
+                    let now = ttt::jukebox(&d);
+                    if let (true, Some(audio), Some(sound)) = (now != before, self.audio.as_mut(), self.sound.as_ref()) {
+                        audio.music(now.and_then(|id| sound.music(id)).or(sound.arena_music(kumite_game::bowl::ARENA)));
+                    }
+                }
+                (None, Key::Button(_)) if b.reset.is_none() && matches!(item, Some(4 | 5)) => {
+                    menu::sfx::play(menu::sfx::pick());
+                    b.page = Some(if item == Some(4) { BowlPage::Top(0, false) } else { BowlPage::Options(0) });
+                }
+                (None, _) if b.pause.is_some() => {
+                    if ttt::pause_key(&d, &ttt::BOWL_PAUSE_ITEMS, &mut b.pause, &mut b.reset, key) {
+                        let teams = b.started.clone();
+                        self.bowl = None;
+                        if let Err(e) = self.start_bowl(&teams) {
+                            log::error!("Tekken Bowl: {e:#}");
+                        }
+                    }
+                }
+                (None, Key::Back) if b.scene.bowl.phase == P::Position && b.scene.bowl.players.get(b.scene.bowl.current).is_some_and(|p| p.switches()) => b.select = true,
+                (None, Key::Back) => self.end_bowl(),
+                (None, Key::Start) if b.scene.bowl.phase == P::Over => {
+                    let first = b.top.as_ref().and_then(|t| t.1.iter().position(Option::is_some));
+                    b.page = Some(BowlPage::Records(first.map(|k| (k, 0))));
+                }
+                (None, Key::Button(1)) if b.scene.bowl.phase == P::Position => {
+                    menu::sfx::play(menu::sfx::pick());
+                    b.page = Some(BowlPage::Card);
+                }
+                (None, Key::Start) if matches!(b.scene.bowl.phase, P::Position | P::Aim | P::Power) => {
+                    menu::sfx::play(menu::sfx::pick());
+                    b.pause = Some((0, b.scene.bowl.current));
+                }
+                (None, Key::Start) => b.start = true,
+                _ => {}
+            }
+            return true;
+        }
         // START during the embu: the main menu (no sound), and the attract loop moves on a step
         if self.embu.is_some() {
             if key == Key::Start {
@@ -4043,6 +5908,7 @@ impl App {
             }
             return true;
         }
+        let select = self.select_held();
         let Some(fight) = self.fight.as_mut() else { return true };
         // START skips the boss-change scene
         if let Some(cs) = fight.cutscene.as_mut() {
@@ -4065,12 +5931,55 @@ impl App {
             }
             return true;
         }
+        // Tekken Tag's practice: START (or Esc) opens its menu, which takes the keys while open
+        if let (Some(p), Some(d)) = (fight.ttt_practice.as_mut(), self.roster.ttt.clone()) {
+            // its COMMAND LIST: START or a face button back to the menu (0x379AA8)
+            if let Some(list) = p.commands.as_mut() {
+                match key {
+                    Key::Start | Key::Button(_) | Key::Back => p.commands = None,
+                    _ => list.key(&d, ttt::command_body(&fight.bout, 0), key),
+                }
+                return true;
+            }
+            if !p.open {
+                if p.chain_key(key) || p.demo_key(key) {
+                    return true;
+                }
+                // (SELECT is COMMAND CAPTURE's, not the menu's)
+                if key == Key::Start || (key == Key::Back && !select) {
+                    p.open(&d);
+                }
+                return true;
+            }
+            match p.key(&d, key) {
+                ttt::PracticeAction::None => {}
+                // (VS CPU: the CPU plays the dummy at CPU LEVEL)
+                ttt::PracticeAction::Close => {
+                    let cpu = p.cpu(&d).filter(|_| p.mode == 1).map(|l| (l, 7));
+                    fight.bout.set_cpu(1, cpu);
+                }
+                ttt::PracticeAction::Reset => {
+                    self.soft_reset();
+                }
+                ttt::PracticeAction::Select => {
+                    self.fight = None;
+                    self.scene = None;
+                    self.screen = Some(Screen::Ttt(Box::new(ttt::Front::practice_select(&d))));
+                }
+            }
+            return true;
+        }
         // practice: START (or Esc) opens its menu; the menu takes the keys while open
         if let Some(p) = fight.practice.as_mut() {
             if !p.open {
                 if matches!(key, Key::Start | Key::Back) {
                     p.open_menu();
                 }
+                return true;
+            }
+            // its COMMAND LIST: the player's pad scrolls it
+            if p.commands && player == 0 && fight.scrolls[0].key(&self.roster.screens["hud"]["commands"], fight.bout.game.bodies[0].model_record, key) {
+                menu::sfx::play(menu::sfx::cursor());
                 return true;
             }
             match p.key(key) {
@@ -4095,6 +6004,20 @@ impl App {
         // (online: a key outside the pads changes one computer's fight only, a desync: skipping goes through the pads,
         // joining is not done)
         let online = self.net.is_some();
+        // arcade: START from a player who is not playing is A NEW CHALLENGER (Tekken 3: 0x80051244, from a round's 8th
+        // frame on, sound 0x49A1; Tekken Tag: 0x3B1200 in the fight, sounds 0x41 and 0x42 at 0x35B178)
+        let arcade = fight.setup.as_ref().is_some_and(|s| s.mode == Mode::Arcade) || self.ttt_run.as_ref().is_some_and(|r| r.mode == ttt::ARCADE);
+        let side = player.min(1);
+        if key == Key::Start && arcade && !online && fight.bout.cpu[side].is_some() {
+            let ttt = self.roster.ttt.is_some();
+            let early = !ttt && fight.bout.phase == Phase::Call && fight.bout.phase_frame < 8;
+            if fight.challenger.is_none() && fight.pause.is_none() && !early && !matches!(fight.bout.phase, Phase::MatchOver { .. } | Phase::Interlude | Phase::TeamIntro { .. }) {
+                fight.challenger = Some((0, false, side));
+                let codes = if ttt { vec![0x41, 0x42] } else { vec![menu::sfx::join()] };
+                codes.into_iter().for_each(menu::sfx::play);
+            }
+            return true;
+        }
         // START skips the replay (and with rounds to go the win pose) or ends the win pose
         if matches!(fight.bout.phase, Phase::Replay { .. } | Phase::Result { .. }) {
             if key == Key::Start {
@@ -4107,21 +6030,21 @@ impl App {
             }
             return true;
         }
-        // Force: the second player's START joins the run (or, down, gets up again)
+        // Force: the second player's START joins the run (one life a stage: down, 2P stays down until the next)
         if player == 1 && key == Key::Start && fight.pause.is_none() && fight.setup.as_ref().is_some_and(|s| s.mode == Mode::Force) {
             if online {
                 return true;
             }
-            let down = fight.bout.game.fight.partner.as_ref().is_none_or(|p| p.health <= 0 || p.inactive);
-            if down && fight.bout.phase == Phase::Fight {
+            let out = !fight.bout.game.players().contains(&3);
+            if out && fight.bout.phase == Phase::Fight {
                 self.join_force_partner();
             }
             return true;
         }
-        // the game's pause menu: CANCEL, RESET (the soft reset: the main menu), in Ball RULES; COMMAND (the move list)
-        // is not done
+        // the game's pause menu: CANCEL, COMMAND (the command list), RESET (the soft reset: the main menu), in Ball RULES
         let ball = fight.bout.game.ball.is_some();
-        let options = PAUSE_ITEMS.len() + usize::from(ball);
+        let shown = pause_items(&self.roster.screens);
+        let options = shown.len() + usize::from(ball);
         // the rules card: START or a face button closes it, back to the list on CANCEL (record 8 0x800B3BC0)
         if fight.rules {
             if matches!(key, Key::Start | Key::Button(_)) {
@@ -4129,6 +6052,44 @@ impl App {
                 fight.rules = false;
                 if let Some(p) = fight.pause.as_mut() {
                     p.0 = 0;
+                }
+            }
+            return true;
+        }
+        // Tekken Tag's pause menu (0x3B7B98): its entries and RESET?
+        if let Some(d) = self.roster.ttt.as_deref().filter(|_| fight.pause.is_some() && !ball) {
+            // COMMAND LIST (0x3B7F74): each side's list its keys; START or a button closes them, back to the entries
+            if let Some(lists) = fight.commands.as_mut() {
+                match key {
+                    Key::Start | Key::Button(_) | Key::Back => fight.commands = None,
+                    _ => lists[player.min(1)].key(d, ttt::command_body(&fight.bout, player.min(1)), key),
+                }
+                return true;
+            }
+            if matches!(key, Key::Button(_)) && fight.pause.is_some_and(|(c, _)| ttt::PAUSE_ITEMS.get(c) == Some(&2)) {
+                menu::sfx::play(ttt::sound(d, "decide"));
+                fight.commands = Some(Default::default());
+                return true;
+            }
+            if ttt::pause_key(d, &ttt::PAUSE_ITEMS, &mut fight.pause, &mut fight.reset, key) {
+                if let Some(a) = self.audio.as_mut() {
+                    a.duck(false);
+                }
+                self.soft_reset();
+            }
+            return true;
+        }
+        // the command list (0x80078DF8): each human's pad its own list; the pauser's START or a button back to the
+        // menu, on CANCEL
+        if let (true, Some((c, pauser))) = (fight.command_list, fight.pause.as_mut()) {
+            if player == *pauser && matches!(key, Key::Start | Key::Button(_) | Key::Back) {
+                menu::sfx::play(menu::sfx::pick());
+                fight.command_list = false;
+                *c = 0;
+            } else if let Some(s) = fight.scrolls.get_mut(player).filter(|_| fight.bout.cpu.get(player).is_some_and(Option::is_none)) {
+                let record = fight.bout.game.bodies.get(player).map_or(0, |b| b.model_record);
+                if s.key(&self.roster.screens["hud"]["commands"], record, key) {
+                    menu::sfx::play(menu::sfx::cursor());
                 }
             }
             return true;
@@ -4152,14 +6113,18 @@ impl App {
             }
             (Some((c, _)), Key::Start | Key::Button(_)) => {
                 menu::sfx::play(menu::sfx::pick());
-                let choice = *c;
-                if choice == 2 {
+                let choice = shown.get(*c).copied().unwrap_or(3);
+                if choice == 3 {
                     fight.rules = true;
+                    return true;
+                }
+                if choice == 1 {
+                    fight.command_list = true;
                     return true;
                 }
                 fight.pause = None;
                 // RESET: the soft reset, to the main menu (0x8005101C with 0x80098A41 = 3)
-                if choice == 1 {
+                if choice == 2 {
                     if let Some(a) = self.audio.as_mut() {
                         a.duck(false);
                     }
@@ -4173,8 +6138,47 @@ impl App {
 
     fn draw(&mut self) {
         self.debug.frame_tick();
+        self.mirror_arena();
         let page_full = self.page_full_screen();
+        let held = self.debug.paused || self.game_paused();
+        // (TARGET with more than two on the stage: TAG BRAWL, Ball 2 ON 2, Force: the touch pads' button; its markers)
+        #[cfg(any(target_arch = "wasm32", target_os = "android"))]
+        let multi = self.tag.is_some() || self.fight.as_ref().is_some_and(|f| f.bout.game.fight.coop.is_some()) || self.force_fight();
+        let marks = self.target_marks();
+        // Tekken Force's stage (its floor's light)
+        let force_last = self.force_fight().then(|| self.force.as_ref().and_then(|r| r.stage.as_ref()));
+        // ... its final stage (0x800B6C10 set): no backdrop, a black fill over the far floor ([`force_final_floor_z`])
+        let force_final = force_last.flatten().is_some_and(|st| st.index == st.data.final_index());
         let Some(r) = self.renderer.as_mut() else { return };
+        // (paused: the step itself)
+        let k = if held { 1.0 } else { self.lag.as_secs_f32() / STEP.as_secs_f32() };
+        r.set_motion(self.logic_steps, k);
+        // a tag battle's swap: the side shows its other member's GPU model; the win pose: the loser's place the winner's
+        // partner's (the old pose put back first, the new one after the swaps: a frame drawn once, a --shot, has both)
+        if let (Some(fight), Some(scene)) = (self.fight.as_ref(), self.scene.as_mut()) {
+            let posing = fight.bout.game.posing_partner;
+            let pose = |scene: &mut Scene, w: Option<usize>| {
+                if let Some((m, b)) = w.and_then(|w| scene.models.get_mut(1 - w.min(1)).zip(scene.bench.get_mut(w))) {
+                    std::mem::swap(m, b);
+                }
+            };
+            let changed = posing != scene.bench_posing;
+            if changed {
+                pose(scene, scene.bench_posing);
+            }
+            if let Some(t) = fight.bout.game.fight.teams.as_ref() {
+                for i in 0..2 {
+                    if t[i].active != scene.bench_active[i] && i < scene.bench.len() && i < scene.models.len() {
+                        std::mem::swap(&mut scene.models[i], &mut scene.bench[i]);
+                        scene.bench_active[i] = t[i].active;
+                    }
+                }
+            }
+            if changed {
+                pose(scene, posing);
+                scene.bench_posing = posing;
+            }
+        }
         // the face animation: the blink and the moving pupils copied into each fighter's texture when they change
         if let (Some(fight), Some(scene)) = (self.fight.as_ref(), self.scene.as_mut()) {
             let g = &fight.bout.game;
@@ -4217,19 +6221,76 @@ impl App {
         // Force's blob shadows, shown when the camera allows
         let mut blobs = Vec::new();
         // ---- the 3D fight (or nothing behind the menus)
+        if let Some(s) = self.scene.as_mut() {
+            s.animate(r);
+        }
+        // Tekken Bowl: the ball and the pins where they are (gone: folded away under the floor)
+        if let (Some(b), Some(s)) = (self.bowl.as_ref(), self.scene.as_mut()) {
+            let pins = b.scene.pins();
+            let placed = std::iter::once((b.scene.ball(), &b.ball)).chain(b.pins.iter().enumerate().map(|(k, m)| (pins.get(k).copied().flatten(), m)));
+            for (at, meshes) in placed {
+                let (base, rot) = at.unwrap_or((glam::Vec3::new(0.0, -10.0, 0.0), glam::Mat3::ZERO));
+                for (i, v) in meshes {
+                    let moved: Vec<StaticVertex> = v.iter().map(|v| StaticVertex { pos: (base + rot * glam::Vec3::from(v.pos)).to_array(), ..*v }).collect();
+                    if let Some(m) = s.sky.get_mut(*i) {
+                        r.move_mesh(m, &moved);
+                    }
+                }
+            }
+        }
+        // Tekken Tag's ending: op 25's props where the actors hold them (gone: folded away under the floor), in the
+        // sky's place
+        if let (Some((run, held)), Some(s)) = (self.ttt_ending.as_ref().and_then(|e| Some((e, e.scene.as_ref()?.props()))), self.scene.as_mut()) {
+            for (k, meshes) in &run.props {
+                let gone = glam::Mat4::from_cols(glam::Vec4::ZERO, glam::Vec4::ZERO, glam::Vec4::ZERO, glam::Vec4::new(0.0, -10.0, 0.0, 1.0));
+                let m = glam::Mat4::from_translation(glam::Vec3::new(0.0, s.sky_base_y, 0.0)) * held.iter().find(|h| h.0 == *k).map_or(gone, |h| h.1);
+                for (i, v) in meshes {
+                    let moved: Vec<StaticVertex> = v.iter().map(|v| StaticVertex { pos: m.transform_point3(glam::Vec3::from(v.pos)).to_array(), ..*v }).collect();
+                    if let Some(mesh) = s.sky.get_mut(*i) {
+                        r.move_mesh(mesh, &moved);
+                    }
+                }
+            }
+        }
+        // Tekken Tag's select: a GPU model for each 3D character, made when it comes
+        for p in &self.posers.shown {
+            self.poser_models.entry(p.record).or_insert_with(|| skinned_character(r, &p.character, p.record));
+        }
+        // (the depth nearer than which the arena's people are hidden, in a fight)
+        let mut people_cut = None;
         let (cam, lines) = match (self.fight.as_ref(), self.scene.as_ref()) {
+            // Tekken Tag's select: its characters on its camera
+            (None, None) if !self.posers.shown.is_empty() => {
+                let (Some(d), Some(Screen::Ttt(f))) = (self.roster.ttt.as_deref(), self.screen.as_ref()) else { return };
+                let ttt::Page::Select(s) = &f.page else { return };
+                for (p, (pose, place)) in self.posers.shown.iter().zip(self.posers.poses(d, s.mode)) {
+                    if let Some(model) = self.poser_models.get(&p.record) {
+                        r.update_bones(model, &p.character.skin_matrices(&pose, place));
+                    }
+                }
+                let (eye, forward, fov_y, light) = ttt::select_camera(d);
+                let mut cam = Camera::new(eye, eye + forward, fov_y);
+                cam.light = light.and_then(|a| self.stage_lights.get(&a)).and_then(|l| l.0);
+                (cam, Vec::new())
+            }
             (Some(fight), Some(scene)) => {
                 let cutscene = fight.cutscene.as_ref();
                 let (game, gpu_models) = match cutscene {
                     Some(cs) => (&cs.scene.game, &cs.models),
                     None => (&fight.bout.game, &scene.models),
                 };
+                // Tekken Tag's ranking (screen 7) over the arena: the fighters gone, its own orbit
+                let ranking = match (self.roster.ttt.as_deref(), self.screen.as_ref()) {
+                    (Some(d), Some(Screen::Ttt(f))) if matches!(f.page, ttt::Page::NameEntry { .. } | ttt::Page::Records { attract: true, .. }) => ttt::ranking_view(d, f.frame),
+                    _ => None,
+                };
                 for (i, model) in gpu_models.iter().enumerate() {
                     let (mut pose, mut place) = game.pose(i);
                     if i < 2 {
                         fight.secondary.borrow_mut()[i].apply(&game.bodies[i].character, game.shown_clip(i), game.fight.frame, &mut pose);
                     }
-                    if !game.visible[i] {
+                    fight.sway(i, &mut pose, place);
+                    if !game.visible[i] || ranking.is_some() {
                         // not drawn (the win pose shows the winner only, the loser shot the loser)
                         place = glam::Mat4::from_scale(glam::Vec3::ZERO);
                     }
@@ -4239,11 +6300,13 @@ impl App {
                 if let (Some(cache), None) = (scene.force_models.as_ref(), cutscene) {
                     let st = self.force.as_ref().and_then(|f| f.stage.as_ref());
                     let shown = |pos: usize| st.is_none_or(|s| (0..s.slots.len()).any(|k| s.slot_actor(k) == pos && s.visible(k)) || s.boss_phase && pos == 1);
+                    // (a player down lies out of play, still drawn; a place nobody plays is not)
+                    let players = game.players();
                     for k in 0..game.fight.actor_count() {
                         let out = game.fight.actor(k).is_none_or(|f| f.inactive);
                         let (Some(body), Some((pose, mut place))) = (game.body_of(k), game.pose_actor(k)) else { continue };
                         let foe = !kumite_sim::Fight::is_player(k);
-                        if (foe && (out || !shown(k))) || (k >= 4 && out) {
+                        if (foe && (out || !shown(k))) || (out && !players.contains(&k)) {
                             place = glam::Mat4::from_scale(glam::Vec3::ZERO);
                         }
                         if let Some(model) = cache.get(&(k, body.model_record)) {
@@ -4266,7 +6329,7 @@ impl App {
                 }
                 // the game's fight camera (kumite_sim::camera), stepped with the fight, plus the move's screen shake;
                 // or the debug orbit camera
-                let mut view = game.camera.view;
+                let mut view = ranking.unwrap_or(game.camera.view);
                 view.pitch += self.vfx.as_ref().map_or(0, |v| v.shake_pitch()) as i64;
                 let (eye, forward, fov_y) = kumite_game::view_camera(&view);
                 let mut cam = match self.debug.free_cam {
@@ -4282,12 +6345,42 @@ impl App {
                             let (e, t) = cs.scene.camera();
                             Camera::new(e, t, fov_y)
                         }
-                        None => Camera::new(eye, eye + forward, fov_y),
+                        None => Camera { roll: view.roll as f32 * std::f32::consts::TAU / 4096.0, ..Camera::new(eye, eye + forward, fov_y) },
                     },
                 };
+                // Tekken 3's PS1 projects about x 192 (OFX, read in PCSX-Redux) of the 368 it shows: 8 pixels right
+                if game.camera.data().director.is_none() {
+                    cam.x_shift = 8.0 / 184.0;
+                }
                 // the stage around what the camera frames: the fighters as shown (the replay's)
-                let shown = |i: usize| game.display.map_or(game.fight.fighters[i].root(), |d| d[i].root);
+                // (the ranking's: both at 0, 0x3B77B8)
+                let shown = |i: usize| match ranking {
+                    Some(_) => glam::Vec3::ZERO,
+                    None => game.display.map_or(game.fight.fighters[i].root(), |d| d[i].root),
+                };
                 stage_view(&mut cam, scene, [shown(0), shown(1)].map(|p| p / kumite_game::UNITS), self.debug.free_cam.is_some());
+                if force_final {
+                    cam.floor_clip = Some([-1e6, 1e6, -(force_final_floor_z(&view) as f32) / kumite_game::UNITS, 1e6]);
+                }
+                // Tekken 3's floor: its vertices' colours as the PS1 works them out each frame, on the game's camera
+                cam.floor_shades = scene.floor_shading.as_ref().map(|l| {
+                    let u = kumite_game::UNITS;
+                    let xz = |p: glam::Vec3| [p.x.round() as i32, -p.z.round() as i32];
+                    let depth = |x: i32, z: i32| ((glam::Vec3::new(x as f32, 0.0, -z as f32) / u - eye).dot(forward) * u).round() as i32;
+                    let ogre = game.fight.fighters.iter().any(|f| f.character == Some(20));
+                    let force = force_last.map(|last| last.is_some_and(|st| st.index == st.data.final_index()));
+                    let (centre, shades) = kumite_game::floor::shades(l, [xz(shown(0)), xz(shown(1))], xz(eye * u), depth, ogre && force.is_none(), fight.bout.decided(), force);
+                    kumite_render::FloorShades { centre: [centre[0] as f32 / u, -centre[1] as f32 / u], tile: l.tile as f32 / u, shades }
+                });
+                // Tekken Tag's fight: nothing of the arena's scenery stands before the fighters (its z guard)
+                if scene.z_guard && cutscene.is_none() {
+                    cam.scenery_cut = kumite_game::scenery_cut(cam.eye, cam.target - cam.eye, [shown(0), shown(1)].map(|p| p / kumite_game::UNITS));
+                }
+                // ... nor of its people (gp-0x6128: every arena)
+                if cutscene.is_none() {
+                    let forward = (cam.target - cam.eye).normalize_or_zero();
+                    people_cut = Some((cam.eye, forward, kumite_game::people_cut(cam.eye, forward, [shown(0), shown(1)].map(|p| p / kumite_game::UNITS))));
+                }
                 // the hit light on the fighters (the scene has none)
                 if cutscene.is_none() {
                     cam.hit_light = self.vfx.as_ref().and_then(|v| v.hit_light()).map(|(c, k, p)| (c.map(|x| x * k), p));
@@ -4299,7 +6392,8 @@ impl App {
                 let Some(t) = self.tag.as_ref() else { return };
                 let game = &t.game;
                 for (i, model) in scene.models.iter().enumerate().take(4) {
-                    let (pose, mut place) = game.pose(i);
+                    let (mut pose, mut place) = game.pose(i);
+                    t.sway(i, &mut pose, place);
                     if !game.visible[i] {
                         place = glam::Mat4::from_scale(glam::Vec3::ZERO);
                     }
@@ -4320,6 +6414,48 @@ impl App {
                 };
                 // the stage around what the camera frames (its two framing points, as a fight's two fighters)
                 stage_view(&mut cam, scene, game.framing_points().map(|p| p / kumite_game::UNITS), self.debug.free_cam.is_some());
+                // Tekken Tag: nothing of the arena's scenery before the nearest of the four (its z guard)
+                if scene.z_guard {
+                    let root = |i: usize| actors[i].root() / kumite_game::UNITS;
+                    let cut = |a: usize, b: usize| kumite_game::scenery_cut(cam.eye, cam.target - cam.eye, [root(a), root(b)]);
+                    cam.scenery_cut = cut(0, 1).min(cut(2, 3));
+                }
+                cam.hit_light = self.vfx.as_ref().and_then(|v| v.hit_light()).map(|(c, k, p)| (c.map(|x| x * k), p));
+                (cam, Vec::new())
+            }
+            // Tekken Tag's ending: its two slots on its camera path
+            (None, Some(scene)) if self.ttt_ending.as_ref().is_some_and(|e| e.scene.is_some()) => {
+                let Some(run) = self.ttt_ending.as_mut() else { return };
+                let Some(s) = run.scene.as_ref() else { return };
+                run.marks.resize(s.characters.len(), false);
+                for k in 0..2 {
+                    if let Some((m, pose, place)) = s.pose(k) {
+                        if let (Some(model), Some(ch)) = (run.models.get(m), s.characters.get(m)) {
+                            r.update_bones(model, &ch.skin_matrices(&pose, place));
+                            // (light 2 turned to the face near the eye, 0x353448)
+                            let more = scene.light.and_then(|l| Some((l.toward, l.more?[1])));
+                            r.set_fill(model, more.and_then(|(t, (c2, t2))| s.fill(k, t, (t2, c2), &self.scene_lights.1)));
+                            // (op 12: the slot's texture channel frame, Jin's mark: below)
+                            if let (Some([x, y, w, h, sx, sy]), Some(shown)) = (ch.mark, run.marks.get_mut(m)) {
+                                if *shown != s.marks[k] {
+                                    copy_texels(r, model, &ch.texture, if s.marks[k] { [sx, sy] } else { [x, y] }, [x, y, w, h]);
+                                    *shown = s.marks[k];
+                                }
+                            }
+                        }
+                    }
+                }
+                let (e, t, fov_y) = s.camera();
+                let mut cam = Camera::new(e, t, fov_y);
+                cam.sky = glam::Mat4::from_translation(glam::Vec3::new(0.0, -scene.sky_base_y, 0.0));
+                cam.sky_y_scale = scene.sky_y_scale;
+                cam.sky_first = scene.sky_first;
+                cam.sky_cull = !scene.sky_model || scene.sky_cull;
+                cam.sky_depth = scene.sky_model;
+                cam.background = Some(scene.background);
+                scene_lighting(&mut cam, scene);
+                // op 10's effect and op 16's beam light the actors too (0x3531F0 from 0x3A2BC0 / 0x3A8C50; PCSX2's
+                // ending 28: Jin red in his lightning)
                 cam.hit_light = self.vfx.as_ref().and_then(|v| v.hit_light()).map(|(c, k, p)| (c.map(|x| x * k), p));
                 (cam, Vec::new())
             }
@@ -4338,7 +6474,38 @@ impl App {
                 cam.sky = glam::Mat4::from_translation(glam::Vec3::new(0.0, -scene.sky_base_y, 0.0));
                 cam.sky_y_scale = scene.sky_y_scale;
                 cam.sky_first = scene.sky_first;
+                // (an arcade stage's model: both sides of its faces)
+                cam.sky_cull = !scene.sky_model || scene.sky_cull;
+                cam.sky_depth = scene.sky_model;
                 cam.background = Some(scene.background);
+                scene_lighting(&mut cam, scene);
+                (cam, Vec::new())
+            }
+            // Tekken Bowl: its bowler, the hall's model as it stands (not following anyone), its camera
+            (None, Some(scene)) if self.bowl.is_some() => {
+                let Some(run) = self.bowl.as_ref() else { return };
+                if let (Some((ch, pose, place)), Some(model)) = (run.scene.pose(), run.models.get(run.scene.bowl.current)) {
+                    r.update_bones(model, &ch.skin_matrices(&pose, place));
+                }
+                if let (Some((ch, pose, place)), Some(Some(model))) = (run.scene.partner_pose(), run.partners.get(run.scene.bowl.current)) {
+                    r.update_bones(model, &ch.skin_matrices(&pose, place));
+                }
+                // (the PS2's projection 0x4334C0 in the Bowl, read in PCSX2: 768.75 a unit across, a fight's)
+                let fov_y = kumite_game::view_camera(&kumite_sim::camera::View { h: 442, ..Default::default() }).2;
+                let (e, t) = run.scene.camera();
+                // (or the debug orbit camera about its target)
+                let mut cam = match self.debug.free_cam {
+                    Some(fc) => {
+                        let dir = glam::Vec3::new(fc.yaw.sin() * fc.pitch.cos(), fc.pitch.sin(), fc.yaw.cos() * fc.pitch.cos());
+                        Camera::new(t + fc.pan + dir * fc.distance, t + fc.pan, fov_y)
+                    }
+                    None => Camera::new(e, t, fov_y),
+                };
+                (cam.sky_y_scale, cam.sky_cull, cam.sky_depth, cam.background) = (1.0, false, true, Some(scene.background));
+                // in the throw the hall's scenery has a z guard of 2 x 7000 / z(7000) on 0x433440's projection
+                // (0x341EEC), which its own (0x433480's z) meets 5297 mm from the eye: the light cones before the lane
+                // are not drawn
+                cam.scenery_cut = if run.scene.bowl.throwing() { 5.297 } else { 0.0 };
                 scene_lighting(&mut cam, scene);
                 (cam, Vec::new())
             }
@@ -4352,14 +6519,47 @@ impl App {
                 cam.sky = glam::Mat4::from_translation(glam::Vec3::new(0.0, -scene.sky_base_y, 0.0));
                 cam.sky_y_scale = scene.sky_y_scale;
                 cam.sky_first = scene.sky_first;
+                // (an arcade stage's model: both sides of its faces)
+                cam.sky_cull = !scene.sky_model || scene.sky_cull;
+                cam.sky_depth = scene.sky_model;
                 cam.background = Some(scene.background);
                 (cam, Vec::new())
             }
             _ => (Camera::new(glam::Vec3::Z, glam::Vec3::ZERO, 0.8), Vec::new()),
         };
+        // Tekken Tag's 3D: square pixels on the PS2's 640 x 448 (0x38DA28: x and y both H x 1.25), shown 4:3 (fitted to
+        // two EMBU shots in PCSX2)
+        let mut cam = cam;
+        if self.roster.ttt.is_some() {
+            cam.y_stretch = 480.0 / 448.0;
+        }
+        // the HUD's depth: 1 m behind the farther fighter (0x3C0098)
+        let forward = (cam.target - cam.eye).normalize_or_zero();
+        let hud = self.fight.as_ref().map(|f| &f.bout.game).map(|g| {
+            let root = |i: usize| g.display.map_or(g.fight.fighters[i].root(), |d| d[i].root) / kumite_game::UNITS;
+            (cam.eye, forward, (root(0) - cam.eye).dot(forward).max((root(1) - cam.eye).dot(forward)) + 1.0)
+        });
+        if let Some(s) = self.scene.as_mut() {
+            s.arena = glam::Vec3::new(cam.sky.w_axis.x, 0.0, cam.sky.w_axis.z);
+            s.eye = cam.eye - s.arena;
+            s.view_proj = cam.projection(r.aspect()) * cam.view() * glam::Mat4::from_translation(s.arena);
+            s.place_people(r, s.arena, hud, people_cut);
+        }
         let (sky, statics, models): (Vec<_>, Vec<_>, Vec<_>) = match (&self.scene, &self.fight) {
+            (None, None) => (vec![], vec![], self.posers.shown.iter().filter_map(|p| self.poser_models.get(&p.record)).collect()),
             (Some(s), None) if matches!(self.screen, Some(Screen::Records(_))) => (s.sky.iter().collect(), s.statics.iter().collect(), vec![]),
             (Some(s), None) if self.tag.is_some() => (s.sky.iter().collect(), s.statics.iter().collect(), s.models.iter().collect()),
+            (Some(s), None) if self.ttt_ending.as_ref().is_some_and(|e| e.scene.is_some()) => {
+                let Some((run, scene)) = self.ttt_ending.as_ref().and_then(|e| Some((e, e.scene.as_ref()?))) else { return };
+                let shown = (0..2).filter_map(|k| scene.pose(k)).filter_map(|p| run.models.get(p.0)).collect();
+                (s.sky.iter().collect(), s.statics.iter().collect(), shown)
+            }
+            (Some(s), None) if self.bowl.is_some() => {
+                let Some(run) = self.bowl.as_ref() else { return };
+                let k = run.scene.bowl.current;
+                let mate = run.scene.partner_pose().and(run.partners.get(k)).and_then(Option::as_ref);
+                (s.sky.iter().collect(), s.statics.iter().collect(), run.models.get(k).into_iter().chain(mate).collect())
+            }
             (Some(s), None) if self.embu.is_some() => {
                 let Some(run) = self.embu.as_ref() else { return };
                 let shown = (0..2).filter(|&k| run.scene.pose(k).is_some()).filter_map(|k| run.models[k].get(&run.scene.models[k])).collect();
@@ -4372,21 +6572,118 @@ impl App {
                     let g = &f.bout.game;
                     let Some(cache) = s.force_models.as_ref() else { return };
                     let models = (0..g.fight.actor_count()).filter_map(|k| g.body_of(k).and_then(|b| cache.get(&(k, b.model_record)))).collect();
-                    (s.sky.iter().collect(), s.statics.iter().collect(), models)
+                    (if force_final { vec![] } else { s.sky.iter().collect() }, s.statics.iter().collect(), models)
                 }
                 None => (s.sky.iter().collect(), s.statics.iter().collect(), s.models.iter().collect()),
             },
             _ => (vec![], vec![], vec![]),
         };
+        // the arena's background characters wherever it is drawn
+        let mut models = models;
+        if let (Some(s), false) = (self.scene.as_ref(), statics.is_empty()) {
+            models.extend(s.people.iter().filter(|p| p.walker.now().is_some() && !p.hidden.get()).filter_map(|p| p.body().map(|b| &b.2)));
+        }
+        // ... and its lens flare, dimmed by the fighters before the sun
+        // (player +0x590 and +0x11A0: the world places of its skeleton's nodes 0 and 5, the root and the head, measured
+        // in PCSX2; node k's block is +0xDB0 + 0xC0 k, its place at +0x30)
+        let flare = self.scene.as_ref().filter(|_| !statics.is_empty()).and_then(|s| s.flare.as_ref()).map_or_else(Vec::new, |f| {
+            let points = |(pose, place): (Vec<glam::Mat4>, glam::Mat4), ch: &kumite_assets::Character| -> Vec<glam::Vec3> {
+                let head = ch.nodes.iter().position(|n| n.name == "head").unwrap_or(0);
+                [0, head].iter().filter_map(|&k| pose.get(k)).map(|m| place.transform_point3(m.w_axis.truncate())).collect()
+            };
+            let blockers: Vec<glam::Vec3> = match (self.fight.as_ref(), self.tag.as_ref()) {
+                (Some(fight), _) => {
+                    let g = &fight.bout.game;
+                    (0..g.bodies.len().min(2)).filter(|&i| g.visible[i]).flat_map(|i| points(g.pose(i), &g.bodies[i].character)).collect()
+                }
+                (None, Some(t)) => {
+                    let g = &t.game;
+                    (0..g.bodies.len().min(4)).filter(|&i| g.visible[i]).flat_map(|i| points(g.pose(i), &g.bodies[i].character)).collect()
+                }
+                _ => vec![],
+            };
+            let proj = cam.projection(r.aspect());
+            // (the sun in the arena's axes, the arena where it follows the fighters)
+            let arena = glam::Vec3::new(cam.sky.w_axis.x, 0.0, cam.sky.w_axis.z);
+            let blockers: Vec<glam::Vec3> = blockers.iter().map(|b| *b - arena).collect();
+            f.quads(proj * cam.view() * glam::Mat4::from_translation(arena), r.aspect(), cam.eye - arena, &blockers)
+        });
+        // Tekken Tag's ending: op 24's negative over the scene
+        r.negative = self
+            .ttt_ending
+            .as_ref()
+            .and_then(|e| e.scene.as_ref())
+            .filter(|s| !s.done)
+            .and_then(|s| s.overlays().into_iter().find_map(|o| if let kumite_game::ending::Overlay::Negative(c) = o { Some(c.map(|v| v as f32 / 255.0)) } else { None }));
+        // an arcade stage's sky, behind everything
+        r.backdrop = self.scene.as_ref().filter(|_| !sky.is_empty()).map_or_else(Vec::new, |s| sky_backdrop(&cam, s));
+        // Eddy's grass: its lattice over the floor's window
+        if let (Some(l), Some(m)) = (cam.floor_levels, self.scene.as_ref().and_then(|s| s.objects.as_ref())) {
+            cam.grass = m.grass(l.centre, l.cell, l.window).filter(|g| !g.2.is_empty()).map(|(first, size, corners)| {
+                let mut moves = [[0.0; 4]; kumite_render::GRASS];
+                for (m, c) in moves.iter_mut().zip(&corners) {
+                    *m = *c;
+                }
+                let row = (l.window[0].max(1.0) as u32).min(16) + 1;
+                kumite_render::Grass { first, cell: l.cell, row, rows: corners.len() as u32 / row, size, moves }
+            });
+            // the grass's cells take no fighter's shadow: 0x3415D4 lays them without 0x341218's shadow flags (+0x148,
+            // read by 0x340E28's shadow pass)
+            if cam.grass.is_some() {
+                cam.shadow = None;
+            }
+        }
         // effect sprites, as quads facing the camera
-        let (mut p_alpha, mut p_add) = (Vec::new(), Vec::new());
-        if let (Some(v), true) = (self.vfx.as_ref(), self.fight.is_some() || self.embu.is_some() || self.tag.is_some()) {
-            effect_quads(&v.sprites(), v.atlas(), &cam, &mut p_alpha, &mut p_add);
+        let (mut p_alpha, mut p_add, mut soft_alpha, mut soft_add, mut sheets) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        if let (Some(v), true) =
+            (self.vfx.as_ref(), self.fight.is_some() || self.embu.is_some() || self.tag.is_some() || self.bowl.is_some() || self.ttt_ending.as_ref().is_some_and(|e| e.scene.is_some()))
+        {
+            // (Tekken Tag's dust: blended at its texture's alpha, as the arenas' soft particles)
+            let (atlas, mut others): (Vec<_>, Vec<_>) = v.sprites().into_iter().partition(|s| s.sheet == 0);
+            effect_quads(&atlas, v.atlas(), &cam, &mut p_alpha, &mut p_add, &mut soft_alpha);
+            // (Tekken Tag's characters' own sheets)
+            others.sort_by_key(|s| s.sheet);
+            let mut ids: Vec<usize> = others.iter().map(|s| s.sheet).chain(v.ribbons.iter().map(|b| b.sheet)).collect();
+            ids.sort_unstable();
+            ids.dedup();
+            for id in ids {
+                let Some((file, cols, rows)) = v.data.as_ref().and_then(|d| d.sheets.get(id.wrapping_sub(1))) else { continue };
+                let root = &self.assets.root;
+                let Some(t) = self.effect_sheets.entry(file.clone()).or_insert_with(|| effect_atlas(r, &root.join("pictures/effects").join(file), true)).clone() else { continue };
+                let (mut a, mut b) = (Vec::new(), Vec::new());
+                let group: Vec<_> = others.iter().filter(|s| s.sheet == id).copied().collect();
+                // (Tekken 3's half-blended gas on Tekken 3's sheet: at its colour's alpha, a half)
+                let mut half = Vec::new();
+                effect_quads(&group, (*cols, *rows), &cam, &mut half, &mut b, &mut a);
+                a.extend(half);
+                ribbon_quads(v.ribbons.iter().filter(|b| b.sheet == id), (*cols, *rows), &cam, &mut b);
+                sheets.push((t, a, b));
+            }
+            // (the arena's weather where its stage is drawn)
+            // (0x346830 / 0x345A00: none nearer the eye than the farther fighter, player +0x620)
+            if let Some(w) = self.scene.as_ref().filter(|_| !statics.is_empty()).and_then(|s| s.weather.as_ref()) {
+                let forward = (cam.target - cam.eye).normalize_or_zero();
+                let ending = self.ttt_ending.as_ref().and_then(|e| e.scene.as_ref()).filter(|s| s.particles_cut());
+                let roots: Vec<glam::Vec3> = match (self.fight.as_ref(), self.tag.as_ref(), ending) {
+                    (Some(fight), _, _) => fight.bout.game.fight.fighters.iter().map(|a| a.root()).collect(),
+                    (None, Some(t), _) => t.game.melee.actors.iter().map(|a| a.root()).collect(),
+                    (None, None, Some(s)) => (0..2).filter_map(|k| s.root(k)).map(|p| p * kumite_game::UNITS).collect(),
+                    _ => vec![],
+                };
+                let far = roots.iter().map(|p| (*p / kumite_game::UNITS - cam.eye).dot(forward)).fold(f32::MIN, f32::max);
+                // (drawn with the arena where it follows the fighters: 0x346A24's arena view)
+                let arena = glam::Vec3::new(cam.sky.w_axis.x, 0.0, cam.sky.w_axis.z);
+                let moved = w.sprites().into_iter().map(|s| kumite_game::vfx::Sprite { pos: s.pos + arena, ..s });
+                let mut behind: Vec<_> = moved.filter(|s| (s.pos - cam.eye).dot(forward) >= far).collect();
+                // (the snow: its own VU1 program, in front of the fighters too)
+                behind.extend(w.snow(cam.eye, forward));
+                effect_quads(&behind, v.atlas(), &cam, &mut soft_alpha, &mut soft_add, &mut Vec::new());
+            }
         }
         // the projection the renderer uses, for texts at 3D positions
         {
-            let proj = glam::camera::rh::proj::directx::perspective(cam.fov_y, r.aspect(), 0.05, 400.0);
-            let view = glam::camera::rh::view::look_at_mat4(cam.eye, cam.target, glam::Vec3::Y);
+            let proj = cam.projection(r.aspect());
+            let view = cam.view();
             self.hud.view_proj = Some(proj * view);
         }
         if !blobs.is_empty() && shadows_shown(&cam) {
@@ -4398,10 +6695,20 @@ impl App {
         if let (Some(b), Some(data)) = (ball, self.roster.ball.as_deref()) {
             // its shadow in the stage's shadow colour (the beach's: black)
             let shade = self.scene.as_ref().and_then(|s| s.shadow).map(|s| s.colour);
-            ballview::draw(b, data, &self.roster.ball_hud["court_lines"], &cam, self.frames, shade, &mut flat_alpha, &mut flat_add);
+            let frame = self.fight.as_ref().map_or(0, |f| f.bout.game.fight.frame);
+            ballview::draw(b, data, &self.roster.ball_hud["court_lines"], &cam, frame, shade, &mut flat_alpha, &mut flat_add);
         }
         let effects_tex = self.scene.as_ref().and_then(|s| s.effects.clone());
-        let particles = effects_tex.as_deref().map(|texture| kumite_render::Particles { texture, alpha: &p_alpha, additive: &p_add, flat_alpha: &flat_alpha, flat_add: &flat_add });
+        let particles = effects_tex.as_deref().map(|texture| kumite_render::Particles {
+            texture,
+            alpha: &p_alpha,
+            additive: &p_add,
+            flat_alpha: &flat_alpha,
+            flat_add: &flat_add,
+            soft_alpha: &soft_alpha,
+            soft_add: &soft_add,
+            sheets: &sheets,
+        });
         let t = Instant::now();
         let size = r.size();
         // what the replays' list asked for (a click), and the video's options and panel
@@ -4409,11 +6716,20 @@ impl App {
         #[cfg(not(target_arch = "wasm32"))]
         let (mut dialog_action, mut status_action) = (None, None);
         // Android: the on-screen pad over it all (or its editor, the panel's changes to it); the Game data and Touch
-        // controls buttons on the title and the main menu, Touch controls in a fight's pause
+        // controls buttons on the title and the main menu, Touch controls in a fight's pause; TAG with Tekken Tag
+        #[cfg(target_arch = "wasm32")]
+        gamepad::show_target(multi);
+        #[cfg(target_os = "android")]
+        if let Some(g) = self.gamepads.as_mut() {
+            g.touch.tag = self.roster.ttt.is_some();
+            g.touch.target = multi;
+        }
         #[cfg(target_os = "android")]
         let mut touch = self.gamepads.as_ref().map(|g| g.touch.clone()).filter(|t| t.shown || t.edit.is_some());
-        #[cfg(target_os = "android")]
         let at_title = matches!(self.screen, Some(Screen::Title { .. } | Screen::Menu(_)));
+        // desktops and browsers: the Game data button on the title and the main menu
+        #[cfg(not(target_os = "android"))]
+        let mut game_data = false;
         #[cfg(target_os = "android")]
         let in_pause = self.fight.as_ref().is_some_and(|f| f.pause.is_some()) || self.tag.as_ref().is_some_and(|t| t.pause.is_some());
         #[cfg(target_os = "android")]
@@ -4428,10 +6744,13 @@ impl App {
                 // online on the VS select: who is who
                 // a fight's files still arriving (a browser): NOW LOADING and how much
                 let loading = self.waiting.is_some().then(kumite_fs::progress);
-                let names_line = self.room.as_ref().filter(|r| r.players() >= 2 && matches!(self.screen, Some(Screen::Grid(_)))).map(|r| format!("{}  VS  {}", r.name_of(0), r.name_of(1)));
-                // online: the setup's seconds left
-                let setup_secs = self.setup_clock.filter(|&f| f != u32::MAX && self.room.is_some()).map(|f| f.div_ceil(60));
+                let names_line =
+                    self.room.as_ref().filter(|r| r.players() >= 2 && matches!(self.screen, Some(Screen::Grid(_) | Screen::Ttt(_)))).map(|r| format!("{}  VS  {}", r.name_of(0), r.name_of(1)));
+                // online: the setup's seconds left (Tekken Tag's select shows its own)
+                let setup_secs = self.setup_clock.filter(|&f| f != u32::MAX && self.room.is_some() && !matches!(self.screen, Some(Screen::Ttt(_)))).map(|f| f.div_ceil(60));
                 let Some(art) = self.art.as_ref() else { return };
+                // (Tekken Tag: the online lines in Tekken 3's font, from its extras)
+                let net_art = roster.ttt.as_ref().and(art.t3.as_deref()).unwrap_or(art);
                 let (screen, fight) = (self.screen.as_ref(), self.fight.as_ref());
                 let (mut replays, mut replay_view) = (self.replays.as_mut(), self.replay_view.as_deref_mut().filter(|_| self.screen.is_none()));
                 #[cfg(not(target_arch = "wasm32"))]
@@ -4439,7 +6758,13 @@ impl App {
                 let (paused, speed) = (debug.paused, debug.speed);
                 let force = self.force.as_ref().filter(|_| fight.is_some_and(|f| f.setup.as_ref().is_some_and(|s| s.mode == Mode::Force)));
                 let tag = self.tag.as_ref();
+                let bowl = self.bowl.as_ref();
                 let embu_white = self.embu.as_ref().map_or(0, |e| e.scene.white);
+                // Tekken Tag's ending: the staff roll, the fades (black until the scene, and after it)
+                let ending = self
+                    .ttt_ending
+                    .as_ref()
+                    .map(|e| (e.roll, e.scene.as_ref().filter(|s| !s.done).map_or((255, 0), |s| s.fades()), e.scene.as_ref().filter(|s| !s.done).map_or_else(Vec::new, |s| s.overlays())));
                 let adapter = r.adapter_name().to_string();
                 let video = self.graphics.stats.then(|| {
                     let g = &self.graphics;
@@ -4457,40 +6782,109 @@ impl App {
                         } else {
                             "off"
                         },
-                        textures: if g.smooth_textures { "smooth" } else { "sharp" },
+                        textures: if g.enhance.mipmaps {
+                            "filtered"
+                        } else if g.smooth_textures {
+                            "smooth"
+                        } else {
+                            "sharp"
+                        },
                         // (a browser does not tell the GPU's name)
                         adapter: if adapter.starts_with(" (") { format!("hidden by the browser{}", adapter) } else { adapter.clone() },
                         gpu: format!("{:?}", r.device_type()),
                         max_texture: r.max_texture(),
                     }
                 });
+                let wide_hud = self.graphics.enhance.wide_hud;
                 let mut frame = egui.run(self.window.as_deref(), size, |ctx| {
+                    if !flare.is_empty() {
+                        // the lens flare's discs, added over the picture and the fighters, under the menus
+                        let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Middle, egui::Id::unique("flare")));
+                        let w = ctx.content_rect();
+                        let uv = egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0));
+                        for &(pic, [x, y, hw, hh], level) in &flare {
+                            if let Some((tex, _)) = art.pic_linear(&format!("effects/flare_{pic}.png")) {
+                                let rect = egui::Rect::from_center_size(w.lerp_inside(egui::vec2(x, y)), egui::vec2(2.0 * hw * w.width(), 2.0 * hh * w.height()));
+                                // shortcut: a brightness past 1 (the GS's FIX up to 2) is drawn at 1; upgrade: draw it twice
+                                painter.image(tex.id(), rect, uv, art::additive(egui::Color32::from_gray((level * 255.0).clamp(0.0, 255.0) as u8)));
+                            }
+                        }
+                    }
                     if embu_white > 0 {
                         // the embu's additive white
+                        let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("embu_fade")));
+                        Art::fade(&painter, art::additive(egui::Color32::from_gray(embu_white)));
+                    }
+                    if let (Some((roll, (black, white), overlays)), Some(d)) = (&ending, roster.ttt.as_deref()) {
                         let view = art::Screen::fit(ctx.content_rect());
-                        let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("embu_fade")));
-                        Art::shade(&painter, &view, [0.0, 0.0, art::SCREEN_W, art::SCREEN_H], [art::additive(egui::Color32::from_gray(embu_white)); 4]);
+                        let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("ttt_ending")));
+                        ttt::draw_ending(&painter, &view, art, d, *roll, *black, *white, overlays);
                     }
                     if let Some(screen) = screen {
+                        if let Some(f) = fight.filter(|_| screen.ttt_over_fight()) {
+                            // (the player's side asks for START)
+                            let mut info = f.info.clone();
+                            info.under = std::array::from_fn(|i| if info.humans[i] { hud::Under::Push } else { hud::Under::None });
+                            hud.draw_with(ctx, art, &f.bout, &info, wide_hud, &|_, _| {});
+                        } else if let Some(f) = fight.filter(|_| matches!(screen, Screen::Continue { .. } | Screen::GameOver { .. })) {
+                            // Tekken 3's CONTINUE? and GAME OVER keep the HUD and its YOU LOSE (PS1, t3sim47); the
+                            // player's side asks for START instead of the stage and time (0x800AE1F8 cleared)
+                            let mut info = f.info.clone();
+                            (info.stage, info.under[0]) = (None, hud::Under::Push);
+                            hud.draw_with(ctx, art, &f.bout, &info, wide_hud, &|_, _| {});
+                        }
                         screen.draw(ctx, art, roster);
                     } else if let Some(cs) = fight.and_then(|f| f.cutscene.as_ref()) {
                         // the scene has no HUD; its white fade adds over the picture
                         if cs.scene.white > 0 {
-                            let view = art::Screen::fit(ctx.content_rect());
-                            let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("scene_fade")));
-                            let full = [0.0, 0.0, art::SCREEN_W, art::SCREEN_H];
-                            Art::shade(&painter, &view, full, [art::additive(egui::Color32::from_gray(cs.scene.white)); 4]);
+                            let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("scene_fade")));
+                            Art::fade(&painter, art::additive(egui::Color32::from_gray(cs.scene.white)));
+                        }
+                    } else if let (Some(b), Some(d)) = (bowl, roster.ttt.as_deref()) {
+                        let view = art::Screen::fit(ctx.content_rect());
+                        let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("bowl_hud")));
+                        // (state 9, the pause or the score card, draws no HUD of the throw's; the game over its results)
+                        match (&b.top, b.page) {
+                            (Some((_, placed)), None) => ttt::bowl_results(&painter, &view, art, d, &b.scene, &b.bodies, placed, (frames, b.scene.bowl.frame.saturating_sub(b.over_at))),
+                            (_, None) if b.pause.is_none() => ttt::bowl_hud(&painter, &view, art, d, &b.scene, frames),
+                            _ => {}
+                        }
+                        match (b.page, b.pause) {
+                            (Some(BowlPage::Top(c, open)), _) => {
+                                let top = ttt::progress().bowlers.unwrap_or_else(|| b.scene.records.defaults.clone());
+                                ttt::bowl_pause_top(&painter, &view, art, d, &b.scene, &top, c, open.then_some(frames));
+                            }
+                            (Some(BowlPage::Options(c)), _) => ttt::draw_bowl_options(&painter, &view, art, d, &b.scene, c),
+                            (Some(BowlPage::Card), _) => ttt::bowl_pause_card(&painter, &view, art, d, &b.scene, frames),
+                            (Some(BowlPage::Records(entry)), _) => {
+                                if let Some((top, placed)) = &b.top {
+                                    let new = entry.and_then(|(p, _)| placed.get(p).copied().flatten());
+                                    ttt::bowl_records(&painter, &view, art, d, &b.scene, top, new, entry.map(|e| e.1), frames);
+                                }
+                            }
+                            (None, Some((c, player))) => ttt::draw_pause(&painter, &view, art, d, &ttt::BOWL_PAUSE_ITEMS, c, player, b.reset, frames as u32),
+                            _ => {}
                         }
                     } else if let Some(t) = tag {
+                        match (replay_view.as_ref().is_none_or(|v| v.hud), roster.ttt.as_deref()) {
+                            (false, _) => {}
+                            // (Tekken Tag's pieces)
+                            (true, Some(d)) => {
+                                let v = if wide_hud { art::Screen::fit_wide(ctx.content_rect()) } else { art::Screen::fit(ctx.content_rect()) };
+                                let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Background, egui::Id::unique("hud"))).with_clip_rect(v.clip());
+                                ttt::tag_brawl_hud(&painter, &v, art, d, &t.game, &t.info, std::array::from_fn(|i| t.hud.bar(i)), t.hud.ko());
+                            }
+                            (true, None) => t.hud.draw(ctx, art, &hud.data, &t.game, &t.info, wide_hud),
+                        }
                         if replay_view.as_ref().is_none_or(|v| v.hud) {
-                            t.hud.draw(ctx, art, &hud.data, &t.game, &t.info);
+                            draw_target_marks(ctx, &cam, size, &marks);
                         }
                         if let Some((c, player)) = t.pause {
-                            draw_pause(ctx, art, &hud.data.pause_items, c, player, frames, false);
+                            draw_pause(ctx, art, &hud.data.pause_items, &[0, 2], c, player, frames, false);
                         }
                         // TAG ARCADE lost: "CONTINUE? n", then GAME OVER, in the big font (as the arcade's)
                         let view = art::Screen::fit(ctx.content_rect());
-                        let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("tag_continue")));
+                        let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("tag_continue")));
                         if let Some(c) = t.cont {
                             Art::shade(&painter, &view, [0.0, 0.0, art::SCREEN_W, art::SCREEN_H], [egui::Color32::from_black_alpha(140); 4]);
                             art.text(&painter, &view, 2, 9, 63.0, 200.0, &roster.ui.continue_text.replace("%d", &c.div_ceil(menu::CONTINUE_STEP).to_string()), egui::Color32::WHITE);
@@ -4513,28 +6907,85 @@ impl App {
                             }
                         };
                         if replay_view.as_ref().is_none_or(|v| v.hud) {
-                            hud.draw_with(ctx, art, &f.bout, &f.info, &pickups);
+                            let quiet = f.challenger.map(|_| HudInfo { quiet: true, ..f.info.clone() });
+                            hud.draw_with(ctx, art, &f.bout, quiet.as_ref().unwrap_or(&f.info), wide_hud, &pickups);
+                            draw_target_marks(ctx, &cam, size, &marks);
+                        }
+                        // A NEW CHALLENGER, blinking with the count (its step's: Tekken 3's from 8 up, colour 7 in the
+                        // big font at (8, 288), a line of 42 (0x80022710); Tekken Tag's from 82 down, 0x35B228)
+                        if let Some((n, ..)) = f.challenger {
+                            let view = art::Screen::fit(ctx.content_rect());
+                            let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("challenger"))).with_clip_rect(view.rect);
+                            match roster.ttt.as_deref() {
+                                Some(d) if (0x53 - n) & 0x18 != 0 => ttt::draw_challenger(&painter, &view, art, d),
+                                None if (7 + n) & 0x18 != 0 => {
+                                    art.text(&painter, &view, 2, 7, 8.0, 288.0, "A NEW CHALLENGER", egui::Color32::WHITE);
+                                    art.text(&painter, &view, 2, 7, 8.0, 330.0, "     ENTERS!!", egui::Color32::WHITE);
+                                }
+                                _ => {}
+                            }
                         }
                         if let Some(run) = force {
                             let view = art::Screen::fit(ctx.content_rect());
                             let window = ctx.content_rect();
                             let project = |m: glam::Vec3| project_point(&cam, size, window, &view, m);
-                            let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Background, egui::Id::new("force_hud"))).with_clip_rect(view.rect);
-                            run.draw(&painter, &view, art, hud, roster, &f.bout.game, frames, &project);
+                            let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Background, egui::Id::unique("force_hud"))).with_clip_rect(view.rect);
+                            run.draw(&painter, &view, art, hud, roster, &f.bout, f.bout.game.fight.frame, &project);
                         }
                         if let Some(p) = &f.practice {
                             let view = art::Screen::fit(ctx.content_rect());
                             let window = ctx.content_rect();
                             let project = |m: glam::Vec3| project_point(&cam, size, window, &view, m);
                             p.draw(ctx, art, f.bout.phase == Phase::Intro, &project);
+                            // its COMMAND LIST: the player's
+                            if p.commands {
+                                let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("commands"))).with_clip_rect(view.rect);
+                                commands::draw(&painter, &view, art, f.scrolls[0], 0, f.bout.game.bodies[0].model_record, f.characters[0]);
+                                commands::draw_footer(&painter, &view, art, 0);
+                            }
+                        }
+                        if let (Some(p), Some(d)) = (f.ttt_practice.as_ref(), roster.ttt.as_deref()) {
+                            let view = art::Screen::fit(ctx.content_rect());
+                            let hud_view = if wide_hud { art::Screen::fit_wide(ctx.content_rect()) } else { view };
+                            let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Middle, egui::Id::unique("practice"))).with_clip_rect(hud_view.clip());
+                            let name = f.setup.as_ref().and_then(|s| roster.characters.get(s.players[0].0)).map_or("", |c| c.name.as_str());
+                            if let Some(list) = p.commands.as_ref() {
+                                ttt::draw_command_list(&painter, &view, art, d, list, 0, ttt::command_body(&f.bout, 0), true);
+                            } else if p.open {
+                                ttt::draw_practice(&painter, &view, art, d, p);
+                            } else if !matches!(f.bout.phase, Phase::TeamIntro { .. }) {
+                                // (none over the team intro, as PCSX2 shows it; CHAIN TRAINING's result backdrop
+                                // under the HUD, as PCSX2 shows it)
+                                ttt::draw_chain(&painter, &view, art, d, p, ttt::command_body(&f.bout, 0), name);
+                                ttt::draw_practice_hud(&painter, &hud_view, art, d, p);
+                            }
                         }
                         if let (Some(_), true) = (f.pause, f.rules) {
                             draw_rules(ctx, art);
+                        } else if let (Some((c, player)), Some(d), None) = (f.pause, roster.ttt.as_deref(), f.bout.game.ball.as_ref()) {
+                            let view = art::Screen::fit(ctx.content_rect());
+                            let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Middle, egui::Id::unique("pause"))).with_clip_rect(view.rect);
+                            if let Some(lists) = f.commands.as_ref() {
+                                // (each side a player plays: 0x3DD098)
+                                for k in (0..2).filter(|&k| k == 0 || f.bout.cpu[1].is_none()) {
+                                    ttt::draw_command_list(&painter, &view, art, d, &lists[k], k, ttt::command_body(&f.bout, k), false);
+                                }
+                            } else {
+                                ttt::draw_pause(&painter, &view, art, d, &ttt::PAUSE_ITEMS, c, player, f.reset, frames as u32);
+                            }
+                        } else if let (Some((_, player)), true) = (f.pause, f.command_list) {
+                            // the command list: each human's, "PUSH BUTTON TO EXIT" on the pauser's side
+                            let view = art::Screen::fit(ctx.content_rect());
+                            let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Middle, egui::Id::unique("commands"))).with_clip_rect(view.rect);
+                            for k in (0..2).filter(|&k| f.bout.cpu[k].is_none()) {
+                                commands::draw(&painter, &view, art, f.scrolls[k], k, f.bout.game.bodies[k].model_record, f.characters[k]);
+                            }
+                            commands::draw_footer(&painter, &view, art, player);
                         } else if let Some((c, player)) = f.pause {
                             let ball = f.bout.game.ball.is_some();
                             // (no ball_items: the usual items)
                             let items = if ball && !hud.data.pause_ball_items.is_empty() { &hud.data.pause_ball_items } else { &hud.data.pause_items };
-                            draw_pause(ctx, art, items, c, player, frames, ball);
+                            draw_pause(ctx, art, items, pause_items(&roster.screens), c, player, frames, ball);
                         }
                         debug.ui(ctx, &f.bout.game, catalog, &adapter, size);
                     }
@@ -4543,7 +6994,7 @@ impl App {
                         let (at, inputs): (usize, Vec<(String, &kumite_sim::input::InputState)>) = match (tag, fight) {
                             (Some(t), _) => (t.game.played(), t.game.melee.actors.iter().enumerate().map(|(i, a)| (format!("{}P", i + 1), &a.input)).collect()),
                             (None, Some(f)) => (f.bout.played(), f.bout.game.fight.fighters.iter().take(2).enumerate().map(|(i, a)| (format!("P{}", i + 1), &a.input)).collect()),
-                            _ => (0, Vec::new()),
+                            _ => (bowl.map_or(0, |b| b.steps), Vec::new()),
                         };
                         v.ui(ctx, at, &inputs, paused, speed, debug.free_cam.is_some());
                     }
@@ -4564,7 +7015,7 @@ impl App {
                     }
                     if let Some((got, total, _)) = loading {
                         let view = art::Screen::fit(ctx.content_rect());
-                        let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("loading")));
+                        let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("loading")));
                         // bottom right of the 368 x 480 screen
                         art.text(&painter, &view, 0, 6, 352.0 - art.text_w(0, "NOW LOADING"), 436.0, "NOW LOADING", egui::Color32::WHITE);
                         if total > 0 {
@@ -4575,7 +7026,7 @@ impl App {
                     }
                     if let Some(secs) = setup_secs {
                         let view = art::Screen::fit(ctx.content_rect());
-                        let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("setup_clock")));
+                        let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("setup_clock")));
                         let t = format!("{secs:02}");
                         Art::shade(&painter, &view, [160.0, 0.0, 48.0, 30.0], [egui::Color32::from_black_alpha(170); 4]);
                         art.text(&painter, &view, 1, if secs <= 5 && frames & 0x10 != 0 { 2 } else { 6 }, crate::art::CENTRE - art.text_w(1, &t) / 2.0, 4.0, &t, egui::Color32::WHITE);
@@ -4583,18 +7034,37 @@ impl App {
                     // online: the connection's line (CONNECTING, the ping, a desync) under the timer
                     if let Some(t) = &names_line {
                         let view = art::Screen::fit(ctx.content_rect());
-                        let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("net_names")));
+                        let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("net_names")));
                         Art::shade(&painter, &view, [0.0, 452.0, art::SCREEN_W, 22.0], [egui::Color32::from_black_alpha(170); 4]);
-                        art.text(&painter, &view, 0, 6, crate::art::CENTRE - art.text_w(0, t) / 2.0, 456.0, t, egui::Color32::WHITE);
+                        net_art.text(&painter, &view, 0, 6, crate::art::CENTRE - net_art.text_w(0, t) / 2.0, 456.0, t, egui::Color32::WHITE);
                     }
                     if let Some(t) = &net_status {
                         let view = art::Screen::fit(ctx.content_rect());
-                        let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("net_status")));
+                        let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("net_status")));
                         // small, over the timer (its digits start at y 22)
                         let scale = 0.75;
-                        art.text_scaled(&painter, &view, 0, if t.starts_with("PING") { 6 } else { 1 }, crate::art::CENTRE - art.text_w(0, t) * scale / 2.0, 7.0, scale, t, egui::Color32::WHITE);
+                        net_art.text_scaled(
+                            &painter,
+                            &view,
+                            0,
+                            if t.starts_with("PING") { 6 } else { 1 },
+                            crate::art::CENTRE - net_art.text_w(0, t) * scale / 2.0,
+                            7.0,
+                            scale,
+                            t,
+                            egui::Color32::WHITE,
+                        );
                     }
                     debug.toasts(ctx);
+                    #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+                    if at_title && !debug.enabled {
+                        game_data = datascreen::game_data_button(ctx);
+                    }
+                    // (a browser's button is the page's: asked there, taken on the title)
+                    #[cfg(target_arch = "wasm32")]
+                    if crate::gamedata::web::open_asked() && at_title {
+                        game_data = true;
+                    }
                     #[cfg(target_os = "android")]
                     {
                         if let Some(t) = touch.as_mut() {
@@ -4612,6 +7082,10 @@ impl App {
                 {
                     let dp = self.window.as_ref().map_or(1.0, |w| w.scale_factor() as f32);
                     android::touch_ui(self.gamepads.as_mut(), &mut self.game_data, &mut self.debug, android::TouchFrame { touch, top, panel, chosen_size, size: [size[0] as f32, size[1] as f32], dp });
+                }
+                #[cfg(not(target_os = "android"))]
+                {
+                    self.game_data |= game_data;
                 }
                 self.debug.ui_ms = t.elapsed().as_secs_f32() * 1000.0;
                 r.render_with(&cam, &sky, &statics, &models, particles.as_ref(), &lines, Some(&mut frame))
@@ -4906,8 +7380,8 @@ impl RenderStatsExt for kumite_render::RenderStats {
 /// renderer: right-handed look-at, the window's aspect).
 fn project_point(cam: &Camera, size: [u32; 2], window: egui::Rect, view: &art::Screen, p: glam::Vec3) -> Option<(f32, f32)> {
     let aspect = size[0] as f32 / size[1].max(1) as f32;
-    let proj = glam::camera::rh::proj::directx::perspective(cam.fov_y, aspect, 0.05, 400.0);
-    let look = glam::camera::rh::view::look_at_mat4(cam.eye, cam.target, glam::Vec3::Y);
+    let proj = cam.projection(aspect);
+    let look = cam.view();
     let c = proj * look * p.extend(1.0);
     if c.w <= 0.0 {
         return None;
@@ -4918,6 +7392,25 @@ fn project_point(cam: &Camera, size: [u32; 2], window: egui::Rect, view: &art::S
     Some(((px - view.rect.left()) / view.rect.width() * art::SCREEN_W, (py - view.rect.top()) / view.rect.height() * art::SCREEN_H))
 }
 
+/// TARGET's markers (OpenKumite's own, more than two on the stage): a small triangle pointing down over each human
+/// player's foe in the player's colour, filled when locked on, an outline when the game picked it; several over one
+/// foe side by side.
+fn draw_target_marks(ctx: &egui::Context, cam: &Camera, size: [u32; 2], marks: &[(usize, glam::Vec3, bool)]) {
+    let view = art::Screen::fit(ctx.content_rect());
+    let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Background, egui::Id::unique("target_marks"))).with_clip_rect(view.rect);
+    for (k, &(p, at, locked)) in marks.iter().enumerate() {
+        let Some((x, y)) = project_point(cam, size, ctx.content_rect(), &view, at) else { continue };
+        let (j, n) = (marks[..k].iter().filter(|m| m.1 == at).count(), marks.iter().filter(|m| m.1 == at).count());
+        let x = x + 12.0 * (j as f32 - (n - 1) as f32 / 2.0);
+        // (below the bars and names: a close camera puts a foe's head up among them)
+        let y = y.max(125.0);
+        let c = tagrun::PLAYER_COLOURS[p.min(3)];
+        let tri = vec![view.pos(x - 5.0, y - 10.0), view.pos(x + 5.0, y - 10.0), view.pos(x, y)];
+        let (fill, edge) = if locked { (c, egui::Color32::BLACK) } else { (egui::Color32::TRANSPARENT, c) };
+        painter.add(egui::Shape::convex_polygon(tri, fill, egui::Stroke::new(1.5, edge)));
+    }
+}
+
 /// What a Force stage's step needs of its run (the same on every computer online).
 struct ForceCtx {
     difficulty: usize,
@@ -4925,29 +7418,46 @@ struct ForceCtx {
     selection: usize,
     player_char: usize,
     player: (usize, usize),
+    met: Vec<usize>,
+    /// Co-op's other players (roster indices).
+    others: Vec<usize>,
 }
 
 impl ForceCtx {
     fn of(run: &forcerun::ForceRun) -> Self {
-        Self { difficulty: run.difficulty, index: run.index, selection: run.selection, player_char: run.player_char, player: run.player }
+        let others = run.partner.iter().map(|p| p.0).chain(run.more_players.iter().flatten().map(|p| p.0)).collect();
+        Self { difficulty: run.difficulty, index: run.index, selection: run.selection, player_char: run.player_char, player: run.player, met: run.met.clone(), others }
     }
 }
 
-/// A Force stage's bosses for `players` (`first`, the stage's own; more players: a boss each, the next stages'
-/// bosses beside it, none twice); for fewer players, the first of those for more.
-fn force_boss_picks(data: &kumite_game::force::ForceData, ctx: &ForceCtx, first: (usize, usize), players: usize) -> Vec<(usize, usize)> {
-    let mut picks = vec![first];
-    let n = data.final_index().max(1);
-    let all = data.boss_characters();
-    let new = |c: usize, picks: &[(usize, usize)]| picks.iter().all(|&(p, _)| p != c);
-    for j in 1..players {
-        // the next stages' bosses in turn, the first one not in the fight yet; a route of one boss (the Tekken 2
-        // players') any of Force's bosses, from one by the stage on (never the same character twice)
-        let boss = |o: usize| data.boss(ctx.selection, ctx.player_char, (ctx.index + j + o) % n);
-        let other = || (0..all.len()).map(|o| all[(ctx.index * 3 + j + o) % all.len()]).find(|&c| new(c, &picks)).map(|c| (c, usize::from(c == ctx.player_char)));
-        let pick = (0..n).map(boss).find(|&(c, _)| new(c, &picks)).or_else(other).unwrap_or_else(|| {
-            let (c, k) = boss(0);
-            (c, if picks.contains(&(c, k)) { k + 1 } else { k })
+/// A Force stage's bosses for `players` (`first`, the stage's own by the PS1's table; more players: a boss each).
+/// No boss of an earlier stage of the run comes again (OpenKumite's own: co-op and Tekken Tag; Tekken 3 alone keeps the
+/// PS1's table, which has a few, e.g. Nina's Anna twice); the others are none of the later stages' own, from Force's
+/// bosses (Tekken Tag: its roster); in co-op none is a player's own character. For fewer players, the first of those
+/// for more.
+fn force_boss_picks(roster: &Roster, data: &kumite_game::force::ForceData, ctx: &ForceCtx, first: (usize, usize), players: usize) -> Vec<(usize, usize)> {
+    let n = data.final_index();
+    let pool: Vec<usize> = match roster.ttt {
+        Some(_) => roster.characters.iter().map(|c| c.id).filter(|&c| c != data.constants.last.character).collect(),
+        None => data.boss_characters(),
+    };
+    let later: Vec<usize> = (ctx.index + 1..n).map(|i| data.boss(ctx.selection, ctx.player_char, i).0).collect();
+    let fresh = roster.ttt.is_some() || players > 1;
+    let own: Vec<usize> = if !ctx.others.is_empty() { std::iter::once(ctx.player_char).chain(ctx.others.iter().filter_map(|&i| roster.characters.get(i).map(|c| c.id))).collect() } else { Vec::new() };
+    let mut picks = Vec::new();
+    if !(fresh && ctx.met.contains(&first.0)) && !own.contains(&first.0) {
+        picks.push(first);
+    }
+    while picks.len() < players {
+        let new = |c: &usize| !ctx.met.contains(c) && !own.contains(c) && picks.iter().all(|&(p, _)| p != *c);
+        let from = ctx.index * 3 + picks.len();
+        let order = || (0..pool.len()).map(|o| pool[(from + o) % pool.len()]);
+        // (Tekken 3's bosses all met or played: the roster's others)
+        let rest = || roster.characters.iter().map(|c| c.id).filter(|&c| c != data.constants.last.character);
+        let pick = order().find(|c| new(c) && !later.contains(c)).or_else(|| order().find(new)).or_else(|| rest().find(new)).map(|c| (c, usize::from(c == ctx.player_char))).unwrap_or_else(|| {
+            // (every one met: the stage's own again, in another costume)
+            let k = picks.iter().filter(|&&(c, _)| c == first.0).count();
+            (first.0, first.1 + k)
         });
         picks.push(pick);
     }
@@ -4989,6 +7499,7 @@ fn force_sim(
     if ko_boss && st.boss_phase && fighting {
         bout.game.fight.fighters[1].health = 0;
     }
+    st.target_held = fighting && bout.cpu[0].is_none() && bout.last_pads[0].buttons & kumite_sim::input::TARGET != 0;
     st.step(&mut bout.game, fighting, won);
     let model_of = |c: usize, k: usize| roster.by_id(c).and_then(|r| r.costumes.get(k.min(r.costumes.len().saturating_sub(1))).copied());
     let (d, l) = (ctx.difficulty, st.data.ai_level(ctx.index));
@@ -4999,12 +7510,12 @@ fn force_sim(
             match e {
                 ForceEvent::Swapped => bout.swap_cpus(),
                 ForceEvent::LoadBoss(ch, cos) => {
-                    // more players (OpenKumite's own): a boss each, the next stages' bosses beside this one's
-                    let picks = force_boss_picks(&st.data, ctx, (ch, cos), bout.game.players().len());
+                    // more players (OpenKumite's own): a boss each, none met at an earlier stage
+                    let picks = force_boss_picks(roster, &st.data, ctx, (ch, cos), bout.game.players().len());
                     let actors: Vec<kumite_game::Actor> = picks.iter().filter_map(|&(c, k)| cached_actor(assets, cache, model_of(c, k)?)).collect();
                     if actors.len() == picks.len() {
                         if actors.len() == 1 {
-                            st.set_boss(&mut bout.game, &actors[0], (ch, cos));
+                            st.set_boss(&mut bout.game, &actors[0], picks[0]);
                         } else {
                             st.set_bosses(&mut bout.game, &actors, &picks);
                             bout.extra_cpu = Some(kumite_sim::ai::Ai::new(d, l, 1));
@@ -5022,7 +7533,10 @@ fn force_sim(
                 // load of each is a read inside the rollback step; extra stages come from players' own data
                 ForceEvent::LoadBosses { pool, n } => {
                     let n = n.max(bout.game.players().len());
-                    let mut pool: Vec<usize> = pool.iter().copied().filter(|&c| roster.by_id(c).is_some()).collect();
+                    let pool: Vec<usize> = pool.iter().copied().filter(|&c| roster.by_id(c).is_some()).collect();
+                    // (none met at an earlier stage, while the pool has enough others)
+                    let fresh: Vec<usize> = pool.iter().copied().filter(|c| !ctx.met.contains(c)).collect();
+                    let mut pool = if fresh.len() >= n { fresh } else { pool };
                     let mut picks = Vec::new();
                     while picks.len() < n && !pool.is_empty() {
                         st.rng = st.rng.wrapping_mul(0x41C6_4E6D).wrapping_add(12345);
@@ -5071,7 +7585,9 @@ fn stage_lights(gd: &Path) -> std::collections::HashMap<usize, (Option<kumite_re
                 let sh = s.get("shadow")?;
                 let t = &sh["toward"];
                 let toward = glam::Vec3::new(f(&t[0]), f(&t[1]), f(&t[2])).normalize_or_zero();
-                return Some((id, (None, Some(kumite_render::Shadow { toward, floor: 0.0, colour: rgb(&sh["colour"]) }), None)));
+                // (Tekken Tag's: the floor darkened by its `alpha`)
+                let alpha = sh["alpha"].as_f64().map(|a| a.clamp(0.0, 1.0) as f32);
+                return Some((id, (ttt_light(&s["lights"]), Some(kumite_render::Shadow { toward, floor: 0.0, colour: rgb(&sh["colour"]), alpha }), None)));
             };
             let amb = (l["ambient"].as_u64()? >> 4) as f32 / 256.0;
             let key = &l["key_color_rgb"];
@@ -5083,22 +7599,81 @@ fn stage_lights(gd: &Path) -> std::collections::HashMap<usize, (Option<kumite_re
                 key: glam::Vec3::new(f(&key[0]), f(&key[1]), f(&key[2])) / 256.0,
                 toward,
                 material: glam::Vec3::new(f(&mat[0]), f(&mat[1]), f(&mat[2])) / 128.0,
+                more: None,
             };
             let sa = &l["shadow_angles"];
             let turn = |v: f32| v * std::f32::consts::TAU / 4096.0;
             let (b, a) = (turn(f(&sa[0])), turn(f(&sa[1])));
             // (the game's axes to the metres': y up, z flipped)
-            let shadow = kumite_render::Shadow { toward: glam::Vec3::new(a.cos() * b.cos(), b.sin(), -(a.sin() * b.cos())), floor: 0.0, colour: rgb(&l["unknown_10"]) };
+            let shadow = kumite_render::Shadow { toward: glam::Vec3::new(a.cos() * b.cos(), b.sin(), -(a.sin() * b.cos())), floor: 0.0, colour: rgb(&l["unknown_10"]), alpha: None };
             let blob = [0, 1, 2].map(|k| l["unknown_18"][k].as_u64().unwrap_or(0) as u8);
             Some((id, (Some(light), Some(shadow), Some(blob))))
         })
         .collect()
 }
 
+/// Tekken Tag's `lights` (stages.json): towards each of three, their colours and the ambient, 128 = 1.
+fn ttt_light(ls: &serde_json::Value) -> Option<kumite_render::StageLight> {
+    let v = |a: &serde_json::Value| glam::Vec3::new(art::num(&a[0]), art::num(&a[1]), art::num(&a[2]));
+    let lit = |k: usize| (v(&ls["colour"][k]) / 128.0, v(&ls["toward"][k]));
+    ls.is_object().then(|| kumite_render::StageLight { ambient: v(&ls["ambient"]) / 128.0, key: lit(0).0, toward: lit(0).1, material: glam::Vec3::ONE, more: Some([lit(1), lit(2)]) })
+}
+
+/// Tekken Tag's scenes' lights by arena (stages.json `scene_lights`, 0x455170: a fight's fighters and an ending's
+/// actors are lit with them, 0x353E60) and each character's grey for light 2 (`fill`, 0x4550C0); none in an older pack.
+fn scene_lights(gd: &Path) -> (std::collections::HashMap<usize, kumite_render::StageLight>, Vec<f32>) {
+    let json: serde_json::Value = kumite_fs::read(&gd.join("stages.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    let lights = json["stages"].as_array().into_iter().flatten().filter_map(|s| Some((s["id"].as_u64()? as usize, ttt_light(&s["scene_lights"])?))).collect();
+    (lights, json["fill"].as_array().into_iter().flatten().map(art::num).collect())
+}
+
+/// Tekken Force's end on Tekken Tag's message page: `head`, the run's score, each co-op player's; then its RECORDS
+/// (the PS1's Force result and GAME OVER go to the ranking; Tekken Tag's GAME OVER to its RECORDS).
+fn force_message(head: &str, score: u32, players: &[(usize, u32)]) -> Screen {
+    let lines = [head.to_string(), format!("SCORE {score}")].into_iter().chain(players.iter().map(|(n, p)| format!("{n}P {p}"))).collect();
+    let then = Box::new(ttt::Page::Records { page: 0, scroll: 0, attract: true });
+    Screen::Ttt(Box::new(ttt::Front { page: ttt::Page::Message { lines, frame: 0, then, music: None }, frame: 0 }))
+}
+
 /// The stage's light and the fighters' shadows on a camera.
 fn scene_lighting(cam: &mut Camera, scene: &Scene) {
     cam.light = scene.light;
+    // (a bolt of arena 4's lightning near the screen's centre: lights 0 and 1 with x and z negated, 0x353758)
+    if let (Some(l), true) = (cam.light.as_mut(), scene.weather.as_ref().is_some_and(|w| w.lit())) {
+        let flip = |v: glam::Vec3| glam::Vec3::new(-v.x, v.y, -v.z);
+        l.toward = flip(l.toward);
+        if let Some(m) = l.more.as_mut() {
+            m[0].1 = flip(m[0].1);
+        }
+    }
+    // (Tekken Tag's arenas, one z-buffer with the floor: their fog, and drawn on the frame's sRGB bytes as the GS does)
+    cam.fog = scene.fog;
+    cam.gamma = scene.sky_floor_depth;
     cam.shadow = scene.shadow.filter(|_| shadows_shown(cam));
+}
+
+/// Ball's strip's turns: its x and u at each turn's edge (turns of the picture's width). The middle two
+/// repeat as the original's; the outer ones mirror them, so a window wider than 4:3 shows no join of the picture's ends.
+const STRIP_TURNS: [(f32, f32); 5] = [(-1.0, 1.0), (0.0, 0.0), (1.0, 1.0), (2.0, 2.0), (3.0, 1.0)];
+
+/// Where Ball's strip's x 0 goes, in texels from the screen's middle, for the texel scroll: the 4:3 picture's left
+/// edge (184 texels left of the middle) shows texel scroll + 64 in the first repeated turn, or in the second when the
+/// join of the turns lies outside the picture nearer its right edge than its left (the mirrored turn on that side).
+fn strip_x(scroll: f32) -> f32 {
+    let left = (scroll + 64.0).rem_euclid(1024.0);
+    let turn = if (328.0..=656.0).contains(&left) { 1024.0 } else { 0.0 };
+    -(left + turn + 184.0)
+}
+
+/// Force's final stage: the far edge (game z) of the floor its black fill leaves (0x800B4A60, OT 0x3F0 over the
+/// floor): rows 20 to 4 above the screen row Y of the floor point 2500 ahead of the eye (0x80082758; H 500, OFY 240,
+/// the view's Y row 7122 / 4096), so the floor shows from row Y + 4, where it lies at this z.
+fn force_final_floor_z(v: &kumite_sim::camera::View) -> f64 {
+    let p = v.pitch as f64 * std::f64::consts::TAU / 4096.0;
+    let (s, c, ys, dy) = (p.sin(), p.cos(), 7122.0 / 4096.0, -v.eye[1] as f64);
+    let row = |d: f64| 240.0 + 500.0 * ys * (c * dy - s * d) / (s * dy + c * d);
+    let q = ((row(2500.0 - v.eye[2] as f64).floor() + 4.0) - 240.0) / 500.0;
+    v.eye[2] as f64 + dy * (ys * c - q * s) / (ys * s + q * c)
 }
 
 /// The shadows are drawn only while the camera looks no more than 0xEF (21 degrees) up (0x80048E9C's flag
@@ -5119,24 +7694,48 @@ fn stage_view(cam: &mut Camera, scene: &Scene, pair: [glam::Vec3; 2], free_cam: 
     cam.sky_y_scale = scene.sky_y_scale;
     cam.sky_first = scene.sky_first;
     cam.background = Some(scene.background);
-    // Ball's 2D sky strip (0x800B5A48): a drum around the camera, its bottom on the point
-    // `ahead` in front at the strip's height, `px` screen rows tall; drawn before the floor
+    // Ball's 2D sky strip (0x800B5A48): flat on the screen, `px` rows tall, its bottom on the point `ahead` from the
+    // court's middle along the view at the strip's height (the original adds the eye unshifted to the 4096-scaled
+    // offset: the point ignores where the eye stands); its left edge at texel scroll + 64, scroll = the eye across
+    // the view / 96 less half the yaw. Over the floor (its OT 1008, the floor's further)
     if let Some([ahead, y, px]) = scene.strip {
-        let radius = ahead / kumite_game::UNITS;
-        let h = px * radius * (cam.fov_y * 0.5).tan() / 240.0;
-        cam.sky = glam::Mat4::from_translation(glam::Vec3::new(cam.eye.x, -y / kumite_game::UNITS, cam.eye.z)) * glam::Mat4::from_scale(glam::Vec3::new(radius, h, radius));
-        // the original's floor is a finite 10 x 10 tile patch around the midpoint (0x8004994C):
-        // the strip shows beyond it
-        let tile = 1.8;
-        let (x0, z0) = (((mid.x / tile).floor() - 5.0) * tile, ((mid.z / tile).floor() - 5.0) * tile);
-        cam.floor_clip = Some([x0, x0 + 10.0 * tile, z0, z0 + 10.0 * tile]);
+        let f = glam::Vec2::new(cam.target.x - cam.eye.x, cam.target.z - cam.eye.z).normalize_or_zero();
+        let view = cam.view();
+        let p = view.transform_point3(glam::Vec3::new(f.x * ahead, -y, f.y * ahead) / kumite_game::UNITS);
+        let d = (-p.z).max(0.1);
+        // shortcut: the yaw taken from 0, the original's from the round's start (0 on the court)
+        let yaw = (-f.x).atan2(-f.y) * 4096.0 / std::f32::consts::TAU;
+        let scroll = ((cam.eye.z * f.x - cam.eye.x * f.y) * kumite_game::UNITS / 96.0 - yaw / 2.0).rem_euclid(1024.0);
+        let t = (cam.fov_y * 0.5).tan();
+        let (kx, ky) = (d * t * 4.0 / 3.0 / 184.0, px * d * t / 240.0);
+        let place = glam::Mat4::from_translation(glam::Vec3::new(strip_x(scroll) * kx, p.y, -d)) * glam::Mat4::from_scale(glam::Vec3::new(kx, ky, 1.0));
+        cam.sky = view.inverse() * place;
+        // (no cut of the floor: the strip covers it far off, and the PS1 shows sand to the screen's foot from the
+        // round's far opening shot)
+        (cam.sky_y_scale, cam.sky_first, cam.sky_cull) = (1.0, false, false);
+    }
+    // an arcade stage: its model around the fighters' midpoint (x, z; 0x801D9118 of the arcade program), drawn after
+    // the floor, hidden where the floor lies nearer (the helipad's tower below its deck, as the arcade shows it)
+    if scene.sky_model {
+        cam.sky = glam::Mat4::from_translation(glam::Vec3::new(mid.x, 0.0, mid.z));
+        (cam.sky_y_scale, cam.sky_first, cam.sky_cull, cam.sky_depth) = (1.0, false, scene.sky_cull, true);
+    }
+    // Force's backdrop wall, the original's 2D strip (0x800B4914): drawn first, the floor over it up to the wall; not
+    // turned by the camera's roll but stepped up along the screen (its posts stay upright)
+    if let Some(z) = scene.wall_z {
+        let level = glam::camera::rh::view::look_at_mat4(cam.eye, cam.target, glam::Vec3::Y);
+        // (x and y scaled so its foot stays on the turned floor's far edge)
+        let (sin, cos) = cam.roll.sin_cos();
+        let shear = glam::Mat4::from_cols(glam::Vec4::new(cos, sin, 0.0, 0.0), glam::Vec4::new(0.0, 1.0 / cos, 0.0, 0.0), glam::Vec4::Z, glam::Vec4::W);
+        cam.sky = cam.view().inverse() * shear * level;
         (cam.sky_y_scale, cam.sky_first, cam.sky_cull) = (1.0, true, false);
+        cam.floor_clip = Some([-1e6, 1e6, z, 1e6]);
     }
     // an extra stage (0x80084560): the panorama drum around the camera, drawn first; the floor only on
     // the 10 x 10 tile patch around the midpoint snapped to whole tiles (0x80082E60 / 0x8008364C)
     if scene.camera_drum {
-        cam.sky = glam::Mat4::from_translation(cam.eye);
-        (cam.sky_y_scale, cam.sky_first, cam.sky_cull) = (1.0, true, false);
+        cam.sky = drum_place(cam);
+        (cam.sky_y_scale, cam.sky_first, cam.sky_cull, cam.sky_rows) = (1.0, true, false, true);
     }
     // an arena with walls: the camera stays over the free floor. From the fighters' midpoint towards the eye,
     // the free run h (to 0.3 m short of the first blocked cell); when the eye's distance D does not fit, it
@@ -5175,6 +7774,8 @@ fn stage_view(cam: &mut Camera, scene: &Scene, pair: [glam::Vec3; 2], free_cam: 
         let h = n * tile / 2.0;
         cam.floor_clip = Some([cx - h, cx + h, cz - h, cz + h]);
     }
+    cam.floor_levels =
+        scene.floor_levels.map(|l| kumite_render::FloorLevels { limits: l.limits, half: l.half, cell: l.cell, window: l.window.unwrap_or([0.0; 2]), reach: l.reach, centre: [mid.x, mid.z] });
     // the floor is laid around the midpoint (0x8004994C), so the arena never ends
     if let Some([px, pz]) = scene.floor_period {
         let snap = |v: f32, p: f32| (v / p).round() * p;
@@ -5182,15 +7783,57 @@ fn stage_view(cam: &mut Camera, scene: &Scene, pair: [glam::Vec3; 2], free_cam: 
     }
 }
 
-/// The pause items shown: screens.json hud.pause.items' CANCEL and RESET (COMMAND, the move list, is not done);
-/// Ball adds ball_items' RULES.
-const PAUSE_ITEMS: [usize; 2] = [0, 2];
+/// An extra stage's drum around the camera, drawn in screen space as the original does (0x80084560): turned by the
+/// yaw alone, its rows straight (`Camera::sky_rows`), moved down the screen by 597 tan(pitch) (s5) as the camera
+/// looks up (Gun Jack's flight, #353), not turned with the pitch.
+fn drum_place(cam: &Camera) -> glam::Mat4 {
+    let f = cam.target - cam.eye;
+    let flat = glam::Vec3::new(f.x, 0.0, f.z);
+    if flat.length() < 1e-3 {
+        return glam::Mat4::from_translation(cam.eye);
+    }
+    // (view space: y moved by tan(pitch) a unit of depth)
+    let shift = glam::Mat4::from_cols(glam::Vec4::X, glam::Vec4::Y, glam::Vec4::new(0.0, f.y / flat.length(), 1.0, 0.0), glam::Vec4::W);
+    let level = glam::camera::rh::view::look_at_mat4(glam::Vec3::ZERO, flat, glam::Vec3::Y);
+    cam.view().inverse() * glam::Mat4::from_rotation_z(cam.roll) * shift * level
+}
+
+/// An arcade sky picture's top row on the 480-row screen for a camera pitch (4096 a turn, down positive):
+/// `SkyPicture`'s, not held at `max_y` (the arcade's cameras never look up so far, the PS1's win poses do, Gun Jack's
+/// flight, #353: the picture follows the pitch, its top row's colour above it, `stage_scene_with`).
+fn sky_row(p: &kumite_assets::SkyPicture, pitch: f32) -> f32 {
+    let y = -pitch * p.pitchmul / 256.0 + p.ybase;
+    p.min_y.map_or(y, |m| y.max(m))
+}
+
+/// Round state 9 on the PS1: the fight's last picture holds, still, while what follows loads (vsyncs from the result's
+/// end): the arcade cleared 164 (the ending), a Team Battle match 70 (the next member or the results, #347), the next
+/// Survival, Arcade or Time Attack opponent as long (the same VS screen's load); 0: none. `cpu`: the sides the CPU
+/// plays.
+fn load_hold(setup: Option<&menu::FightSetup>, ladder: usize, phase: Phase, cpu: [bool; 2]) -> u32 {
+    match (setup, phase) {
+        (Some(s), Phase::MatchOver { winner: Some(w) }) if !cpu[w] && cpu[1 - w] && s.mode == Mode::Arcade && s.level + 1 >= ladder => menu::ENDING_HOLD,
+        (Some(s), Phase::MatchOver { .. }) if s.mode == Mode::TeamBattle => menu::LOAD_HOLD,
+        (Some(s), Phase::MatchOver { winner: Some(w) }) if !cpu[w] && matches!(s.mode, Mode::Arcade | Mode::TimeAttack | Mode::Survival) => menu::LOAD_HOLD,
+        _ => 0,
+    }
+}
+
+/// The pause items shown: screens.json hud.pause.items' CANCEL, COMMAND and RESET (COMMAND only with a pack that has
+/// the command lists, format 20); Ball adds ball_items' RULES.
+fn pause_items(screens: &serde_json::Value) -> &'static [usize] {
+    if screens["hud"]["commands"]["lists"].is_object() {
+        &[0, 1, 2]
+    } else {
+        &[0, 2]
+    }
+}
 
 /// The game's pause box (0x800780BC): a grey-edged navy box with the items in font 0 (the selected one red),
 /// and "nP PAUSE" blinking in font 1 on the side of the player who paused.
 /// Ball's rules card (0x800B3BC0): a black shadow, a white border and the card (record 55's picture).
 fn draw_rules(ctx: &egui::Context, art: &Art) {
-    let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Middle, egui::Id::new("rules")));
+    let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Middle, egui::Id::unique("rules")));
     let v = art::Screen::fit(ctx.content_rect());
     let painter = painter.with_clip_rect(v.rect);
     Art::shade(&painter, &v, [60.0, 132.0, 264.0, 220.0], [egui::Color32::BLACK; 4]);
@@ -5202,11 +7845,11 @@ fn draw_rules(ctx: &egui::Context, art: &Art) {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn draw_pause(ctx: &egui::Context, art: &Art, items: &[String], cursor: usize, player: usize, frame: u64, ball: bool) {
-    let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Middle, egui::Id::new("pause")));
+fn draw_pause(ctx: &egui::Context, art: &Art, items: &[String], shown: &[usize], cursor: usize, player: usize, frame: u64, ball: bool) {
+    let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Middle, egui::Id::unique("pause")));
     let v = art::Screen::fit(ctx.content_rect());
     let painter = painter.with_clip_rect(v.rect);
-    let mut shown: Vec<&str> = PAUSE_ITEMS.iter().map(|&k| items.get(k).map_or("", String::as_str)).collect();
+    let mut shown: Vec<&str> = shown.iter().map(|&k| items.get(k).map_or("", String::as_str)).collect();
     if ball {
         shown.push(items.get(3).map_or("RULES", String::as_str));
     }
@@ -5214,6 +7857,12 @@ fn draw_pause(ctx: &egui::Context, art: &Art, items: &[String], cursor: usize, p
     Art::shade(&painter, &v, [147.0, 98.0, 74.0, 9.0 + 20.0 * n], [egui::Color32::from_gray(0xE0); 4]);
     Art::shade(&painter, &v, [148.0, 100.0, 72.0, 5.0 + 20.0 * n], [egui::Color32::from_rgb(0, 0x10, 0x30); 4]);
     for (k, item) in shown.iter().enumerate() {
+        // (a game without the fonts' tables, Tekken Tag: OpenKumite's words in egui's font)
+        if art.fonts.is_empty() {
+            let c = if k == cursor { egui::Color32::from_rgb(255, 80, 60) } else { egui::Color32::WHITE };
+            painter.text(v.pos(crate::art::CENTRE, 104.0 + 20.0 * k as f32), egui::Align2::CENTER_TOP, ["CONTINUE", "QUIT", "RULES"][k.min(2)], egui::FontId::proportional(v.rect.height() / 30.0), c);
+            continue;
+        }
         let colour = if k == cursor { 2 } else { 6 };
         art.text(&painter, &v, 0, colour, crate::art::CENTRE - (9 * item.len() / 2) as f32, 104.0 + 20.0 * k as f32, item, egui::Color32::WHITE);
     }
@@ -5224,7 +7873,10 @@ fn draw_pause(ctx: &egui::Context, art: &Art, items: &[String], cursor: usize, p
     }
 }
 
-/// `--keys "30:start,60:b1,90:shot"`: menu keys (up down left right start back b1..b4) or a screenshot
+/// `--keys`' SELECT (Backspace held for a step; headless only).
+const SELECT_KEY: usize = usize::MAX;
+
+/// `--keys "30:start,60:b1,90:shot"`: menu keys (up down left right start back b1..b5) or a screenshot
 /// (`shot`) at drawn-frame numbers.
 /// `--keys "30:down,40:p3:start"`: frame:key (1P's), or frame:pN:key (player N's).
 fn parse_keys(s: &str) -> Result<Vec<(u64, usize, Option<Key>)>> {
@@ -5242,8 +7894,13 @@ fn parse_keys(s: &str) -> Result<Vec<(u64, usize, Option<Key>)>> {
             "right" => Some(Key::Right),
             "start" => Some(Key::Start),
             "back" => Some(Key::Back),
-            "b1" | "b2" | "b3" | "b4" => Some(Key::Button(k[1..].parse::<usize>()? - 1)),
+            "b1" | "b2" | "b3" | "b4" | "b5" => Some(Key::Button(k[1..].parse::<usize>()? - 1)),
             "shot" => None,
+            // (SELECT held for one step, headless: a shot's None for the player SELECT_KEY)
+            "select" => {
+                out.push((f.parse()?, SELECT_KEY, None));
+                continue;
+            }
             other => anyhow::bail!("--keys: unknown key {other:?}"),
         };
         out.push((f.parse()?, player, key));
@@ -5266,23 +7923,69 @@ fn parse_play(s: &str) -> Result<Vec<(u64, usize, String)>> {
     Ok(out)
 }
 
-/// The effect atlas from the converted hit-spark sheets' index maps (EXE pictures 007 / 008).
-fn effect_atlas(r: &Renderer, pictures: &Path) -> Option<Arc<kumite_render::Texture>> {
+/// The effect atlas from the converted hit-spark sheets' index maps (EXE pictures 007 / 008); `smooth`: filtered, as
+/// the PS2 draws Tekken Tag's characters' sheets (PCSX2's Devil's eye flare shows no texel steps).
+fn effect_atlas(r: &Renderer, file: &Path, smooth: bool) -> Option<Arc<kumite_render::Texture>> {
     // the effect cells in the game's palettes (export_effects)
-    let mut dec = png::Decoder::new(std::io::Cursor::new(kumite_fs::read(&pictures.join("effects/atlas.png")).ok()?));
+    let mut dec = png::Decoder::new(std::io::Cursor::new(kumite_fs::read(file).ok()?));
     dec.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
     let mut reader = dec.read_info().ok()?;
     let mut buf = vec![0; reader.output_buffer_size()?];
     let info = reader.next_frame(&mut buf).ok()?;
-    (info.color_type == png::ColorType::Rgba).then(|| r.texture(info.width, info.height, &buf[..(info.width * info.height * 4) as usize]))
+    let rgba = &buf[..(info.width * info.height * 4) as usize];
+    (info.color_type == png::ColorType::Rgba).then(|| if smooth { r.texture_smooth(info.width, info.height, rgba) } else { r.texture(info.width, info.height, rgba) })
+}
+
+/// An arcade stage's sky for the camera (`SkyPicture`): the panorama scrolled by the yaw and moved by the pitch, the
+/// plain colours above and below it, as the renderer's backdrop (the 4:3 picture's space; rows of its 480, columns
+/// of its 512).
+fn sky_backdrop(cam: &Camera, scene: &Scene) -> Vec<(Arc<kumite_render::Texture>, Vec<StaticVertex>)> {
+    let Some((p, picture, [w, h], white)) = scene.sky_picture.as_ref() else { return Vec::new() };
+    let f = (cam.target - cam.eye).normalize_or_zero();
+    let turn = 4096.0 / std::f32::consts::TAU;
+    let (yaw, pitch) = (f.x.atan2(-f.z) * turn, -f.y.clamp(-1.0, 1.0).asin() * turn);
+    // a full turn in columns: 512 a `fov`; a picture of a whole number of tiles just short of that (two of the
+    // arcade game's, where its sky jumps as the yaw wraps) is turned once a turn instead: no jump, 2 % slower at most
+    let turn = 512.0 * 360.0 / p.fov;
+    let scroll = yaw / 4096.0 * if (turn - w).abs() < 64.0 { *w } else { turn };
+    let y = sky_row(p, pitch);
+    // (x to either side of the picture: a window up to four times as wide)
+    const SIDE: f32 = 4.0;
+    let quad = |rows: [f32; 2], u: [f32; 2], v: [f32; 2], colour: [f32; 3]| -> Vec<StaticVertex> {
+        let at = |x: f32, k: usize| StaticVertex {
+            pos: [x, 1.0 - rows[k] / 240.0, 0.0],
+            uv: [if x < 0.0 { u[0] } else { u[1] }, v[k]],
+            color: [colour[0], colour[1], colour[2], 1.0],
+            cell: [0.0; 4],
+            normal: [0.0; 4],
+        };
+        vec![at(-SIDE, 0), at(-SIDE, 1), at(SIDE, 0), at(SIDE, 0), at(-SIDE, 1), at(SIDE, 1)]
+    };
+    // (a colour of the game's, as the textures' are: to the linear light the picture is drawn in)
+    let lin = |v: f32| if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) };
+    let plain = |c: [u8; 3]| c.map(|x| lin(x as f32 / 255.0));
+    let mut out = Vec::new();
+    let column = |x: f32| (scroll + (x + 1.0) * 256.0) / w;
+    if let (Some(c), true) = (p.top, y > 0.0) {
+        out.push((white.clone(), quad([0.0, y], [0.5; 2], [0.5; 2], plain(c))));
+    }
+    out.push((picture.clone(), quad([y, y + h], [column(-SIDE), column(SIDE)], [0.0, 1.0], [1.0; 3])));
+    // (to the screen's foot: the floor below row 360 is off the screen when the camera looks up)
+    if let (Some(c), true) = (p.bottom, y + h < 480.0) {
+        out.push((white.clone(), quad([(y + h).max(0.0), 480.0], [0.5; 2], [0.5; 2], plain(c))));
+    }
+    out
 }
 
 /// Effect sprites as triangles: camera-facing quads, or quads flat on the floor (turned by their angle).
-fn effect_quads(sprites: &[kumite_game::vfx::Sprite], (cols, rows): (u32, u32), cam: &Camera, alpha: &mut Vec<StaticVertex>, add: &mut Vec<StaticVertex>) {
+fn effect_quads(sprites: &[kumite_game::vfx::Sprite], (cols, rows): (u32, u32), cam: &Camera, alpha: &mut Vec<StaticVertex>, add: &mut Vec<StaticVertex>, blend: &mut Vec<StaticVertex>) {
     use kumite_game::vfx::Blend;
     let forward = (cam.target - cam.eye).normalize_or_zero();
     let right = forward.cross(glam::Vec3::Y).normalize_or_zero();
     let up = right.cross(forward).normalize_or_zero();
+    // (2D sprites: upright on the screen whatever the camera's roll)
+    let (sin, cos) = cam.roll.sin_cos();
+    let (right, up) = (right * cos - up * sin, right * sin + up * cos);
     for s in sprites {
         // drawn `nearer` the camera along the line of sight, scaled to keep its place and size on screen
         let depth = (s.pos - cam.eye).dot(forward);
@@ -5295,10 +7998,27 @@ fn effect_quads(sprites: &[kumite_game::vfx::Sprite], (cols, rows): (u32, u32), 
         if s.mirror {
             std::mem::swap(&mut u0, &mut u1);
         }
-        let corner = |dx: f32, dy: f32, u: f32, v: f32| StaticVertex { pos: (pos + right * dx * h + up * dy * h).to_array(), uv: [u, v], color: s.color };
+        let corner = |dx: f32, dy: f32, u: f32, v: f32| StaticVertex { pos: (pos + right * dx * h + up * dy * h).to_array(), uv: [u, v], color: s.color, cell: [0.0; 4], normal: [0.0; 4] };
         let quad = [corner(-1.0, 1.0, u0, v0), corner(1.0, 1.0, u1, v0), corner(-1.0, -1.0, u0, v1), corner(1.0, -1.0, u1, v1)];
-        let out = if s.blend == Blend::Add { &mut *add } else { &mut *alpha };
+        let out = match s.blend {
+            Blend::Add => &mut *add,
+            Blend::Half => &mut *alpha,
+            Blend::Alpha => &mut *blend,
+        };
         out.extend([quad[0], quad[2], quad[1], quad[1], quad[2], quad[3]]);
+    }
+}
+
+/// Strips along segments (Devil's beam), as wide across the picture as their half width each side, added.
+fn ribbon_quads<'a>(ribbons: impl Iterator<Item = &'a kumite_game::vfx::Ribbon>, (cols, rows): (u32, u32), cam: &Camera, add: &mut Vec<StaticVertex>) {
+    for b in ribbons {
+        // across the segment as the eye sees it
+        let side = (b.to - b.from).cross(cam.eye - (b.from + b.to) * 0.5).normalize_or_zero() * b.half;
+        let (u0, v0) = ((b.cell % cols) as f32 / cols as f32, (b.cell / cols) as f32 / rows as f32);
+        let (u1, v1) = (u0 + 1.0 / cols as f32, v0 + 1.0 / rows as f32);
+        let corner = |p: glam::Vec3, u: f32, v: f32| StaticVertex { pos: p.to_array(), uv: [u, v], color: [1.0; 4], cell: [0.0; 4], normal: [0.0; 4] };
+        let q = [corner(b.from - side, u0, v0), corner(b.to - side, u1, v0), corner(b.from + side, u0, v1), corner(b.to + side, u1, v1)];
+        add.extend([q[0], q[2], q[1], q[1], q[2], q[3]]);
     }
 }
 
@@ -5720,12 +8440,14 @@ impl App {
                 let in_menu = self.in_menu();
                 if state == ElementState::Pressed && !repeat {
                     // Force: P2's START key (right Shift / numpad Enter) is the second player's (the co-op join)
-                    let p2_start = self.force_fight() && self.records.controls.keyboard[1].commands_of(code).any(|c| c == controls::Command::Start);
+                    let p2_start = (self.force_fight() || self.arcade_keys().0) && self.records.controls.keyboard[1].commands_of(code).any(|c| c == controls::Command::Start);
                     let mapped = self.records.controls.menu_key(code);
                     if let Some(k) = if p2_start { Some(Key::Start) } else { mapped.map(|m| m.1) } {
                         // on the VS select screen the second keyboard layout moves P2's cursor
                         // (KEY CONFIGURATION: each layout drives its player's panel)
-                        let versus = matches!(&self.screen, Some(Screen::Select(s)) if s.mode == Mode::Versus) || matches!(&self.screen, Some(Screen::Grid(_) | Screen::KeyConfig(_)));
+                        let versus = matches!(&self.screen, Some(Screen::Select(s)) if s.mode == Mode::Versus || s.joined.is_some())
+                            || matches!(&self.screen, Some(Screen::Ttt(f)) if matches!(&f.page, ttt::Page::Select(s) if s.sides[1].player == Some(1)))
+                            || matches!(&self.screen, Some(Screen::Grid(_) | Screen::KeyConfig(_)));
                         let player = usize::from(versus && mapped.is_some_and(|m| m.0 == 1) || p2_start);
                         if (in_menu || matches!(k, Key::Back | Key::Start)) && !self.input_key(player, k) {
                             event_loop.exit();
@@ -5788,9 +8510,23 @@ impl App {
             }
             WindowEvent::RedrawRequested if self.suspended => {}
             WindowEvent::RedrawRequested => {
+                // the frame at the window's size: a mode change can come without its Resized (leaving an exclusive
+                // full screen, a window made at another size), and the frame would stay stretched at the old one
+                if let (Some(r), Some(w)) = (self.renderer.as_mut(), &self.window) {
+                    let (s, max) = (w.inner_size(), r.max_texture());
+                    if r.size() != [s.width.min(max), s.height.min(max)] {
+                        r.resize(s.width, s.height);
+                    }
+                }
                 // gamepad buttons drive the menus like the keyboard; so do scripted keys (--keys)
                 let pressed = self.gamepads.as_mut().map(|g| g.poll(&self.records.controls)).unwrap_or_default();
-                let mut keys: Vec<(usize, Key)> = pressed.iter().filter_map(|&(p, _, k)| Some((p, k?))).filter(|(p, _)| *p < 4).collect();
+                // (Tekken Tag's select: a shoulder button is the fifth, costume 4's: 0x3CA428)
+                let ttt_select = matches!(&self.screen, Some(Screen::Ttt(f)) if matches!(f.page, ttt::Page::Select(_)));
+                let shoulder = |b: controls::PadButton| {
+                    use controls::PadButton as B;
+                    (ttt_select && matches!(b, B::L1 | B::R1 | B::L2 | B::R2)).then_some(Key::Button(4))
+                };
+                let mut keys: Vec<(usize, Key)> = pressed.iter().filter_map(|&(p, b, k)| Some((p, k.or_else(|| shoulder(b))?))).filter(|(p, _)| *p < 4).collect();
                 // the soft reset: START held, SELECT pressed (L1 / R1 may be held too)
                 if pressed.iter().any(|&(p, b, _)| {
                     b == controls::PadButton::Select
@@ -5814,6 +8550,7 @@ impl App {
                 while self.key_script.first().is_some_and(|(f, _, _)| *f <= self.frames) {
                     match self.key_script.remove(0) {
                         (_, p, Some(k)) => keys.push((p, k)),
+                        (_, SELECT_KEY, None) => {}
                         (_, _, None) => self.debug.actions.push(Action::Screenshot),
                     }
                 }
@@ -5912,6 +8649,8 @@ impl App {
             r.leave();
         }
         (self.net, self.fight, self.tag, self.scene, self.force, self.run, self.embu, self.waiting) = (None, None, None, None, None, None, None, None);
+        self.ttt_ending = None;
+        self.bowl = None;
         // (a lingering session too: its poll may be what panicked, and it belongs to the room just dropped)
         self.net_linger = None;
         self.online_mode = None;
@@ -5945,19 +8684,31 @@ impl App {
 /// made a video, off-screen, a frame each game step (and a second more on its last), its sounds mixed (video.rs).
 /// Prints `PROGRESS done total` as it goes (the game shows it), then `DONE`.
 #[cfg(not(target_arch = "wasm32"))]
-fn export_video(app: &mut App, id: &str, out: &Path, (width, height): (u32, u32), hud: bool, free_cam: Option<debug::FreeCam>) -> Result<()> {
-    use std::io::Write;
-    let entry = replay::list().into_iter().find(|e| e.id == id || id == "latest").with_context(|| format!("no replay {id}"))?;
-    let total = entry.file.steps;
+fn export_video(app: &mut App, id: &str, frames: u64, out: &Path, (width, height): (u32, u32), hud: bool, free_cam: Option<debug::FreeCam>) -> Result<()> {
+    // `--export-video fight --frames N`: the sandbox's fight as the command line sets it (Tekken Tag's has no replays)
+    let entry = if id == "fight" { None } else { Some(replay::list().into_iter().find(|e| e.id == id || id == "latest").with_context(|| format!("no replay {id}"))?) };
+    let total = entry.as_ref().map_or(frames, |e| e.file.steps);
     let mut r = Renderer::headless(width, height)?;
     // (the picture at the video's size: the 3D at 1x, whatever the window's scale)
     r.set_settings(kumite_render::RenderSettings { scale: 1.0, ..app.graphics.render() });
     app.egui = Some(EguiLayer::new(r.device(), r.overlay_format(), None));
     app.audio = Some(audio::Audio::capture());
+    let Some(entry) = entry else {
+        app.load(&r, None, Vec::new())?;
+        app.renderer = Some(r);
+        return record_video(app, total, out, width, height, free_cam);
+    };
     app.renderer = Some(r);
     app.play_replay(entry);
     let v = app.replay_view.as_mut().context("the replay did not load (its game data, or its files)")?;
     (v.hud, v.bar) = (hud, false);
+    record_video(app, total, out, width, height, free_cam)
+}
+
+/// [`export_video`]'s steps, pictures and sound, the match loaded.
+#[cfg(not(target_arch = "wasm32"))]
+fn record_video(app: &mut App, total: u64, out: &Path, width: u32, height: u32, free_cam: Option<debug::FreeCam>) -> Result<()> {
+    use std::io::Write;
     app.debug.free_cam = free_cam;
     let mut writer = video::Writer::new(out, width, height)?;
     let all = total + video::FPS;
@@ -6006,10 +8757,17 @@ fn export_video(app: &mut App, id: &str, out: &Path, (width, height): (u32, u32)
 #[cfg(not(target_arch = "wasm32"))]
 fn screenshot(app: &mut App, path: &str, frames: u64, ui: bool, screen: Option<&str>) -> Result<()> {
     #[allow(unused_mut)]
-    let mut r = Renderer::headless(960, 720)?;
+    // (`--size WxH`: another size than 960 x 720)
+    let size = std::env::args().skip_while(|a| a != "--size").nth(1).and_then(|s| s.split_once('x').and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?))));
+    let (w, h) = size.unwrap_or((960, 720));
+    let mut r = Renderer::headless(w, h)?;
     r.set_settings(app.graphics.render());
     app.egui = Some(EguiLayer::new(r.device(), r.overlay_format(), None));
     app.debug.show_ui = ui;
+    // --sound-log: what the game asks to play, noted by step (nothing plays; RUST_LOG=sound=debug logs it)
+    if std::env::args().any(|a| a == "--sound-log") {
+        app.audio = Some(audio::Audio::capture());
+    }
     // who the previews show (screens.json `previews`: character ids)
     let pv = app.roster.screens["previews"].clone();
     let id = |v: &serde_json::Value| v.as_u64().map_or(0, |i| i as usize);
@@ -6034,7 +8792,7 @@ fn screenshot(app: &mut App, path: &str, frames: u64, ui: bool, screen: Option<&
         Some("force") => {
             let index = std::env::args().skip_while(|a| a != "--variant").nth(1).and_then(|v| v.parse().ok()).unwrap_or(0usize);
             let player = (previewed, 0);
-            app.outcome(Outcome::StartForce(player, 1));
+            app.outcome(Outcome::StartForce(player, 1, None));
             let mut stage = 0;
             if let Some(run) = app.force.as_mut() {
                 let last = run.data.final_index();
@@ -6075,7 +8833,8 @@ fn screenshot(app: &mut App, path: &str, frames: u64, ui: bool, screen: Option<&
             let flags = std::env::args().skip_while(|a| a != "--variant").nth(1).and_then(|v| v.parse().ok()).unwrap_or(7u32);
             let stages = app.force_data.as_ref().map_or(0, |d| d.final_index());
             let bosses = (0..stages).map(|k| pv["force_bosses"].get(k).map(|b| (id(&b[0]), id(&b[1])))).collect();
-            let r = forcerun::ForceResults { score: 123_450, hiscore: 123_450, new_hiscore: true, flags, bosses, kills: 99, t: 0, frame: 0, fade: 0, leaving: false };
+            let players = if std::env::args().any(|a| a == "--coop") { vec![(1, 43_210), (2, 30_000), (3, 25_120), (4, 25_120)] } else { Vec::new() };
+            let r = forcerun::ForceResults { score: 123_450, hiscore: 123_450, new_hiscore: true, flags, bosses, kills: 99, t: 0, frame: 0, fade: 0, leaving: false, players };
             app.screen = Some(Screen::ForceResults(Box::new(r)));
         }
         // the records screen: --variant 0 / 1 / 2 the page; records-entry: a new Time Attack record's name entry (the
@@ -6142,7 +8901,7 @@ fn screenshot(app: &mut App, path: &str, frames: u64, ui: bool, screen: Option<&
         // Force's stage card (--variant N: the stage, then the final one, then the extra stages)
         Some("force-card") => {
             let index = std::env::args().skip_while(|a| a != "--variant").nth(1).and_then(|v| v.parse().ok()).unwrap_or(0usize);
-            app.outcome(Outcome::StartForce((previewed, 0), 1));
+            app.outcome(Outcome::StartForce((previewed, 0), 1, None));
             if let Some(run) = app.force.as_mut() {
                 let last = run.data.final_index();
                 (run.index, run.extra) = if index > last { (last.saturating_sub(1), Some(index - last - 1)) } else { (index, None) };
@@ -6186,10 +8945,11 @@ fn screenshot(app: &mut App, path: &str, frames: u64, ui: bool, screen: Option<&
             });
             app.screen = results.map(Screen::Results);
         }
-        Some(m @ ("select" | "vs" | "practice")) => {
+        Some(m @ ("select" | "vs" | "practice" | "force-select")) => {
             let mode = match m {
                 "vs" => Mode::Versus,
                 "practice" => Mode::Practice,
+                "force-select" => Mode::Force,
                 _ => Mode::Arcade,
             };
             app.screen = Some(Screen::Select(Box::new(menu::Select::new(mode, 1, &app.roster, app.seed))));
@@ -6207,7 +8967,7 @@ fn screenshot(app: &mut App, path: &str, frames: u64, ui: bool, screen: Option<&
                 ladder: Vec::new(),
                 frame: 0,
                 number: 1,
-                extra: Box::new(menu::VsExtra { humans: 1, teams: None, force: None }),
+                extra: Box::new(menu::VsExtra { humans: 1, ..Default::default() }),
             });
         }
         Some("winpose") => {
@@ -6243,6 +9003,130 @@ fn screenshot(app: &mut App, path: &str, frames: u64, ui: bool, screen: Option<&
             }
             return Ok(());
         }
+        // Tekken Tag's main menu (--keys go on from it)
+        Some("ttt-menu") => app.screen = Some(Screen::Ttt(Box::new(ttt::Front::menu()))),
+        // Tekken Tag's ending (--variant E, --costume N; --roll: the staff roll first), or its EMBU (--variant: the
+        // cast), N frames in
+        Some(which @ ("ttt-ending" | "ttt-embu")) => {
+            let arg = |k: &str| std::env::args().skip_while(|a| a != k).nth(1).and_then(|v| v.parse().ok());
+            app.renderer = Some(r);
+            if which == "ttt-embu" {
+                app.start_ttt_embu(arg("--variant").unwrap_or(0), ttt::Page::Title);
+            } else {
+                app.start_ttt_ending(arg("--variant").unwrap_or(1), arg("--costume").unwrap_or(0), std::env::args().any(|a| a == "--roll"), ttt::Page::Title);
+            }
+            for _ in 0..frames {
+                app.step();
+            }
+            for _ in 0..13 {
+                app.draw();
+            }
+            let r = app.renderer.take().context("renderer")?;
+            write_png(Path::new(path), &r.capture()?)?;
+            if let Some(s) = app.ttt_ending.as_ref().and_then(|e| e.scene.as_ref()) {
+                log::info!("ending {:?} frame {}: camera {:?}, slots {:?}", s.ending, s.frame(), s.camera(), (0..2).map(|k| s.pose(k).map(|p| (p.0, p.1[0].w_axis))).collect::<Vec<_>>());
+            }
+            return Ok(());
+        }
+        // Tekken Tag's ranking naming a new record (--variant 1: SURVIVAL's, 4 wins; 2: GAME OVER's CHARACTER USAGE,
+        // Xiaoyu 3 picks and Eddy 1; 3: SURVIVAL RESULTS of 4 wins; 4: of none; else TIME ATTACK's, 6'00"00), over the
+        // fight's arena (--stage)
+        Some("ttt-name") => {
+            app.load(&r, None, Vec::new())?;
+            let variant = std::env::args().skip_while(|a| a != "--variant").nth(1);
+            let survival = matches!(variant.as_deref(), Some("1" | "3"));
+            let score = match variant.as_deref() {
+                Some("4") => 0,
+                _ if survival => 4,
+                _ => 21600,
+            };
+            let record = ttt::Record { score, members: vec![7, 4], name: String::new() };
+            let page = match variant.as_deref() {
+                Some("2") => {
+                    ttt::set_progress(ttt::Progress { usage: vec![0, 0, 0, 0, 0, 0, 0, 3, 1], ..ttt::progress() });
+                    ttt::Page::Records { page: 0, scroll: 0, attract: true }
+                }
+                Some("3" | "4") => {
+                    let d = app.roster.ttt.clone().context("no Tekken Tag data")?;
+                    let place = ttt::progress().survival_place(&d, &record);
+                    ttt::Page::SurvivalResults { record, place, out: None, then: Box::new(ttt::Page::Title) }
+                }
+                _ => ttt::Page::NameEntry { survival, record, letter: 0, then: Box::new(ttt::Page::Title) },
+            };
+            app.screen = Some(Screen::Ttt(Box::new(ttt::Front { page, frame: 0 })));
+        }
+        // Tekken Tag's THEATER (--variant: the endings seen, a bit each)
+        Some("ttt-theater") => {
+            let seen = std::env::args().skip_while(|a| a != "--variant").nth(1).and_then(|v| v.parse().ok()).unwrap_or(u64::MAX);
+            ttt::set_progress(ttt::Progress { seen, ..ttt::progress() });
+            app.screen = Some(Screen::Ttt(Box::new(ttt::Front { page: ttt::Page::Theater { cursor: [0, 0] }, frame: 0 })));
+        }
+        Some("bowl") => {
+            // Tekken Bowl (`--variant 2`: two players, the previews' player and the next character; `3`: one, the
+            // next character its partner), each throw scripted: steps until the hand is a little right of the
+            // middle, a small turn left, CROSS for the spin and near the power meter's top; N frames in
+            let variant = std::env::args().skip_while(|a| a != "--variant").nth(1);
+            let next = (previewed + 1) % app.roster.characters.len().max(1);
+            let teams: Vec<ttt::Team> = match variant.as_deref() {
+                Some("2") => vec![vec![(previewed, 0)], vec![(next, 0)]],
+                Some("3") => vec![vec![(previewed, 0), (next, 0)]],
+                _ => vec![vec![(previewed, 0)]],
+            };
+            app.renderer = Some(r);
+            app.start_bowl(&teams)?;
+            for f in 0..frames {
+                let Some(b) = app.bowl.as_mut() else { break };
+                let g = &b.scene.bowl;
+                let press = |go: bool| if go && f % 2 == 0 { kumite_sim::bowl::CROSS } else { 0 };
+                let spot = 100.0 - g.players.get(g.current).map_or(0.0, |p| p.hand.x);
+                let pad = match g.phase {
+                    kumite_sim::bowl::Phase::Position => Pad { left: g.x > spot, buttons: press(g.x <= spot), ..Pad::default() },
+                    kumite_sim::bowl::Phase::Aim => Pad { left: g.angle > -0x20, buttons: press(g.angle <= -0x20), ..Pad::default() },
+                    kumite_sim::bowl::Phase::Power => Pad { buttons: press(g.power >= 90.0), ..Pad::default() },
+                    _ => Pad::default(),
+                };
+                // (as played: recorded, SPECIAL EFFECTS' burst; and the hall's smoke)
+                app.bowl_step(pad);
+                if let Some(w) = app.scene.as_mut().and_then(|s| s.weather.as_mut()) {
+                    w.step();
+                }
+            }
+            if let Some(b) = app.bowl.as_mut() {
+                b.place();
+            }
+            // (`--page pause|top|options`: the pause, TOP 5 BOWLERS or BOWLING OPTIONS open)
+            if let (Some(b), Some(page)) = (app.bowl.as_mut(), std::env::args().skip_while(|a| a != "--page").nth(1)) {
+                b.pause = matches!(page.as_str(), "pause" | "top" | "options").then_some((0, 0));
+                b.page = match page.as_str() {
+                    "top" => Some(BowlPage::Top(1, false)),
+                    "sheet" => Some(BowlPage::Top(0, true)),
+                    "options" => Some(BowlPage::Options(0)),
+                    "card" => Some(BowlPage::Card),
+                    "records" => Some(BowlPage::Records(Some((0, 3)))),
+                    _ => None,
+                };
+            }
+            for _ in 0..13 {
+                app.draw();
+            }
+            let r = app.renderer.take().context("renderer")?;
+            write_png(Path::new(path), &r.capture()?)?;
+            if let Some(b) = &app.bowl {
+                let g = &b.scene.bowl;
+                log::info!(
+                    "bowl frame {}: {:?}, player {}, ball {:?}, standing {}, replay {}/{}, cards {:?}",
+                    g.frame,
+                    g.phase,
+                    g.current,
+                    g.ball.pos,
+                    g.standing(),
+                    g.replay.on,
+                    g.replay.left,
+                    g.cards
+                );
+            }
+            return Ok(());
+        }
         Some("embu") => {
             // the attract embu (`--variant N`), N frames in
             app.attract.variant = std::env::args().skip_while(|a| a != "--variant").nth(1).and_then(|v| v.parse().ok()).unwrap_or(0);
@@ -6261,7 +9145,7 @@ fn screenshot(app: &mut App, path: &str, frames: u64, ui: bool, screen: Option<&
             }
             return Ok(());
         }
-        // TAG BRAWL: its modes; a mode's setup (--variant 0 free for all, 1 two on two, 2 tag arcade); tag: a match
+        // TAG BRAWL: its modes; a mode's setup (--variant 0 free for all, 1 two on two, 2 tag arcade, 3 Ball 2 ON 2); tag: a match
         // of four CPUs (--variant 1: slot 1 is 1P; 2: free for all; 3: tag arcade, --level N its pair)
         // ONLINE's screen (--variant N: the way, --code: the room code or address)
         Some("online") => {
@@ -6275,7 +9159,7 @@ fn screenshot(app: &mut App, path: &str, frames: u64, ui: bool, screen: Option<&
         Some("ball-modes") => app.screen = Some(Screen::BallModes { frame: 20, cursor: 0, difficulty: 1 }),
         Some("tag-setup") => {
             let variant = std::env::args().skip_while(|a| a != "--variant").nth(1).and_then(|v| v.parse().ok()).unwrap_or(1usize);
-            let mode = tagrun::TagMode::ALL[variant.min(2)];
+            let mode = [tagrun::TagMode::Free, tagrun::TagMode::Teams, tagrun::TagMode::Arcade, tagrun::TagMode::Ball][variant.min(3)];
             app.screen = Some(Screen::Tag(Box::new(tagrun::TagSelect::new(&app.roster, 1, 1, mode))));
         }
         Some("tag") => {
@@ -6330,14 +9214,28 @@ fn screenshot(app: &mut App, path: &str, frames: u64, ui: bool, screen: Option<&
     // fights and menu screens alike run N steps (menus animate: blinking, the scrolling wall, the timer);
     // --keys apply at their step here
     for i in 0..frames {
+        app.keys.remove(&KeyCode::Backspace);
         while app.key_script.first().is_some_and(|(f, _, _)| *f <= i) {
-            if let (_, p, Some(k)) = app.key_script.remove(0) {
-                app.input_key(p, k);
+            match app.key_script.remove(0) {
+                (_, p, Some(k)) => {
+                    app.input_key(p, k);
+                }
+                (_, SELECT_KEY, None) => {
+                    app.keys.insert(KeyCode::Backspace);
+                }
+                _ => {}
             }
         }
         // (a replay's seeks: at once, as each drawn frame does)
         app.replay_requests();
+        if let Some(c) = app.audio.as_mut().and_then(|a| a.capture.as_mut()) {
+            c.step = i;
+        }
         app.step();
+        // (online: at the 60 Hz the other computers run at)
+        if app.room.is_some() {
+            std::thread::sleep(Duration::from_micros(16_667));
+        }
     }
     // egui lays windows out on the first frame and fades them in over a few more
     for _ in 0..13 {
@@ -6382,7 +9280,7 @@ fn checker_floor(r: &Renderer) -> StaticMesh {
             let b = v.len() as u32;
             let u = if (x + z) & 1 == 0 { 0.25 } else { 0.75 };
             for (dx, dz) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
-                v.push(StaticVertex { pos: [(x + dx) as f32 * t, 0.0, (z + dz) as f32 * t], uv: [u, 0.5], color: [1.0; 4] });
+                v.push(StaticVertex { pos: [(x + dx) as f32 * t, 0.0, (z + dz) as f32 * t], uv: [u, 0.5], color: [1.0; 4], cell: [0.0; 4], normal: [0.0; 4] });
             }
             i.extend([b, b + 2, b + 1, b + 1, b + 2, b + 3]);
         }
@@ -6421,14 +9319,40 @@ pub fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
     // (--help needs no assets)
     let help = args.iter().skip(1).any(|a| a == "--help" || a == "-h");
-    let root = if help { Default::default() } else { assetdir::find(&args, &|k| std::env::var_os(k), std::env::current_exe().ok().as_deref(), std::env::consts::OS)? };
-    run(root, args)
+    if help {
+        return run(Default::default(), args);
+    }
+    let env = |k: &str| std::env::var_os(k);
+    let found = assetdir::find(&args, &env, std::env::current_exe().ok().as_deref(), std::env::consts::OS);
+    // a command line that does its work and ends (a screenshot, a video, a scripted run) takes the game data as it is;
+    // otherwise the Game data screen converts it when there is none (in the per-user place, unless a folder was given),
+    // or the packs need installing (Tekken Tag Tournament's extras too, when it is the main game)
+    let batch = ["--shot", "--export-video", "--quit-after", "--record-reads", "--hash-log"].iter().any(|f| args.iter().any(|a| a == f));
+    let given = args.iter().any(|a| a == "--assets") || env("OPENKUMITE_ASSETS").is_some_and(|v| !v.is_empty());
+    let root = match found {
+        Ok(root) => root,
+        Err(e) if batch || given => return Err(e),
+        Err(e) => assetdir::user_place(&env, std::env::consts::OS).ok_or(e)?,
+    };
+    let state = packs::activate(&root);
+    if !state.installed {
+        log::warn!("the packs in {} are not installed: Tekken 3 alone", root.display());
+    }
+    #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+    if !batch && (!state.ready() || args.iter().any(|a| a == "--game-data")) {
+        EventLoop::new()?.run_app(&mut datascreen::Root::data(root, args))?;
+        return Ok(());
+    }
+    let game_root = packs::game_root(&root, state.game);
+    anyhow::ensure!(game_root.is_dir(), "{}: its pack has no {}", gamedata::NOT_YET, game_root.display());
+    run(game_root, args)
 }
 
 /// `--help`: the command line.
 const HELP: &str = "\
 OpenKumite, a 3D fighting game engine that plays the data converted from your own game discs. Usage: openkumite [OPTIONS]
-The converted assets (kumite_converter's output) come from the first of: --assets DIR; OPENKUMITE_ASSETS; assets/ next to
+The game data (converted in the game from your own copies: its Game data screen) comes from the first of: --assets DIR;
+OPENKUMITE_ASSETS; assets/ next to
 the executable; macOS: the .app's Contents/Resources/assets, ~/Library/Application Support/OpenKumite/assets;
 Windows: %APPDATA%\\OpenKumite\\assets; Linux: $XDG_DATA_HOME/openkumite/assets (~/.local/share), then
 $XDG_DATA_DIRS' (/usr/local/share, /usr/share); the repository's assets/. Settings and records are kept in
@@ -6445,7 +9369,15 @@ Graphics (also OPTION > GRAPHICS):
   --resolution WxH             the window's size or the full-screen mode (only what the screen can show)
   --render-scale S             the 3D scene's resolution over the window's: 0.25..2 (or 150%)
   --vsync on|off
-  --textures sharp|smooth      the original's nearest texels, or filtered
+  --textures sharp|smooth|filtered
+                               the original's nearest texels, linear, or mipmapped (trilinear, anisotropic)
+  --look original|enhanced     the original's picture, or OpenKumite's improvements (the rows below)
+  --aa off|2x|4x               anti-aliasing
+  --hud 4:3|wide               the fight's HUD in the original's 4:3 picture, or out to a wider window's edges
+  --shadows original|soft      Tekken Tag's shadows as the PS2's, or finer with soft edges
+  --glow on|off                the added lights (sparks, flames, lamps) glow
+  --motion original|smooth     the fighters and the camera drawn between the 60 Hz steps (a faster display)
+  --stages arcade|ps           the arcade game's stages (where the Game data has them), or the PlayStation game's
   --graphics recommended|default
                                start from the settings chosen for the screen and the GPU, or the defaults
   --stats                      video statistics (FPS, frame times, resolutions, GPU); F10 in the game
@@ -6455,11 +9387,15 @@ Game:
   --player NAME|ID             ... with this character
   --costume C                  ... in this costume
   --difficulty 0..2            ... at this difficulty
+  --ttt-unlocks all|original   Tekken Tag: every character, mode and extra open (default: Tekken Bowl, Theater's
+                               endings and EMBU2, the JUKEBOX...), or unlocked over play as on the PS2 (the save
+                               keeps only what was earned, either way)
   --mute                       no sound (M toggles it in the game)
 
 Straight into a mode (debugging; past the menus):
   --mode NAME                  arcade, vs, practice, time-attack, survival, ball, force, tag-free, tag-teams,
-                               tag-arcade, levels
+                               tag-arcade, levels; ttt-vs: Tekken Tag's VS (--fighters A,B,C,D: A & C vs B & D);
+                               ttt-arcade: Tekken Tag's ARCADE (--player & --opponent the pair)
   --player NAME|ID[:C]         P1 (a name as the roster has it, any case; PREFIX:NAME for one of the same name
   --opponent NAME|ID[:C]       with the roster's prefix; :C the costume 1..); P2: the opponent, Practice's dummy,
                                Force's 2P
@@ -6472,10 +9408,10 @@ Straight into a mode (debugging; past the menus):
   --p2-cpu, --p2-human         VS and Tag Arcade: P2 the CPU (default human); Ball, the tag brawl: P2 human
   --force-stage N|final        Force's stage (1..; past the game's own, the extra stages)
   --boss                       ... straight to the boss
-  --coop                       ... with 2P (--opponent, or the player's next costume)
+  --coop                       ... with 2P (--opponent, or the player's next costume); --fighters' 3rd, 4th: 3P, 4P
   --force-keys N               ... the keys held (all of them at the last stage earn the final stage)
   --ai SEATS                   the AI plays these seats (1,2; 1..4 in the tag brawl and Ball 2 ON 2; Force: 1,
-                               2 with --coop); offline only; the save is not written
+                               1..4 with --coop); offline only; the save is not written
   --ai-style S | 1:S,2:S       classic, rushdown, defensive, counter, thrower, evasive, juggler, mixed, or random
   --ai-difficulty D            easy|medium|hard (default hard)
   --ai-level N                 0..9 (default 9)
@@ -6499,17 +9435,18 @@ Debug and testing:
                                debug overlays
   --record-demo FILE           record the session's inputs; --demo FILE replays one
   --replay ID|latest           watch a replay (REPLAYS lists them; ID: its file's name)
-  --keys \"FRAME:KEY,...\"       scripted menu keys (up down left right start back b1..b4, shot)
+  --keys \"FRAME:KEY,...\"       scripted menu keys (up down left right start back b1..b5, select, shot)
   --quit-after N               quit after N drawn frames
   --seed N                     the game's random seed
   --round-time SECONDS, --rounds N
                                every fight's round clock and the rounds to win (testing)
-  --hash-log N                 log the fight's state hash every N fight steps (native vs browser determinism)
+  --hash-log N                 log the fight's (or tag brawl's) state hash every N steps (determinism, replays)
   --net-synctest N             rollback check: every frame goes back N frames and runs them again (--mode vs)
   --net-local PORT --net-peer HOST:PORT --net-player 0|1
                                online VS over UDP (two windows: ports 7000/7001, players 0/1; same --mode args)
   --online ROOM                online: into the room of that code (WebRTC; --signal ws://HOST:PORT, default a
                                local matchbox_server; --host-room: this one creates it), then the room's screen
+                               (Tekken Tag's data: its VS BATTLE, TAG BRAWL, Ball and Force there)
   --host [PORT]                online by IP, no server: host a room on a UDP port (default 7000; over the internet
                                it must be forwarded to this computer)
   --join HOST[:PORT]           ... join a host's room
@@ -6521,13 +9458,16 @@ Debug and testing:
 Headless (no window; the save is not written):
   --shot FILE.png              render to a PNG and quit
   --frames N                   ... after N frames
+  --sound-log                  ... and log the music and sounds asked for, by step
   --screen NAME                ... of a screen: title, main-menu, options, keyconfig, keyboard, select, vs,
                                practice, versus, hud, tag, grid, force (--tally), force-results, presents, ending,
-                               staff-roll, movie, embu, ...
+                               staff-roll, movie, embu, ttt-ending, ttt-theater, force-select, ...
   --ui                         ... with the debug panel
+  --size WxH                   ... of this size (default 960x720)
   --variant N, --coop, --chicken, --boss
                                ... the screen's variant (some screens)
 
+  --game-data                  open the Game data screen (convert, add or remove games) first
   -h, --help                   this help
 
 In a browser the options go in the page's query: http://127.0.0.1:8770/?--stats&--arcade&10
@@ -6542,6 +9482,15 @@ pub fn main() {
     let query = web_sys::window().and_then(|w| w.location().search().ok()).unwrap_or_default();
     let mut args = vec!["openkumite".to_string()];
     args.extend(query.trim_start_matches('?').split('&').filter(|a| !a.is_empty()).map(|a| a.replace("%20", " ")));
+    // (no game data in this browser yet: the Game data screen first)
+    if gamedata::web::no_data() {
+        use winit::platform::web::EventLoopExtWebSys;
+        match EventLoop::new() {
+            Ok(l) => l.spawn_app(datascreen::Root::data("assets".into(), args)),
+            Err(e) => page_error(&format!("The game did not start: {e}")),
+        }
+        return;
+    }
     if let Err(e) = run("assets".into(), args) {
         log::error!("{e:#}");
         page_error(&format!("The game did not start: {e:#}"));
@@ -6645,7 +9594,10 @@ fn new_app(root: std::path::PathBuf, args: Vec<String>) -> Result<Option<App>> {
     let gd = assets.root.join("gamedata");
     let _ = SHADOWS.set(assets.gamedata("shadows.json").unwrap_or_default());
     let sandbox = !flag("--mode") && !flag("--online") && !flag("--host") && !flag("--join") && ["--fight", "--models", "--stage", "--p1", "--p2", "--intro", "--no-intro"].iter().any(|f| flag(f));
-    let roster = Roster::load(&gd);
+    let mut roster = Roster::load(&gd);
+    if let Some(d) = roster.ttt.as_mut().and_then(Arc::get_mut) {
+        d.original_unlocks = arg("--ttt-unlocks").as_deref() == Some("original");
+    }
     // (by default the roster's first two characters' first costumes)
     let first = |k: usize| roster.characters.get(k).and_then(|c| c.costumes.first().copied()).unwrap_or(0);
     let models = match arg("--models") {
@@ -6655,6 +9607,11 @@ fn new_app(root: std::path::PathBuf, args: Vec<String>) -> Result<Option<App>> {
         }
         None => [first(0), first(1)],
     };
+    // four models: a tag battle, P1 and P2 with the third and the fourth as partners
+    let tag_models = arg("--models").and_then(|m| {
+        let v: Vec<usize> = m.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+        Some([*v.get(2)?, *v.get(3)?])
+    });
     let stage = arg("--stage").and_then(|s| s.parse().ok()).unwrap_or(0);
     let mut debug = Debug::new(flag("--debug"), models, stage);
     debug.paused = flag("--paused");
@@ -6688,40 +9645,66 @@ fn new_app(root: std::path::PathBuf, args: Vec<String>) -> Result<Option<App>> {
             }
         }
     }
-    let hud = Hud::new(hud_data);
+    let mut hud = Hud::new(hud_data);
+    // Tekken Tag with Tekken 3's HUD in its extras (Tekken Force, Tekken Ball): its layout, every fighter's name on its
+    // plates in its font (Tekken 3 has no name pictures of Tekken Tag's fighters)
+    let t3_screens: Option<serde_json::Value> = roster.ttt.as_ref().and_then(|_| serde_json::from_slice(&kumite_fs::read(&assets.root.join("t3/gamedata/screens.json")).ok()?).ok());
+    // (and its TEKKEN BALL over the human's bar: Tekken Tag's screens have none)
+    if let Some(m) = t3_screens.as_ref().map(modes::ModeData::load) {
+        (roster.modes.ball_label, roster.modes.label_colour) = (m.ball_label, m.label_colour);
+    }
+    hud.t3 = t3_screens.map(|s| {
+        let mut d = hud::HudData::load(&s, &roster.ball_hud);
+        let r: serde_json::Value = assets.gamedata("roster.json").unwrap_or_default();
+        for e in r["selections"]["entries"].as_array().into_iter().flatten() {
+            if let (Some(m), Some(n)) = (e["model_record"].as_u64(), e["name"].as_str()) {
+                // (the costume's own name, the PS2's: PANDA, not "KUMA / PANDA")
+                let n = roster.ttt.as_ref().and_then(|t| t.name(m as usize)).unwrap_or_else(|| n.to_uppercase());
+                d.extra_names.insert(m as usize, n);
+            }
+        }
+        d
+    });
     // (and the AI's matches: what it wins is not the player's)
     if arg("--shot").is_some() || flag("--ai") {
         save::set_read_only();
     }
     #[cfg(not(target_arch = "wasm32"))]
-    log::info!("save: {}", save::save_dir().join(save::FILE).display());
+    log::info!("save: {}", save::save_dir().join(save::file()).display());
     #[cfg(not(target_arch = "wasm32"))]
     if let Some(m) = save::lock() {
         debug.say(m);
     }
     let records = save::Records::load(&roster.modes.ta_defaults, &roster.modes.survival_defaults);
     menu::set_difficulty(records.difficulty);
+    ttt::set_progress(records.ttt.clone());
     let graphics = records.graphics.clone().with_args(|n| arg(n), |n| flag(n))?;
     let graphics_preset = arg("--graphics").map(|p| graphics::Preset::parse(&p)).transpose()?;
     let mut app = App {
         catalog: Catalog::load(&gd),
         roster,
         ai: kumite_game::ai_data(&assets)?,
-        sound: kumite_game::sound::SoundData::load(&assets).map_err(|e| log::warn!("no sound data: {e:#}")).ok(),
+        sound: kumite_game::sound::SoundData::load(&assets).map_err(|e| log::warn!("no sound data: {e:#}")).ok().map(Arc::new),
         boss_change: kumite_game::scene::BossChangeData::load(&assets).map_err(|e| log::warn!("no scenes.json: {e:#}")).ok(),
         attract: Attract::default(),
-        open_records: false,
+        open_records: None,
         records_music: None,
         quit_in: None,
         continue_player: None,
+        ending_hold: 0,
         theater_music: None,
         roll_music: None,
         embu_data: kumite_game::embu::EmbuData::load(&assets).map(Arc::new).map_err(|e| log::warn!("no attract.json embu: {e:#}")).ok(),
         embu: None,
+        ttt_ending: None,
+        bowl: None,
+        posers: Default::default(),
+        poser_models: HashMap::new(),
         attract_demo_list: attract["demo_fight"]["p1_list"].as_array().map(|a| a.iter().filter_map(|x| x.as_u64()).map(|x| x as usize).collect()).unwrap_or_default(),
         attract_demo_level: attract["demo_fight"]["ai_level"].as_u64().unwrap_or(0) as usize,
         attract_steps: attract["cycle"]["steps"].as_array().cloned().unwrap_or_default(),
         vfx: None,
+        effect_sheets: HashMap::new(),
         rumble: kumite_game::rumble::Rumble::new(None),
         rumble_fight: false,
         tag_stage: None,
@@ -6739,16 +9722,21 @@ fn new_app(root: std::path::PathBuf, args: Vec<String>) -> Result<Option<App>> {
         round_time: None,
         ai_seats: [None; 4],
         stage_lights: stage_lights(&gd),
+        scene_lights: scene_lights(&gd),
         rounds: None,
         hash_steps: 0,
         hash_detail: false,
+        #[cfg(not(target_arch = "wasm32"))]
+        net_bad: netplay::NetPlay::bad_from_args(&args),
         gamepads: None,
         audio: None,
         suspended: false,
-        #[cfg(target_os = "android")]
         game_data: false,
+        data_message: None,
         assets,
         models,
+        tag_models,
+        ttt_run: None,
         stage,
         intro: if flag("--no-intro") { None } else { Some(arg("--intro").and_then(|v| v.parse().ok()).unwrap_or(0)) },
         sandbox,
@@ -6775,6 +9763,7 @@ fn new_app(root: std::path::PathBuf, args: Vec<String>) -> Result<Option<App>> {
         vs_record: Default::default(),
         run: None,
         ball_cpu: [false; 2],
+        arcade_cpu: [false, true],
         ball_counts: Vec::new(),
         force: None,
         force_ko_boss: flag("--ko-boss"),
@@ -6900,7 +9889,8 @@ fn new_app(root: std::path::PathBuf, args: Vec<String>) -> Result<Option<App>> {
         let out = arg("--out").context("--export-video ID --out FILE.mp4")?;
         let size = arg("--size").map_or(Ok((1920, 1080)), |s| s.split_once('x').and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?))).context("--size WIDTHxHEIGHT"))?;
         let free_cam = app.debug.free_cam;
-        return export_video(&mut app, &id, Path::new(&out), size, !flag("--no-hud"), free_cam).map(|()| None);
+        let frames = arg("--frames").and_then(|f| f.parse().ok()).unwrap_or(600);
+        return export_video(&mut app, &id, frames, Path::new(&out), size, !flag("--no-hud"), free_cam).map(|()| None);
     }
     #[cfg(not(target_arch = "wasm32"))]
     if let Some(path) = arg("--shot") {
@@ -6920,22 +9910,132 @@ fn new_app(root: std::path::PathBuf, args: Vec<String>) -> Result<Option<App>> {
 
 fn run(root: std::path::PathBuf, args: Vec<String>) -> Result<()> {
     #[allow(unused_mut)] // (a browser's event loop takes it)
-    let Some(mut app) = new_app(root, args)?
+    let Some(mut app) = new_app(root.clone(), args.clone())?
     else {
         return Ok(());
     };
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+    EventLoop::new()?.run_app(&mut datascreen::Root::game(root, args, app))?;
+    #[cfg(target_os = "android")]
     EventLoop::new()?.run_app(&mut app)?;
     #[cfg(target_arch = "wasm32")]
     {
         use winit::platform::web::EventLoopExtWebSys;
-        EventLoop::new()?.spawn_app(app);
+        EventLoop::new()?.spawn_app(datascreen::Root::game(root, args, app));
     }
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
+    /// #353, Gun Jack's flight looking up: an extra stage's drum is moved down the screen by tan(pitch) as the
+    /// original's screen-space rows (not turned with the camera, which bends and tilts them); an arcade sky goes down
+    /// past its `max_y`.
+    #[test]
+    fn the_backdrops_follow_a_camera_looking_up() {
+        use super::{drum_place, sky_row, Camera};
+        let eye = glam::Vec3::new(1.0, 2.0, 3.0);
+        let (mut up, mut level) = (Camera::new(eye, eye + glam::Vec3::new(0.5, 1.0, -1.0), 0.8), Camera::new(eye, eye + glam::Vec3::new(0.5, 0.0, -1.0), 0.8));
+        (up.roll, level.roll) = (0.1, 0.1);
+        // the drum's points (vertex at angle a looks along (-sin a, y, -cos a)) about the view's yaw, -0.46
+        let screen = |c: &Camera, a: f32, y: f32| (c.projection(4.0 / 3.0) * c.view() * drum_place(c)).project_point3(glam::Vec3::new(-a.sin(), y, -a.cos())).truncate();
+        // (tan(pitch) 1 / sqrt(1.25) down the view, turned by the roll, then projected)
+        let proj = up.projection(4.0 / 3.0);
+        let down = glam::Mat2::from_angle(0.1) * glam::Vec2::new(0.0, -1.0 / 1.25f32.sqrt()) * glam::Vec2::new(proj.x_axis.x, proj.y_axis.y);
+        for (a, y) in [(-0.46, 0.0), (-0.1, 0.3), (-0.8, 0.6), (-0.46, -0.2)] {
+            let (p, q) = (screen(&up, a, y), screen(&level, a, y) + down);
+            assert!(p.distance(q) < 1e-4, "{a} {y}: {p} {q}");
+        }
+        // a row straight across the screen with the height times the depth (vs_sky, sky_rows); without, it bows
+        let m = up.projection(4.0 / 3.0) * up.view() * drum_place(&up);
+        let row = |a: f32, y: f32| {
+            let w = (m * glam::Vec4::new(-a.sin(), 0.0, -a.cos(), 1.0)).w;
+            let c = m * glam::Vec4::new(-a.sin(), y * w, -a.cos(), 1.0);
+            glam::Vec2::new(c.x, c.y) / c.w
+        };
+        for y in [0.6, 0.2, -0.2] {
+            let (l, mid, r) = (row(-0.46 - 0.5, y), row(-0.46, y), row(-0.46 + 0.5, y));
+            assert!((mid - l).perp_dot((r - l).normalize()).abs() < 1e-5, "row {y}: {l} {mid} {r}");
+        }
+        let p = kumite_assets::SkyPicture { image: 0, fov: 48.0, ybase: -32.0, pitchmul: 288.0, top: None, bottom: None, max_y: Some(0.0), min_y: Some(-64.0) };
+        assert_eq!(sky_row(&p, -400.0), 418.0);
+        assert_eq!(sky_row(&p, 400.0), -64.0);
+    }
+
+    /// Round state 9's hold: the arcade's last stage won (the ending), any Team Battle match over (the next member or
+    /// the results; #347: the win pose's last picture, not the next screen at once), the next Survival or ladder
+    /// opponent; none in VS or after a ladder lost.
+    #[test]
+    fn the_last_picture_holds_while_what_follows_loads() {
+        use super::{load_hold, menu, Mode, Phase};
+        let setup = |mode, level| menu::FightSetup { mode, players: [(0, 0); 2], stage: 0, difficulty: 0, level, handicap: [100; 2], ball: None, partners: None };
+        let over = |w| Phase::MatchOver { winner: w };
+        assert_eq!(load_hold(Some(&setup(Mode::Arcade, 9)), 10, over(Some(0)), [false, true]), menu::ENDING_HOLD);
+        assert_eq!(load_hold(Some(&setup(Mode::Arcade, 3)), 10, over(Some(0)), [false, true]), menu::LOAD_HOLD);
+        assert_eq!(load_hold(Some(&setup(Mode::Arcade, 3)), 10, over(Some(1)), [false, true]), 0);
+        assert_eq!(load_hold(Some(&setup(Mode::Survival, 0)), 0, over(Some(0)), [false, true]), menu::LOAD_HOLD);
+        assert_eq!(load_hold(Some(&setup(Mode::TeamBattle, 0)), 0, over(Some(0)), [false, true]), menu::LOAD_HOLD);
+        assert_eq!(load_hold(Some(&setup(Mode::TeamBattle, 0)), 0, over(Some(1)), [false, true]), menu::LOAD_HOLD);
+        assert_eq!(load_hold(Some(&setup(Mode::Versus, 0)), 0, over(Some(0)), [false, true]), 0);
+        assert_eq!(load_hold(None, 0, over(Some(0)), [false, true]), 0);
+        // (2P's run, won from a challenger)
+        assert_eq!(load_hold(Some(&setup(Mode::Arcade, 3)), 10, over(Some(1)), [true, false]), menu::LOAD_HOLD);
+    }
+
+    /// Force's final stage at its start (eye (0, -3500, -7000), pitch 170): the floor from row 324, as the PS1 shows
+    /// it (PCSX-Redux, vsync 1080).
+    #[test]
+    fn force_finals_floor_ends_where_the_ps1s_fill_does() {
+        let v = kumite_sim::camera::View { eye: [0, -3500, -7000], pitch: 170, yaw: 0, h: 500, roll: 0 };
+        let z = super::force_final_floor_z(&v);
+        let p = 170.0 * std::f64::consts::TAU / 4096.0;
+        let (dy, d) = (3500.0, z + 7000.0);
+        let row = 240.0 + 500.0 * 7122.0 / 4096.0 * (p.cos() * dy - p.sin() * d) / (p.sin() * dy + p.cos() * d);
+        assert!((row - 324.0).abs() < 1e-6, "row {row}, z {z}");
+        assert!((2300.0..2400.0).contains(&z), "z {z}");
+    }
+
+    /// Ball's strip in a 4:3 window shows the PS1's texels; beside it, out to 21:9, no join of the picture's ends.
+    #[test]
+    fn balls_strip_is_the_originals_in_4_3_and_has_no_join_beside_it() {
+        // the texel (0..1024) shown x texels right of the screen's middle
+        let texel = |scroll: f32, x: f32| {
+            let at = (x - super::strip_x(scroll)) / 1024.0;
+            let w = super::STRIP_TURNS.windows(2).find(|w| (w[0].0..=w[1].0).contains(&at)).expect("the strip covers the screen");
+            (w[0].1 + (w[1].1 - w[0].1) * (at - w[0].0)) * 1024.0
+        };
+        for scroll in (0..4096).map(|s| s as f32 / 4.0) {
+            // in the 4:3 picture as the PS1's sprites: texel scroll + 64 at its left edge, the turns repeating
+            for x in -184..184 {
+                let d = (texel(scroll, x as f32).rem_euclid(1024.0) - (x as f32 + 184.0 + scroll + 64.0).rem_euclid(1024.0)).abs();
+                assert!(d < 0.01 || d > 1023.99, "scroll {scroll} x {x}");
+            }
+            // beside it in 21:9, no join of the picture's ends (a mirrored turn comes back to the texels it left)
+            for x in (-322..-185).chain(184..322) {
+                let turn = |x: f32| (texel(scroll, x + 0.3) / 1024.0).floor();
+                assert_eq!(turn(x as f32), turn(x as f32 + 1.0), "scroll {scroll} x {x}");
+            }
+        }
+    }
+
+    /// The lens flare's discs lie through the centre, the first three quarters of the way to the sun; none once the sun
+    /// is 333 pixels from the centre; a fighter on the line to the sun puts them out.
+    #[test]
+    fn the_flare_lies_through_the_centre_towards_the_sun() {
+        let f = super::Flare { sun: glam::Vec3::new(0.0, 0.0, -10.0), strength: 0.5, discs: vec![(0, 1.0, 128.0); 9] };
+        let (eye, aspect) = (glam::Vec3::ZERO, 4.0 / 3.0);
+        // the sun 100 pixels right of the centre (x 1 is 320 pixels)
+        let q = f.quads(glam::Mat4::from_translation(glam::Vec3::new(100.0 / 320.0, 0.0, 0.0)), aspect, eye, &[]);
+        assert_eq!(q.len(), 9);
+        let x = |k: usize| (q[k].1[0] - 0.5) * 640.0;
+        assert!(x(4).abs() < 1e-3 && (x(0) - 75.0).abs() < 1e-3 && (x(8) + 75.0).abs() < 1e-3);
+        // (at the centre's height: half again as big; a brightness of 128 x 0.5)
+        assert!((q[0].1[3] * 448.0 - 96.0).abs() < 1e-3 && (q[0].2 - 0.5).abs() < 1e-6);
+        assert!(f.quads(glam::Mat4::from_translation(glam::Vec3::new(340.0 / 320.0, 0.0, 0.0)), aspect, eye, &[]).is_empty());
+        let shaded = f.quads(glam::Mat4::IDENTITY, aspect, eye, &[glam::Vec3::new(0.0, 0.0, -2.0)]);
+        assert!(shaded.iter().all(|d| d.2 == 0.0));
+    }
+
     /// A Force round won while the stage still runs (soldiers 0, 1; the boss 6; the final stage's fight 9) is the
     /// clock run out: GAME OVER; only a stage at its tally (7, or the final stage's 10) is cleared.
     #[test]
@@ -6948,29 +10048,71 @@ mod tests {
 
     use super::*;
 
+    /// Force's bosses over a run, for every character and 1, 2 and 4 players: Tekken 3 alone has the PS1's table's
+    /// (0x800B685C), else no boss of an earlier stage comes again and none twice in a stage, in co-op none a player's own;
+    /// Tekken 3 and Tekken Tag (its slice's force.json and roster). Fewer players get the first of the picks for more.
+    #[test]
+    fn force_bosses_never_come_again_in_a_run() {
+        let t3 = Assets::new(test_assets()).map_err(|e| eprintln!("skipping Tekken 3: {e:#}")).ok();
+        for a in [t3, crate::netplay::tests::ttt_slice_assets()].into_iter().flatten() {
+            let roster = menu::Roster::load(&a.root.join("gamedata"));
+            let data: kumite_game::force::ForceData = a.gamedata("force.json").unwrap();
+            let stride = if roster.ttt.is_some() { 8 } else { 4 };
+            for (k, c) in roster.characters.iter().enumerate() {
+                let selection = c.id * stride + roster.costume_of.get(&c.costumes[0]).copied().unwrap_or(0);
+                for players in [1, 2, 4] {
+                    let mut met = Vec::new();
+                    for index in 0..data.final_index() {
+                        let others: Vec<usize> = (1..players).map(|j| (k + 3 * j + 1) % roster.characters.len()).collect();
+                        let own: Vec<usize> = std::iter::once(c.id).chain(others.iter().map(|&i| roster.characters[i].id)).collect();
+                        let ctx = ForceCtx { difficulty: 0, index, selection, player_char: c.id, player: (k, 0), met: met.clone(), others };
+                        let first = data.boss(selection, c.id, index);
+                        let picks = force_boss_picks(&roster, &data, &ctx, first, players);
+                        let say = format!("{} stage {index}, {players} players: {picks:?} after {met:?}", c.name);
+                        assert_eq!(picks.len(), players, "{say}");
+                        if players > 1 {
+                            assert_eq!(force_boss_picks(&roster, &data, &ctx, first, 4)[..players], picks[..], "{say}");
+                        }
+                        if roster.ttt.is_none() && players == 1 {
+                            assert_eq!(picks, [first], "{say}: the PS1's");
+                        } else {
+                            assert!(picks.iter().enumerate().all(|(j, p)| !met.contains(&p.0) && picks[..j].iter().all(|q| q.0 != p.0)), "{say}");
+                        }
+                        if players > 1 {
+                            assert!(picks.iter().all(|p| !own.contains(&p.0)), "{say}: a player's own {own:?}");
+                        }
+                        met.extend(picks.iter().map(|p| p.0));
+                    }
+                }
+            }
+        }
+    }
+
     /// A CPU-vs-CPU match on the test assets, with its HUD and the sound data (None: no test assets).
-    fn cpu_match() -> Option<(Bout, hud::Hud, kumite_game::sound::SoundData)> {
+    fn cpu_match() -> Option<(Bout, hud::Hud)> {
         let assets = Assets::new(test_assets()).map_err(|e| eprintln!("skipping: {e:#}")).ok()?;
         let roster = menu::Roster::load(&assets.root.join("gamedata"));
         let mut bout = Bout::new(Game::load(&assets, [131, 71]).ok()?, kumite_game::ai_data(&assets).ok()?, 2, true);
         bout.set_cpu(0, Some((1, 0)));
         bout.set_cpu(1, Some((1, 0)));
         let hud = hud::Hud::new(hud::HudData::load(&roster.screens, &roster.ball_hud));
-        Some((bout, hud, kumite_game::sound::SoundData::load(&assets).ok()?))
+        let sound = Arc::new(kumite_game::sound::SoundData::load(&assets).ok()?);
+        bout.game.sound = Some(Box::new(kumite_game::sound::FightSound::new(sound, ["m131".into(), "m071".into()], [0, 1], Default::default())));
+        Some((bout, hud))
     }
 
     /// A step of the match, its HUD and its sounds, as a replay plays it (and as its run-through and seeks do).
-    fn step(bout: &mut Bout, hud: &mut hud::Hud, heard: &mut Heard, sound: &kumite_game::sound::SoundData) -> Vec<kumite_game::sound::Sound> {
+    fn step(bout: &mut Bout, hud: &mut hud::Hud, heard: &mut Heard) -> Vec<kumite_game::sound::Sound> {
         bout.step([Pad::default(); 2]);
         hud.step(bout);
-        heard.step(sound, bout, ["m131", "m071"], [0, 1], None, None)
+        heard.step(bout)
     }
 
     /// A seek starts from a copy of the match: the HUD and the sounds' log go on from it as when played straight (the
     /// health bars as full as they were, the run's time on; the K.O.'s replay with the sounds of its frames).
     #[test]
     fn a_seek_copy_goes_on_as_the_match_played_straight() {
-        let Some((mut bout, mut hud, sound)) = cpu_match() else { return };
+        let Some((mut bout, mut hud)) = cpu_match() else { return };
         let mut heard = Heard::default();
         let mut copy = None;
         let mut straight = Vec::new();
@@ -6979,7 +10121,7 @@ mod tests {
             if n == 1200 {
                 copy = Some((bout.clone(), hud.state.clone(), heard.clone()));
             }
-            let s = step(&mut bout, &mut hud, &mut heard, &sound);
+            let s = step(&mut bout, &mut hud, &mut heard);
             replayed_sounds += if bout.replay_frame().is_some() { s.len() } else { 0 };
             if n >= 1200 {
                 straight.push((s, format!("{:?}", hud.state)));
@@ -6993,7 +10135,7 @@ mod tests {
         let (mut bout, state, mut heard) = copy.expect("a copy");
         hud.state = state;
         for (k, (sounds, hud_then)) in straight.iter().enumerate() {
-            let s = step(&mut bout, &mut hud, &mut heard, &sound);
+            let s = step(&mut bout, &mut hud, &mut heard);
             assert_eq!(&s, sounds, "the sounds {k} steps after the copy");
             assert_eq!(&format!("{:?}", hud.state), hud_then, "the HUD {k} steps after the copy");
         }
@@ -7003,7 +10145,7 @@ mod tests {
     /// kept.
     #[test]
     fn a_seek_copy_keeps_the_bars_shown() {
-        let Some((mut bout, mut hud, _)) = cpu_match() else { return };
+        let Some((mut bout, mut hud)) = cpu_match() else { return };
         for _ in 0..600 {
             bout.step([Pad::default(); 2]);
             hud.step(&bout);

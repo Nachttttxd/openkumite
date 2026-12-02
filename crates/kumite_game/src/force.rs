@@ -58,6 +58,7 @@ pub struct Constants {
     pub last: Final,
     ai_level: AiLevel,
     bounds: Bounds,
+    camera: CameraConsts,
     chicken: ChickenSounds,
     countdown: Countdown,
     tally: TallySounds,
@@ -82,6 +83,11 @@ struct Countdown {
 struct TallySounds {
     sfx: u16,
     key_sfx: u16,
+}
+/// The overlay camera's (0x800B4F78): the fourth stage's roll (4096 a turn), its floor rising to the right.
+#[derive(Clone, Debug, Deserialize)]
+struct CameraConsts {
+    roll_stage3: i64,
 }
 /// The players' movement limits (0x80043240): z between `front_z` and `back_z` (on the slanted stage's arena:
 /// `front_slanted` [slope, offset] off the camera's x); x within the frustum's edges, a line in z each
@@ -231,22 +237,27 @@ impl ForceData {
 /// 22, 22 and 18 of 24 cleared, against none of 60 with the solo numbers). The soldiers in play at once: one a
 /// player (two a player, four at once, overran the pair every time).
 pub const COOP_SOLDIERS_A_PLAYER: usize = 1;
-/// ... the players' full health, in percent of the game's (`Game::handicap`, set by the app as a co-op stage loads).
-pub const COOP_PLAYER_HEALTH: i32 = 300;
-/// ... the bosses' health in percent (a boss a player, each the stage's).
-const COOP_BOSS_HEALTH: i32 = 60;
+/// ... the players' full health, in percent of the game's (`Game::handicap`, set by the app as a co-op stage loads; 3P's
+/// and 4P's too).
+pub const COOP_PLAYER_HEALTH: i32 = 400;
+/// ... the soldiers' and the bosses' health (a boss a player) in percent of the stage's, by the number of players
+/// (2, 3, 4): more players meet more soldiers, tougher ones, and more boss health in all, as in co-op beat-'em-ups.
+/// (With the CPUs' attacks in a row counted down again in the melee, the soldiers at the game's health and the
+/// players at 300 % beat teams of 2, 3 and 4 hard CPUs on stages 2 and 3 every time, 60 seeds; with these and the
+/// co-op seats' lean, all 90 of stages 1 to 3 cleared, the players down to about half health.)
+const COOP_FOE_HEALTH: [[i32; 2]; 3] = [[50, 60], [60, 60], [60, 50]];
 
-/// A boss's health `hp` with `players` players: in co-op [`COOP_BOSS_HEALTH`] of it.
-fn coop_boss_health(hp: i32, players: usize) -> i32 {
-    if players > 1 {
-        (hp * COOP_BOSS_HEALTH / 100).max(1)
-    } else {
-        hp
-    }
+/// A soldier's (`boss` false) or boss's health `hp` with `players` players: in co-op [`COOP_FOE_HEALTH`]'s of it.
+fn coop_health(hp: i32, players: usize, boss: bool) -> i32 {
+    let Some(row) = players.checked_sub(2).map(|k| COOP_FOE_HEALTH[k.min(2)]) else { return hp };
+    (hp * row[usize::from(boss)] / 100).max(1)
 }
 
 /// The clock (60 s), its cap (99 s).
 pub const CLOCK: u32 = 3600;
+
+/// The final stage's places (P+0x0) of the player and its character at the start: VS's marks (PS1, #327).
+const FINAL_MARKS: [Vec3; 2] = [Vec3::new(-1000.0, 0.0, 0.0), Vec3::new(1000.0, 0.0, 0.0)];
 const CLOCK_CAP: u32 = 5940;
 
 /// Something for the app to do this frame.
@@ -335,12 +346,22 @@ pub struct ForceStage {
     arena: (i32, i32),
     /// Target switching cooldown.
     target_cd: i32,
+    /// TARGET (OpenKumite's own; one player, no co-op melee): held this step (set before [`ForceStage::step`]), last
+    /// step, and the soldier in position 1 locked on: no swap while it stands.
+    pub target_held: bool,
+    target_was: bool,
+    pub locked: bool,
     pub score: u32,
+    /// Co-op (OpenKumite's own): each player's own points (1P, 2P, 3P, 4P: actors 0, 3, 4, 5); `score` is the total.
+    pub player_scores: [u32; 4],
     pub hiscore: u32,
     pub kills_total: u32,
     pub events: Vec<ForceEvent>,
     /// The boss met at this stage (character, costume).
     pub boss: Option<(usize, usize)>,
+    /// Every boss character met at this stage (co-op's and an extra stage's too; the app keeps them from the run's
+    /// later stages).
+    pub met: Vec<usize>,
     /// The player's selection and character (boss routes).
     selection: usize,
     player_char: usize,
@@ -385,11 +406,16 @@ impl ForceStage {
             margins: [0, 1],
             arena: (0, 0),
             target_cd: 0,
+            target_held: false,
+            target_was: false,
+            locked: false,
             score,
+            player_scores: [0; 4],
             hiscore,
             kills_total: kills,
             events: Vec::new(),
             boss: None,
+            met: Vec::new(),
             selection,
             player_char,
         }
@@ -398,6 +424,11 @@ impl ForceStage {
     /// Set the fight up for the stage (0x8002A508 / 0x8002AC0C): the player at the origin facing +x, both
     /// soldier positions out of play; the round rules (one round, only the player's K.O. ends it).
     pub fn setup(&mut self, game: &mut Game) {
+        // Force is Tekken 3's: a Tekken Tag player strikes and is struck on its drawn skeleton, as it pushes by Tekken
+        // 3's rule (not Tekken Tag's joint places)
+        if let Some(b) = std::sync::Arc::get_mut(&mut game.bodies[0]) {
+            b.joints.clear();
+        }
         let f = &mut game.fight.fighters[0];
         f.position = Vec3::ZERO;
         f.yaw = std::f32::consts::FRAC_PI_2;
@@ -458,6 +489,10 @@ impl ForceStage {
     /// The players are more than two (or two with the widened melee): the soldiers' places for all of them.
     pub fn widen(&mut self, game: &mut Game) {
         game.widen_coop(12);
+        // (OpenKumite's own: each takes on a foe of its own while there are enough, as players spread out)
+        if let Some(m) = game.fight.coop.as_mut() {
+            m.crowd_cost = 1000.0;
+        }
         // (no kind yet: the first spawn loads its body, else the place's stand-in, without one, is never hit)
         while self.slots.len() < 8 {
             self.slots.push(Slot { kind: usize::MAX, ..Default::default() });
@@ -503,7 +538,11 @@ impl ForceStage {
         // partner's count too)
         for h in &game.fight.hits {
             if kumite_sim::Fight::is_player(h.attacker) && !kumite_sim::Fight::is_player(h.victim) && !h.blocked {
-                self.score += (if h.mask == 0 { 20 } else { 10 }) * h.damage.max(0) as u32;
+                let points = (if h.mask == 0 { 20 } else { 10 }) * h.damage.max(0) as u32;
+                self.score += points;
+                if let Some(p) = [0, 3, 4, 5].iter().position(|&a| a == h.attacker).and_then(|p| self.player_scores.get_mut(p)) {
+                    *p = (*p + points).min(99_999_990);
+                }
             }
         }
         // with no soldier about, the player faces the way on (the stage runs to +x, the soldiers come in from
@@ -607,7 +646,12 @@ impl ForceStage {
             }
             7 => self.tally(game),
             8 => {
-                // the final stage: its character in slot 0 from the start (the app has loaded it)
+                // the final stage: its character in slot 0 from the start (the app has loaded it); after the call's
+                // first step it leaves its intro for its stance (alias 3) on its mark, its frame 1 the next step (PS1,
+                // t3sim48: alike for every rand() draw)
+                let f = &mut game.fight.fighters[1];
+                f.play_alias(f.moveset.fixed.neutral);
+                (f.position, f.offset, f.frame) = (FINAL_MARKS[1], Vec3::ZERO, 0);
                 self.set_camera_mode(2);
                 self.boss_phase = true;
                 game.fight.ko_rule = kumite_sim::KoRule::Both;
@@ -694,7 +738,7 @@ impl ForceStage {
     /// The slot machine (0x800B20C4).
     fn run_slot(&mut self, game: &mut Game, k: usize) {
         let i = self.index.min(self.data.final_index());
-        let hp = self.data.health.get(i).map_or(20, |h| h[self.slots[k].class.min(4)]);
+        let hp = coop_health(self.data.health.get(i).map_or(20, |h| h[self.slots[k].class.min(4)]), game.players().len(), false);
         let f_now = self.f;
         match self.slots[k].state {
             0 => {
@@ -716,8 +760,12 @@ impl ForceStage {
             }
             4 => {
                 // (the same kind again reuses the actor: one that went down held in a throw still plays its
-                // thrower's victim move, with no thrower to end it, so it never moves again; a fresh one instead)
-                if self.fighter_ref(game, k).is_some_and(|f| f.current.bank == kumite_sim::data::Bank::Partner) {
+                // thrower's victim move, with no thrower to end it, so it never moves again; a fresh one instead. So
+                // too under Tekken Tag's moves for one in the shared set's: a K.O. there ends in its lying loop (5679,
+                // 5680) with nothing to get up by)
+                use kumite_sim::data::Bank;
+                let tag = game.fight.data.tag_moves;
+                if self.fighter_ref(game, k).is_some_and(|f| f.current.bank == Bank::Partner || (tag && f.current.bank == Bank::Common)) {
                     let actor = self.soldiers[self.slots[k].kind.min(1)].clone();
                     game.set_actor(self.slot_actor(k), &actor);
                 }
@@ -725,7 +773,7 @@ impl ForceStage {
                 let player = game.fight.fighters[0].root();
                 if let Some(f) = self.fighter(game, k) {
                     f.inactive = false;
-                    f.max_health = hp;
+                    f.max_health = hp * ONE;
                     f.health = hp * ONE;
                     f.position = Vec3::new(x as f32, 0.0, -z as f32);
                     let to = player - f.position;
@@ -868,7 +916,7 @@ impl ForceStage {
         };
         // the target is in position 1; the other in 2
         let (a_on, b_on) = (active(game, 1), active(game, 2));
-        let swap = if !a_on {
+        let mut swap = if !a_on {
             b_on
         } else if !b_on || self.target_cd > 0 {
             false
@@ -882,6 +930,19 @@ impl ForceStage {
                 (da - db).abs() >= 400.0 && db < da
             }
         };
+        // TARGET (the co-op melee has its own): a press takes the other soldier standing (none: locks on to this one);
+        // while the one locked on stands no swap, then the game's picks again
+        if game.fight.coop.is_none() {
+            let standing = |f: Option<&kumite_sim::Fighter>| f.is_some_and(|f| !f.inactive && f.health > 0);
+            let (a_up, b_up) = (standing(Some(&game.fight.fighters[1])), standing(game.fight.extra.as_deref()));
+            self.locked &= a_up;
+            if self.target_held && !self.target_was && (a_up || b_up) {
+                (swap, self.locked) = (b_up, true);
+            } else if self.locked {
+                swap = false;
+            }
+        }
+        self.target_was = self.target_held;
         if swap {
             game.swap_target();
             self.at = [self.at[1], self.at[0]];
@@ -899,8 +960,18 @@ impl ForceStage {
         // an extra stage: its route's free half width (the body's room taken off)
         let side = self.route().map(|r| r.half_width * UNITS);
         let [a, b, c, d] = bd.human_x[usize::from(slanted)];
-        for i in game.players() {
+        let players = game.players();
+        let coop = players.len() > 1;
+        let gd = game.fight.data.clone();
+        for i in players {
+            let held = game.fight.coop.as_ref().is_some_and(|m| m.linked_with(i).is_some());
             let Some(f) = game.fight.actor_mut(i) else { continue };
+            // (co-op, OpenKumite's own: one down lies where it fell, out of play once its fall has played out (no
+            // push, hits or targets), left behind by the camera until the next stage)
+            if coop && f.health <= 0 {
+                f.inactive |= !held && f.current_move(&gd).posture.raw & 0x204 != 0;
+                continue;
+            }
             let root = f.root();
             // game z = −simulation z
             let z0 = -root.z;
@@ -921,6 +992,16 @@ impl ForceStage {
             f.position.x += r.x.clamp(org - bd.cpu_x, org + bd.cpu_x) - r.x;
             if let Some(w) = side {
                 f.position.z += r.z.clamp(-w, w) - r.z;
+            }
+            // (co-op, OpenKumite's own: within the players' reach, in depth as they are and at most 600 past the
+            // view's sides; out there a soldier fighting another player is beyond the reach of those after it)
+            if coop {
+                let z0 = -f.root().z;
+                let front = if slanted { bd.front_slanted[0] * (r.x - org) + bd.front_slanted[1] } else { bd.front_z };
+                let z = if side.is_some() { z0 } else { z0.clamp(front, bd.back_z) };
+                let (lo, hi) = (a * z / 1000.0 + b - 600.0, c * z / 1000.0 + d + 600.0);
+                f.position.z -= z - z0;
+                f.position.x += f.root().x.clamp(org + lo, org + hi) - f.root().x;
             }
         }
     }
@@ -986,7 +1067,8 @@ impl ForceStage {
     }
 
     fn apply_camera(&self, game: &mut Game) {
-        game.camera.view = View { eye: [self.cam_x as i64, -3500, -7000], pitch: (self.pitch >> 6) as i64, yaw: 0, h: 500 };
+        let roll = if self.extra.is_none() && self.index == 3 { self.data.constants.camera.roll_stage3 } else { 0 };
+        game.camera.view = View { eye: [self.cam_x as i64, -3500, -7000], pitch: (self.pitch >> 6) as i64, yaw: 0, h: 500, roll };
     }
 
     /// The boss is loaded (match state 0x15, 0x800B2658): in slot 0 (the target), 4096 ahead of the camera,
@@ -1000,11 +1082,11 @@ impl ForceStage {
         }
         game.set_actor(1, actor);
         let hp = self.data.health.get(i).map_or(130, |h| h[4]);
-        let hp = coop_boss_health(hp, game.players().len());
+        let hp = coop_health(hp, game.players().len(), true);
         let x = self.cam_x as f32 + 4096.0;
         let player = game.fight.fighters[0].root();
         let f = &mut game.fight.fighters[1];
-        (f.inactive, f.max_health, f.health) = (false, hp, hp * ONE);
+        (f.inactive, f.max_health, f.health) = (false, hp * ONE, hp * ONE);
         f.position = Vec3::new(x, 0.0, 0.0);
         let to = player - f.position;
         f.yaw = to.x.datan2(to.z);
@@ -1024,9 +1106,21 @@ impl ForceStage {
         game.fight.ko_rule = kumite_sim::KoRule::Both;
         self.boss_phase = true;
         self.boss = Some(boss);
+        self.met = vec![boss.0];
         self.clock0 = game.fight.clock;
         self.state = 6;
         self.events.push(ForceEvent::Boss(boss.0, boss.1));
+    }
+
+    /// The final stage's start (state 8): its character `actor` loaded as a boss, then both on VS's start marks as the
+    /// PS1 has them (PCSX-Redux, P+0x0 at its first frame): the player at x -1000, the character at 1000, facing.
+    pub fn final_start(&mut self, game: &mut Game, actor: &Actor, boss: (usize, usize)) {
+        self.set_boss(game, actor, boss);
+        self.state = 8;
+        let [p, b] = &mut game.fight.fighters;
+        (p.position, b.position) = (FINAL_MARKS[0], FINAL_MARKS[1]);
+        b.yaw = -std::f32::consts::FRAC_PI_2;
+        b.root_yaw = b.yaw;
     }
 
     /// An extra stage's bosses come in together: the first as `set_boss` places it, the others in the other slot
@@ -1037,7 +1131,7 @@ impl ForceStage {
         let i = self.index.min(self.data.final_index());
         // the others beside it, spread across the line (actor 2, then the wider melee's 6..)
         let hp = self.data.health.get(i).map_or(130, |h| h[4]);
-        let hp = coop_boss_health(hp, game.players().len());
+        let hp = coop_health(hp, game.players().len(), true);
         let x = self.cam_x as f32 + 4096.0;
         let side = self.route().map_or(1100.0, |r| (r.half_width * UNITS * 0.6).min(1100.0));
         let player = game.fight.fighters[0].root();
@@ -1051,13 +1145,14 @@ impl ForceStage {
             game.set_actor(actor_id, actor);
             let z = if j % 2 == 1 { side } else { -side - 900.0 * (j / 2) as f32 };
             if let Some(f) = game.fight.actor_mut(actor_id) {
-                (f.inactive, f.max_health, f.health) = (false, hp, hp * ONE);
+                (f.inactive, f.max_health, f.health) = (false, hp * ONE, hp * ONE);
                 f.position = Vec3::new(x + 600.0 * j as f32, 0.0, z);
                 let to = player - f.position;
                 f.yaw = to.x.datan2(to.z);
                 f.root_yaw = f.yaw;
             }
             self.slots[slot] = Slot { state: 5, class: 4, kind: slot % 2, ..Default::default() };
+            self.met.push(bosses[j].0);
         }
         if n > 1 {
             // (the stage logic ends the round: the first boss down alone must not)

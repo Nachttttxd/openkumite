@@ -9,11 +9,14 @@
 use crate::detmath::DetMath;
 pub mod ai;
 pub mod ball;
+pub mod bowl;
 pub mod camera;
 pub mod data;
 pub mod detmath;
+pub mod dialect;
 pub mod input;
 pub mod melee;
+pub mod objects;
 
 use anyhow::{Context, Result};
 use data::{Bank, Cancel, CancelKind, Move, MoveRef, Moveset, PushbackCurve, Reactions, Shared};
@@ -23,8 +26,8 @@ use std::f32::consts::{FRAC_PI_2, PI};
 use std::path::Path;
 use std::sync::Arc;
 
-/// Engine-fixed aliases (kumite_converter's reference engine.md §7.1).
-pub const ALIAS_NEUTRAL: usize = 3;
+/// Tekken 3's stance alias (a moveset's own: [`data::Aliases`]).
+pub const ALIAS_NEUTRAL: usize = data::Aliases::TEKKEN3.neutral;
 /// Cancel transition "use this list's END entry" (walker 0x8002DE24).
 const TRANSITION_USE_END: u32 = 0x2C;
 /// An air hit: who hit whom, its final damage, the side it came from and the strike's downward speed.
@@ -52,19 +55,41 @@ struct AirHit {
     angle: i32,
 }
 
-/// Air reaction aliases (0x8002EE94): the late fall, the two side falls, the air recovery.
-const AIR_LATE: usize = 0xD62;
-const AIR_SIDE: [usize; 2] = [0xD63, 0xD64];
-const AIR_RECOVERY: usize = 0xD58;
 /// Cancel transition 0x1C: get up (its entries are skipped for 24 frames after one is taken).
 const TRANSITION_GETUP: u32 = 0x1C;
 /// The game's angle unit (u16, 0x10000 = one turn) in radians.
 const ANGLE: f32 = std::f32::consts::TAU / 65536.0;
 
+/// An angle in the games' 16-bit units, and one back, wrapped to -pi..pi.
+fn a16(y: f32) -> i32 {
+    (y / ANGLE).round() as i32
+}
+fn of16(a: i32) -> f32 {
+    a as i16 as f32 * ANGLE
+}
+/// A facing as Tekken 3 keeps it, in its 16-bit angle (on OpenKumite's flipped z, half a turn less the yaw), and back.
+fn t3a(y: f32) -> i32 {
+    0x8000 - a16(y)
+}
+fn t3y(a: i32) -> f32 {
+    of16(0x8000 - a)
+}
+/// A 16-bit angle difference, -0x8000..0x8000.
+fn d16(a: i32) -> i32 {
+    a as i16 as i32
+}
+
 /// An angle wrapped to -pi..pi.
 fn wrap_pi(a: f32) -> f32 {
     let t = std::f32::consts::TAU;
     (a + std::f32::consts::PI).rem_euclid(t) - std::f32::consts::PI
+}
+
+/// Tekken Tag's turn of the facing `yaw` toward `to` (0x3703F0, 0x3704F0, 0x370560): the s16 angle between them times
+/// `mul` over `div`, cut toward zero, within `lim` (0x370E98).
+fn tag_step(to: f32, yaw: f32, mul: i32, div: i32, lim: i32) -> f32 {
+    let g = |y: f32| ((std::f32::consts::PI - y) / ANGLE).round() as i32;
+    -((((g(to) - g(yaw)) as i16 as i32) * mul / div.max(1)).clamp(-lim, lim) as f32) * ANGLE
 }
 
 /// Queue-time normalization of a transition (0x80030F68): attacks still ahead keep continuing, non-attacks drop
@@ -80,7 +105,7 @@ fn normalize_transition(transition: u32, to: Option<&data::Move>, exec: u32) -> 
         0x19 if ahead => 0x16,
         t => t,
     };
-    (transition & 0xC0) | t
+    (transition & !0x3F) | t
 }
 
 /// The transition of a move's END entry (its list's last entry), used when the animation runs out.
@@ -90,10 +115,6 @@ fn end_transition(set: &data::Moveset, mv: &data::Move) -> u32 {
 
 /// Cancel transitions 0x1A / 0x1B (0x80030424): continue the destination at the next frame.
 const TRANSITION_CONTINUE: u32 = 0x1A;
-/// The K.O. collapse (common_219, 80 frames).
-const KO_COLLAPSE: usize = 0xD66;
-/// The alias both fighters fall back to for a move neither set has (move-properties.md §3.1).
-const MISSING_FALLBACK: usize = 0xDC5;
 const TRANSITION_CONTINUE_2: u32 = 0x1B;
 /// Cancel transition "throw / hold link" (0x800306B8): pairs the two fighters.
 pub const TRANSITION_LINK: u32 = 0x21;
@@ -112,6 +133,19 @@ pub struct BodyVolumes {
     pub hurt: Vec<Sphere>,
     /// 8 body push spheres (head, forearms, root, shins, feet).
     pub push: Vec<Sphere>,
+    /// The pose's bone slots (world; Tekken Tag's strikes run between them, [`data::Attack::pairs`]). Empty for
+    /// Tekken 3, whose strikes are baked.
+    pub bones: Vec<Vec3>,
+    /// The head's and the pelvis's world matrices (game units: turned and scaled as the body, placed in units), where
+    /// the effect objects that strike start (bone slots 2 and 11, [`objects`]).
+    pub slots: [glam::Mat4; 2],
+    /// Tekken 3: the 18 joint slots where the PS1 keeps them (+0x908, its integers; y down, z negated), its burns'; the
+    /// hands' (6, 10) where their glows sit ([`objects::HAND_GLOWS`]).
+    pub joints: Vec<[i32; 3]>,
+    /// Tekken 3: the head's matrix as the PS1 keeps it (+0x97C: rows of 4096 = 1, its place), where the breath starts.
+    pub head: Option<([[i32; 3]; 3], [i32; 3])>,
+    /// Tekken 3's True Ogre: his slot 6's height where his arm's wave puts it (-(P+0xAA4)), the next wave's amplitude.
+    pub arm: i32,
 }
 /// Round clock for the default option (40 s).
 pub const ROUND_FRAMES: u32 = 40 * 60;
@@ -128,6 +162,101 @@ pub struct GameData {
     pub characters: CharacterRules,
     pub moves: MoveRules,
     pub ball: BallRules,
+    /// Tekken Tag: each body's health in percent of `max_health` (empty: all 100).
+    pub health_percent: Vec<i32>,
+    /// A counter hit's bonus: the victim's move damage times each of these tenths in turn (rules.json
+    /// `counter_hit.bonus_tenths`; Tekken 3 [3, 3], 0x80044C94).
+    pub counter_bonus: Vec<i32>,
+    /// Chip damage on a block: damage / 10 + this (Tekken 3 2, 0x80044BD8).
+    pub chip_add: i32,
+    /// Tekken Tag's choice of the air reaction (0x374048), not Tekken 3's (dialect.rs).
+    pub tag_juggles: bool,
+    /// Tekken Tag's tag battle rules.
+    pub tag: TagRules,
+    /// Tekken Tag's body push (0x377338), not Tekken 3's.
+    pub tag_push: bool,
+    /// Tekken Tag's move rules, not Tekken 3's: the dash's window (0x36CAF8), motion inputs (0x36CDD8), jumps toward the opponent (0x36FC04).
+    pub tag_moves: bool,
+}
+
+/// Tekken Tag's tag rules (rules.json `tag` and `health.recoverable`; ok_tekken_tag_converter FIGHT_DATA.md section
+/// 10). A pack without them gets these values and no anger relations.
+#[derive(Clone, Debug)]
+pub struct TagRules {
+    /// The benched partner regains max / this a frame up to its recoverable cap (0x3C1900).
+    pub regen_divisor: i32,
+    /// A hit lowers the victim's recoverable cap by its damage times these tenths: a hit, the first air hit (that
+    /// one not below the health: juggle damage is not recoverable; 0x3720C8).
+    pub cap_tenths: [i32; 2],
+    /// Anger (0x3C1B38, 0x3CF278): at round start, the angry level, added to the partner by a hit on the active
+    /// member (with damage, without), the angry member's damage in tenths, the relation table's "any" body and its
+    /// entries [partner body, variant mask, active body, variant mask, effect].
+    pub anger_start: i32,
+    pub angry: i32,
+    pub anger_hit: [i32; 2],
+    pub angry_tenths: i32,
+    pub any_body: i64,
+    pub relations: Vec<[i64; 5]>,
+}
+
+impl Default for TagRules {
+    fn default() -> Self {
+        Self { regen_divisor: 6000, cap_tenths: [6, 14], anger_start: 100, angry: 120, anger_hit: [4, 6], angry_tenths: 13, any_body: 0x22, relations: Vec::new() }
+    }
+}
+
+impl TagRules {
+    /// The anger a hit on `active` adds to `partner` (bodies): the hit's, one less (effect -1) or more (1), or none
+    /// (-9) by the first relation that names both. shortcut: every fighter counts as variant 0 (Kuma, not Panda),
+    /// give the team members their variant if a pair of variants matters
+    pub fn anger(&self, partner: Option<i64>, active: Option<i64>, damage: i32) -> i32 {
+        let is = |b: i64, x: Option<i64>| b == self.any_body || Some(b) == x;
+        let base = self.anger_hit[usize::from(damage == 0)];
+        match self.relations.iter().find(|e| is(e[0], partner) && e[1] & 1 != 0 && is(e[2], active) && e[3] & 1 != 0).map(|e| e[4]) {
+            Some(-9) => 0,
+            Some(e) => base + e.signum() as i32,
+            None => base,
+        }
+    }
+}
+
+/// A member of a tag team (the team table 0x440940, 0x30 a member). The benched partner exists only as this (it is
+/// not simulated); the active one's health is its fighter's.
+#[derive(Clone)]
+pub struct TagMember {
+    pub moveset: Arc<Moveset>,
+    pub character: Option<i64>,
+    /// Full health, health and the recoverable cap (16.16; +0x14, +0xC, +0x10), anger (+0x28).
+    pub max_health: i32,
+    pub health: i32,
+    pub cap: i32,
+    pub anger: i32,
+}
+
+impl TagMember {
+    pub fn new(moveset: Arc<Moveset>, character: Option<i64>, max_health: i32, rules: &TagRules) -> Self {
+        Self { moveset, character, max_health, health: max_health, cap: max_health, anger: rules.anger_start }
+    }
+}
+
+/// A side's two members and which one fights.
+#[derive(Clone)]
+pub struct TagTeam {
+    pub members: [TagMember; 2],
+    pub active: usize,
+}
+
+impl TagTeam {
+    pub fn partner(&self) -> &TagMember {
+        &self.members[1 - self.active]
+    }
+
+    /// The round's score (0x36F408): the members' health over full health (x 4096), averaged; `health`: the active
+    /// one's now.
+    pub fn score(&self, health: i32) -> i64 {
+        let h = |k: usize| if k == self.active { health } else { self.members[k].health };
+        (0..2).map(|k| i64::from(h(k).max(0)) * 4096 / i64::from(self.members[k].max_health.max(1))).sum::<i64>() / 2
+    }
 }
 
 /// The rules the code keeps for some moves (rules.json `moves`).
@@ -184,6 +313,17 @@ pub struct BallPush {
 }
 
 impl BallRules {
+    /// From gamedata/ball.json `constants` (Tekken 3's; Tekken Tag's from the Tekken 3 slice, in its numbers).
+    pub fn load(gamedata: &Path) -> Result<Self> {
+        let ball: serde_json::Value = data::load(&gamedata.join("ball.json"))?;
+        let (bm, charge) = (&ball["constants"]["moves"], &ball["constants"]["moves"]["self_charge"]);
+        Ok(Self {
+            pushes: serde_json::from_value(bm["push_back"].clone()).context("ball.json: constants.moves.push_back")?,
+            self_charge: charge["moveset"].as_i64().zip(charge["except_alias"].as_u64()).map(|(m, a)| (m, a as usize)),
+            sounds: serde_json::from_value(ball["constants"]["sounds"].clone()).context("ball.json: constants.sounds")?,
+        })
+    }
+
     /// The frame a move entered by `alias` ends at.
     pub fn end(&self, alias: usize) -> Option<u32> {
         self.pushes.iter().find(|p| p.cancel != 0 && p.aliases.contains(&alias)).map(|p| p.cancel)
@@ -210,6 +350,9 @@ pub struct CharacterRules {
 impl GameData {
     pub fn load(gamedata: &Path) -> Result<Self> {
         let rules: serde_json::Value = data::load(&gamedata.join("rules.json"))?;
+        if rules["dialect"] == "ttt" {
+            return dialect::load(gamedata, &rules);
+        }
         let zone_percent = rules["damage_zones"]["percent"].as_array().context("rules.json: damage_zones.percent")?.iter().map(|v| v.as_i64().unwrap_or(100) as i32).collect();
         let max_health = rules["health"]["default_max"].as_i64().unwrap_or(130) as i32;
         let pct = |k: &str, d: i64| rules["juggle"][k].as_i64().unwrap_or(d) as i32;
@@ -228,17 +371,11 @@ impl GameData {
         let m = &rules["moves"];
         anyhow::ensure!(m.is_object(), "rules.json: no moves (convert again)");
         let hitstop = &m["long_hitstop"];
-        let ball: serde_json::Value = data::load(&gamedata.join("ball.json"))?;
         let moves = MoveRules {
             long_hitstop: hitstop["alias"].as_u64().zip(hitstop["frames"].as_u64()).map(|(a, f)| (a as usize, f as u32)),
             air_spikes: serde_json::from_value(m["air_spikes"]["moves"].clone()).context("rules.json: moves.air_spikes")?,
         };
-        let (bm, charge) = (&ball["constants"]["moves"], &ball["constants"]["moves"]["self_charge"]);
-        let ball = BallRules {
-            pushes: serde_json::from_value(bm["push_back"].clone()).context("ball.json: constants.moves.push_back")?,
-            self_charge: charge["moveset"].as_i64().zip(charge["except_alias"].as_u64()).map(|(m, a)| (m, a as usize)),
-            sounds: serde_json::from_value(ball["constants"]["sounds"].clone()).context("ball.json: constants.sounds")?,
-        };
+        let ball = BallRules::load(gamedata)?;
         Ok(Self {
             common: data::load(&gamedata.join("movesets/common.json"))?,
             shared: data::load(&gamedata.join("shared.json"))?,
@@ -249,7 +386,21 @@ impl GameData {
             characters,
             moves,
             ball,
+            health_percent: Vec::new(),
+            counter_bonus: vec![3, 3],
+            chip_add: 2,
+            tag_juggles: false,
+            tag_push: false,
+            tag_moves: false,
+            tag: TagRules::default(),
         })
+    }
+
+    /// A body's full health (16.16; a character id, a handicap in percent): `max_health` with the handicap in whole
+    /// points, then the body's percent in the game's 20.12 (0x3C1350: Lei's 108 % of 140 is 151.2).
+    pub fn max_health_of(&self, body: Option<i64>, handicap: i32) -> i32 {
+        let pct = body.and_then(|b| self.health_percent.get(usize::try_from(b).ok()?)).copied().unwrap_or(100);
+        (((self.max_health * handicap / 100) << 12) * pct / 100) << 4
     }
 }
 
@@ -263,8 +414,42 @@ pub struct Sphere {
 
 /// Per-animation root motion (game units, root translation per frame) supplied by the app from the glTF.
 pub trait Animations {
-    /// `partner`: the animation belongs to the opponent's character (a borrowed throw-victim move).
-    fn root(&self, anim: &str, frame: u32, partner: bool) -> Option<Vec3>;
+    /// `partner`: the animation belongs to the opponent's character (a borrowed throw-victim move); `thrown`: a
+    /// throw's victim (+0x74 < 0), whose Tekken 3 root plays at the opponent's size (0x8003890C).
+    fn root(&self, anim: &str, frame: u32, partner: bool, thrown: bool) -> Option<Vec3>;
+    /// Tekken Tag: the body's scale of its motions' root (player +0x4FC, 4096 = 1: its model's +0xC percent, 0x3AF7D0);
+    /// `other`: the opponent's, which a thrown fighter (+0xE0 < 0) takes whatever it plays (0x363A80).
+    fn root_scale(&self, _other: bool) -> i32 {
+        4096
+    }
+    /// Tekken Tag: `f`'s volumes in the pose of its frame now (its strikes and hurt spheres are posed before the
+    /// hit test, 0x34F288); None: the caller's, the frame before's (Tekken 3's strikes are baked paths).
+    fn volumes(&self, _f: &Fighter, _gd: &GameData) -> Option<BodyVolumes> {
+        None
+    }
+    /// The turns of the 18 joint slots at a frame of a clip (their local matrices, 4096 = 1), for the pose ease
+    /// ([`Ease`]).
+    fn turns(&self, _anim: &str, _frame: u32, _partner: bool) -> Option<Turns> {
+        None
+    }
+}
+
+/// The 18 joint slots' local turns (3 x 3, rows, 4096 = 1), as the PS2 keeps them (player +0x630 + 0x50 n, +4).
+pub type Turns = [[i16; 9]; 18];
+
+/// Tekken Tag's pose ease (0x373428, player +0xB5DC..+0xB891): a delta from one motion's pose and root height to
+/// another's, added at the weight count / frames (0x34E938, 0x3A02C0) to every slot past the hips.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Ease {
+    /// +0xB5DC: 0 none; 1 from the pose last shown, the weight down to 0 (a move's start); 2 toward the queued move's
+    /// first frame, 3 toward the next move's, the weight up to 1.
+    mode: u8,
+    /// +0xB878 / +0xB880.
+    frames: i32,
+    count: i32,
+    /// +0xB872 and +0xB630: the deltas at weight 1.
+    height: i32,
+    turns: Turns,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -308,6 +493,9 @@ pub struct Pushback {
     pub curve: PushbackCurve,
     pub frame: i32,
     pub direction: glam::Vec2,
+    /// The direction's sine and cosine on the game's table (x, OpenKumite's z; 0x7FF8 = 1), each step cut toward zero
+    /// (0x36FF60, 0x8003F820); `direction` without.
+    pub tag: Option<[i32; 2]>,
 }
 
 /// What a fighter knows about the opponent when its command list is checked (updated every frame).
@@ -332,6 +520,8 @@ pub struct Opponent {
     /// Its moveset and character (cancel `req` gates).
     pub moveset_id: Option<i64>,
     pub character: Option<i64>,
+    /// Tekken Tag's +0x129: its screen side + 1 while it plays a tag-state move (posture bit 24), else 0.
+    pub tagging: u32,
 }
 
 /// A juggled fighter's flight (0x8002F074): height y(t) = y0 + vy·t − 3t² (game units, up), landing at
@@ -350,11 +540,42 @@ pub struct Air {
     pub spike: bool,
     /// The air table entry it flies by (+0x90; 5 = the air setup, 0xD57).
     pub kind: usize,
+    /// Tekken 3's drift for the next frame (+0x9A, +0x9E: x and the game's z).
+    pub step: [i32; 2],
 }
 
 impl Air {
     pub fn height(&self) -> f32 {
         self.y
+    }
+}
+
+/// A fighter's blink (0x80034100): 4 frames shut, then (rand & 0xFE) + 1 open, shut on the first frame; held shut by
+/// the move (`forced`).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Blink {
+    /// Frames to its next change (+0x128E); shut (+0x1290).
+    pub timer: i32,
+    pub closed: bool,
+}
+
+impl Blink {
+    /// One frame; `rand` the game's rand() (drawn on each reopening).
+    pub fn step(&mut self, forced: bool, rand: &mut impl FnMut() -> u32) {
+        if forced {
+            self.timer = 2;
+            self.closed = true;
+        }
+        if self.timer == 0 {
+            if self.closed {
+                self.timer = (rand() & 0xFE) as i32 + 1;
+                self.closed = false;
+            } else {
+                self.timer = 4;
+                self.closed = true;
+            }
+        }
+        self.timer -= 1;
     }
 }
 
@@ -378,7 +599,7 @@ pub struct Fighter {
     acc: f32,
     since: u32,
     pub evasive: u32,
-    /// Root position at the commit (+0xAC/+0xB0, ground rolls).
+    /// Root position at the commit (+0xAC/+0xB0, ground rolls; Tekken Tag: the opponent's).
     commit_root: Vec3,
     /// Root pin (+0xB8): 2 after a landing (only the root's height is added to the origin) until the next move.
     pin: u8,
@@ -386,8 +607,25 @@ pub struct Fighter {
     commits_root: bool,
     /// Sign of the current move's lateral root motion (sidestep facing offset, mode 0xA).
     lateral: f32,
+    /// Tekken 3: the clip root's x at the last two root updates (P+0x24): a sidestep leans by its side as the step
+    /// before left it (0x80040098).
+    root_x: [f32; 2],
+    /// Tekken Tag: the basis turned, the origin is rebased at the next root update (+0x126).
+    rebase_root: bool,
+    /// The root as drawn before this frame's update.
+    shown_root: Vec3,
+    /// The origin and root before this step's body push, which the strike is placed from (Tekken 3 builds it at
+    /// 0x80041F6C, the push 0x8003EC64 comes after).
+    strike_from: Option<(Vec3, Vec3)>,
+    /// Tekken Tag: the angle to the opponent of the last facing pass (+0x3A), which the next frame's moves take.
+    seen: Option<f32>,
+    /// The facing target (Tekken Tag's +0x44, Tekken 3's +0x34 as its 16-bit angle) of the last facing pass with the
+    /// pair more than 0x200 apart (0x370FEC, 0x80043C1C: nearer, it is kept).
+    basis: Option<f32>,
+    /// Tekken 3: the pair 0x200 or nearer at this step's facing pass (+0xF8 as the next step's commit reads it).
+    pair_near: bool,
     pub health: i32,
-    /// Full health in whole points (the VS handicap scales it: 70..140 %).
+    /// Full health (16.16; the VS handicap scales it: 70..140 %).
     pub max_health: i32,
     /// Character id (cancel `req` gates 0x46..; set by the game layer).
     pub character: Option<i64>,
@@ -439,8 +677,13 @@ pub struct Fighter {
     pub juggle: u32,
     /// The jump drift's fractions (0x8009E600 / 0x8009E610 per player, 1/256 units).
     air_frac: [i32; 2],
+    /// Tekken Tag's jump toward the opponent (+0xF0, its step +0xE8 / +0xEC): set by transitions 0x10 / 0x12 / 0x13,
+    /// the step fixed at the jump window's start.
+    jump_home: Option<Option<Vec3>>,
     /// Hit-stop: frames the move is frozen (attacker record +0x2C).
     pub freeze: u32,
+    /// The hold +0x76 is set through the freeze: a hit-stop of 1 or more, not on a K.O. (0x8002F8E4).
+    held: bool,
     /// Paired with the opponent by a throw / hold (+0xC4); `thrown` = this fighter is the victim (+0x74 < 0).
     pub locked: bool,
     pub thrown: bool,
@@ -472,7 +715,8 @@ pub struct Fighter {
     side_last: u32,
     /// Timed ops 0x0C / 0x0D this frame: damage to itself, less heals (0x800449B4).
     pub self_damage: i32,
-    /// Guard while recovering (+0xB6): set by transitions 0x1A (1) / 0x1B (2), cleared by any other commit;
+    /// Guard while recovering (+0xB6, Tekken Tag's +0x11A): set by transitions 0x1A (1) / 0x1B (2), cleared by any
+    /// other commit (0x36B494, 0x36A834);
     /// back then guards standing, down-back crouching (0x80040598), and 2 also adds 1 to attacks' masks.
     pub recover_guard: u8,
     /// The opponent's move set while playing its moves (`Bank::Partner`).
@@ -489,6 +733,12 @@ pub struct Fighter {
     /// 0x800442D8); the own attack reached its last active frame without contact (+0xD2, 0x80044374).
     pub struck: bool,
     pub struck_in_move: bool,
+    /// Where a throw attempt made contact with it in this frame's hit pass (game units): Tekken 3's struck flag
+    /// (+0xCE, 0x800442DC) with no damage, whose spark is the no-damage one (0x8004497C -> 0x80076BD0 index 1).
+    pub grabbed: Option<Vec3>,
+    /// Tekken Tag: struck by the last hit pass or throw damage (+0x12F, 0x371F5C): a move started on the frame after
+    /// keeps +0xF3 (`struck_in_move`, 0x36A8EC).
+    struck_last: bool,
     pub whiffed: bool,
     /// The body push moved the pair apart this frame (+0x3E8..+0x3F0 non-zero).
     pub pushed: bool,
@@ -496,6 +746,49 @@ pub struct Fighter {
     pub early_end: Option<u32>,
     /// Out of play (+0xC2): a Force slot with no soldier in it; not stepped, hit or pushed.
     pub inactive: bool,
+    /// The bone slots of the pose before (Tekken Tag's strikes from where a limb was).
+    last_bones: Vec<Vec3>,
+    /// Tekken Tag: the move just started swaps it with its tag partner ([`dialect::TRANSITION_SWAP`]); the partner's
+    /// moveset and body (`req` gates); off the screen (condition 0x5C, set by the game layer as `side`); the air hits
+    /// a tag-in left out of the juggle count (the count goes to -1 then, 0x3D3288).
+    pub tag_swap: bool,
+    pub tag_partner: Option<(Option<i64>, Option<i64>)>,
+    /// Tekken Tag: the screen x of its head and both feet (+0x628-0x62C, 0x34FD90: 256 + x * H / z on the 512 pixels,
+    /// z at least 1000) under the last view, set by the game layer.
+    pub screen_points: [i32; 3],
+    /// Tekken Tag: the screen's right in the ground plane, as an angle (the axis of +0x54, set by the game layer).
+    pub screen_right: f32,
+    pub juggle_bias: u32,
+    /// Tekken Tag: the root at the last body push (its step since then shares the push, 0x377338); none before the
+    /// first.
+    pub push_prev: Option<Vec3>,
+    /// Tekken Tag: the pair's distance as the fight frame starts (gp-0x74C8, after the distance limit, 0x371940), which
+    /// the CPUs read after the moves.
+    pub pair_dist: Option<i32>,
+    /// In its move's jump window as the facing pass left it (Tekken Tag's +0x135, set after the tracking modes,
+    /// 0x370858): the modes of both games read last frame's.
+    jump_window: bool,
+    /// Tekken Tag: the pose ease; the move of the frame before (+0xB5E8); the pose and root height last shown
+    /// (+0xB390, +0xB5D2); struck, until a move starts on a frame it is not (+0xF3: 0x371F58, 0x36A8F8).
+    ease: Ease,
+    ease_last: Option<Current>,
+    /// Tekken 3's +0xDA: a new motion started (0x8002F900), kept until a step does not start with the queued move
+    /// (0x8002F4A8); Tekken Tag's +0x134 as a reaction's commit sets it, kept through its hold (0x36A500); the last
+    /// commit was the END look-ahead's (+0x8B 3, 0x8002DCD4).
+    new_motion: bool,
+    again: bool,
+    /// Tekken 3's +0x198: the frame the last queued link runs at (or a flight's first), which the next command's
+    /// link type test reads before it is set again (0x8002DA90 before 0x8002DAD8). shortcut: the END look-ahead's
+    /// queue (0x8002DC88) neither sets nor tests it here; check one there.
+    exec_mark: u32,
+    shown_turns: Turns,
+    shown_height: i32,
+    reacting: bool,
+    /// Tekken Tag: the fighter until the next step as it was before the reaction a hit started, with the hit's damage
+    /// and struck flags. A hit's reaction is only queued (+0x188 / +0x178, 0x36A2B4, from the pass 0x372A10 after
+    /// the hits) for the next frame's moves to commit, so the struck one shows its old move and place on the frame of
+    /// the hit, and the CPUs (their input after the sounds, 0x36C4C0) see it in them.
+    before_reaction: Option<Box<Fighter>>,
 }
 
 /// Facing angles in game units (u16 turn = 0x10000), as the actor keeps them (0x80043A94): `off` (+0x2E) the
@@ -512,7 +805,9 @@ pub struct Angles {
 }
 
 impl Fighter {
+    /// A fighter at full health, `max_health` (16.16).
     pub fn new(moveset: Arc<Moveset>, max_health: i32, position: Vec3, yaw: f32, side: i32) -> Self {
+        let neutral = moveset.fixed.neutral;
         let mut f = Self {
             moveset,
             input: InputState::default(),
@@ -529,7 +824,14 @@ impl Fighter {
             pin: 0,
             commits_root: false,
             lateral: 0.0,
-            health: max_health * ONE,
+            root_x: [0.0; 2],
+            rebase_root: false,
+            shown_root: Vec3::ZERO,
+            strike_from: None,
+            seen: None,
+            basis: None,
+            pair_near: false,
+            health: max_health,
             max_health,
             character: None,
             queued: None,
@@ -555,7 +857,9 @@ impl Fighter {
             air: None,
             juggle: 0,
             air_frac: [0; 2],
+            jump_home: None,
             freeze: 0,
+            held: false,
             locked: false,
             thrown: false,
             escape: None,
@@ -575,17 +879,37 @@ impl Fighter {
             recover_guard: 0,
             partner: None,
             effects: Vec::new(),
-            alias: ALIAS_NEUTRAL,
-            queued_alias: ALIAS_NEUTRAL,
+            alias: neutral,
+            queued_alias: neutral,
             chain: 0,
             struck: false,
             struck_in_move: false,
+            grabbed: None,
+            struck_last: false,
             whiffed: false,
             pushed: false,
             early_end: None,
             inactive: false,
+            last_bones: Vec::new(),
+            tag_swap: false,
+            tag_partner: None,
+            screen_points: [0; 3],
+            screen_right: 0.0,
+            juggle_bias: 0,
+            push_prev: None,
+            pair_dist: None,
+            jump_window: false,
+            ease: Ease::default(),
+            ease_last: None,
+            new_motion: false,
+            again: false,
+            exec_mark: 0,
+            shown_turns: [[0; 9]; 18],
+            shown_height: 0,
+            reacting: false,
+            before_reaction: None,
         };
-        f.current = f.resolve(ALIAS_NEUTRAL).unwrap_or(f.current);
+        f.current = f.resolve(neutral).unwrap_or(f.current);
         f
     }
 
@@ -593,10 +917,23 @@ impl Fighter {
     /// partner moves) until they reach a common move.
     /// An alias in this fighter's merged table: its own entry, else the opponent's (see [`Fighter::borrow`]).
     pub(crate) fn resolve(&self, alias: usize) -> Option<Current> {
-        let r: &MoveRef = self.moveset.aliases.as_ref()?.get(alias)?;
+        // (past a Tekken Tag set's table, which has no missing-move alias: a crossover fighter's own alias, the
+        // opponent's entry alone; past a Tekken 3 one's, a Tekken 2 fighter's, none)
+        let Some(r) = self.moveset.aliases.as_ref()?.get(alias) else { return self.partner_entry(alias).filter(|_| self.moveset.fixed.missing == usize::MAX) };
         match r.bank {
             Bank::None | Bank::Partner => self.borrow(alias),
+            Bank::Off => None,
             bank => Some(Current { bank, index: r.index? }),
+        }
+    }
+
+    /// The opponent's entry of `alias`: its own record (played from its file) or a common one.
+    fn partner_entry(&self, alias: usize) -> Option<Current> {
+        let r = self.partner.as_ref()?.aliases.as_ref()?.get(alias)?;
+        match r.bank {
+            Bank::Own => Some(Current { bank: Bank::Partner, index: r.index? }),
+            Bank::Common => Some(Current { bank: Bank::Common, index: r.index? }),
+            _ => None,
         }
     }
 
@@ -604,17 +941,14 @@ impl Fighter {
     /// opponent's entry (its own record, played from its file, or a common one); when both lack it, the own
     /// entry of alias 0xDC5.
     fn borrow(&self, alias: usize) -> Option<Current> {
-        if let Some(r) = self.partner.as_ref().and_then(|p| p.aliases.as_ref()).and_then(|a| a.get(alias)) {
-            match r.bank {
-                Bank::Own => return Some(Current { bank: Bank::Partner, index: r.index? }),
-                Bank::Common => return Some(Current { bank: Bank::Common, index: r.index? }),
-                _ => {}
-            }
+        if let Some(c) = self.partner_entry(alias) {
+            return Some(c);
         }
-        if alias == MISSING_FALLBACK {
+        let missing = self.moveset.fixed.missing;
+        if alias == missing {
             return None;
         }
-        let r = self.moveset.aliases.as_ref()?.get(MISSING_FALLBACK)?;
+        let r = self.moveset.aliases.as_ref()?.get(missing)?;
         match r.bank {
             Bank::Own | Bank::Common => Some(Current { bank: r.bank, index: r.index? }),
             _ => None,
@@ -650,7 +984,20 @@ impl Fighter {
 
     /// The glTF animation and frame to display (0-based).
     pub fn animation<'a>(&'a self, gd: &'a GameData) -> (&'a str, u32) {
-        (&self.current_move(gd).anim, self.frame.saturating_sub(1))
+        let (c, f) = self.shown_move();
+        let m = self.moves(gd, c.bank).moves.get(c.index).unwrap_or_else(|| self.current_move(gd));
+        (&m.anim, f.saturating_sub(1))
+    }
+
+    /// The move and frame drawn.
+    pub fn shown_move(&self) -> (Current, u32) {
+        let f = self.seen();
+        (f.current, f.frame)
+    }
+
+    /// The fighter as the CPUs see it: before the reaction a hit started this step (Tekken Tag).
+    pub fn seen(&self) -> &Fighter {
+        self.before_reaction.as_deref().unwrap_or(self)
     }
 
     /// Start a move now (debug tools: play any move of the character's set or the common set).
@@ -703,9 +1050,49 @@ impl Fighter {
     /// the target facing (+0x34): the opponent's direction, or its opposite while more than 90° off (a
     /// back-turned fighter stays back-turned).
     fn geometry(&self) -> (f32, f32, f32) {
-        let a = self.toward().unwrap_or(self.yaw);
+        self.geometry_from(self.toward())
+    }
+
+    fn geometry_from(&self, toward: Option<f32>) -> (f32, f32, f32) {
+        let a = toward.unwrap_or(self.yaw);
         let off = wrap_pi(self.yaw - a).abs();
         (a, off, if off < FRAC_PI_2 { a } else { a + PI })
+    }
+
+    /// Tekken 3's facing geometry in its 16-bit angles (0x80043A94), from roots `me` and `opp`: the angle to the
+    /// opponent (+0x2A), the body's turn off it (+0x30: a negative difference's bits flipped) and the target (+0x34).
+    fn geometry16(&self, me: Vec3, opp: Vec3) -> (i32, i32, i32) {
+        let d = opp - me;
+        let a = t3_atan(d.x as i32, -d.z as i32);
+        let diff = (t3a(self.yaw) - a) & 0xFFFF;
+        let off = if diff & 0x8000 != 0 { !diff & 0xFFFF } else { diff };
+        (a, off, if off < 0x4000 { a } else { a + 0x8000 })
+    }
+
+    /// The facing geometry as the fighter's game keeps it: Tekken 3's in its integers, Tekken Tag's as `geometry`.
+    fn geometry_of(&self, gd: &GameData) -> (f32, f32, f32) {
+        if self.tag_rules(gd) {
+            return self.geometry();
+        }
+        let (a, off, target) = self.geometry16(self.root(), self.opponent.root);
+        (t3y(a), off as f32 * ANGLE, t3y(target))
+    }
+
+    /// Ball: a hit on the ball puts actor slot 2 on the hitter's root and makes it the hitter's target that step
+    /// (0x80045C18: +0xD1, +0x23 = 2), so the step's target facing (+0x34) comes out of ratan2(0, 0) = 0x2000, or its
+    /// opposite while the body is more than 90° off it; a move committed in that step takes its root basis from it
+    /// (Doctor B.'s motion_145 on transition 0x18 ran 45° off the line, read in PCSX-Redux).
+    pub(crate) fn ball_hit_target(&mut self) {
+        let Some(t) = self.started_with else { return };
+        // (the game's angle 0x2000 in OpenKumite's z, which is flipped)
+        let a = PI - 0x2000 as f32 * ANGLE;
+        let target = if wrap_pi(self.yaw - a).abs() < FRAC_PI_2 { a } else { a + PI };
+        let near = self.geometry().1 < 0x4FA4 as f32 * ANGLE;
+        match t & 0x3F {
+            9 | 0xB | 0xF | 0x18 | 0x1E | 0x23 | 0x24 | 0x26 => self.root_yaw = target,
+            0xC..=0xE if !near => self.root_yaw = target,
+            _ => {}
+        }
     }
 
     /// Commit a cancel or END link with its transition type (0x8002F3AC, handlers 0x80019D40): where the new move
@@ -713,6 +1100,7 @@ impl Fighter {
     /// commit, an auto-turn and the per-frame tracking mode (facing_re §2.2). `end`: an END link.
     fn commit(&mut self, gd: &GameData, to: Current, alias: usize, transition: u32, end: bool, anims: &dyn Animations) {
         let buffered = std::mem::take(&mut self.queued_buffered);
+        self.reacting &= self.struck;
         let t = transition & 0x3F;
         self.recover_guard = match t {
             TRANSITION_CONTINUE => 1,
@@ -756,6 +1144,8 @@ impl Fighter {
         let commit_origin = match t {
             0 | 0x1F | 0x20 | 0x2C.. | 1 | 2 | 3 | 8 | 0x14 | 0x15 | 0x16 | 0x19 => true,
             4 | 5 => false,
+            // (Tekken Tag's link 0x36B638 skips the old move's commit bit: a chain throw's next part keeps the origin)
+            TRANSITION_LINK if self.tag_rules(gd) => false,
             _ => self.commits_root,
         };
         let rebase = matches!(t, 1 | 2 | 3 | 8 | 0x14 | 0x15 | 0x16 | 0x19);
@@ -794,6 +1184,7 @@ impl Fighter {
         if t == TRANSITION_GETUP {
             self.getup_lock = 24;
         }
+        self.jump_home = matches!(t, 0x10 | 0x12 | 0x13).then_some(None);
         // facing: bit 7 turns around first; END and buffered links add the old animation's net turn (+0x12)
         if t != 0x11 {
             self.turn = turn;
@@ -804,30 +1195,43 @@ impl Fighter {
             self.yaw += PI;
             self.root_yaw += PI;
         }
-        if (end || buffered) && t != 0x22 && old_turn != 0 {
-            self.yaw += old_turn as f32 * ANGLE;
+        // (with no turn too: the basis takes the facing, Tekken 3's 0x8002F9F0, Tekken Tag's 0x36AA48)
+        if (end || buffered) && t != 0x22 {
+            // the game's angles run the other way round on OpenKumite's flipped z (Tekken Tag's 0x36AA48 adds +0x12
+            // to +0x3C, Tekken 3's 0x8002F9F0 to +0x2C)
+            self.yaw -= old_turn as f32 * ANGLE;
             self.root_yaw = self.yaw;
         }
-        let (a2a, off, target) = {
+        let t3 = !self.tag_rules(gd);
+        let (a2a, off, target) = if t3 {
+            let (a, off, target) = self.geometry16(root, self.opponent.root);
+            (t3y(a), off as f32 * ANGLE, t3y(target))
+        } else {
             let d = self.opponent.root - root;
-            let a = if d.x * d.x + d.z * d.z > 1.0 { d.x.datan2(d.z) } else { self.yaw };
+            let live = (d.x * d.x + d.z * d.z > 1.0).then(|| d.x.datan2(d.z));
+            let a = self.seen.or(live).unwrap_or(self.yaw);
             let off = wrap_pi(self.yaw - a).abs();
             (a, off, if off < FRAC_PI_2 { a } else { a + PI })
         };
-        let near = off < 0x4FA4 as f32 * ANGLE; // 112°
+        // (the basis takes the target +0x34 as the facing pass kept it, the pair near; the auto-turn a fresh one)
+        let kept = if t3 { self.basis.filter(|_| self.pair_near).map_or(target, |k| t3y(k as i32)) } else { target };
+        // 112° (Tekken 3's type 4 takes it as near too, 0x8002FB44)
+        let near = off < if t3 && t == 4 { 0x4FA5 } else { 0x4FA4 } as f32 * ANGLE;
         let n_att = a0.saturating_sub(1).max(1);
         let n_b = if a0 != 0 { n_att } else { old_len.min(16) };
         let yaw = self.yaw;
-        let auto = |to: f32, n: u32| Some((wrap_pi(to - yaw) / n as f32, n));
+        // (the step is the 16-bit difference over the frames, cut toward zero: Tekken 3's 0x8002FB90, Tekken Tag's
+        // +0x15E, 0x36AE60)
+        let auto = |to: f32, n: u32| Some((if t3 { of16(d16(a16(to) - a16(yaw)) / n as i32) } else { tag_step(to, yaw, 1, n as i32, 0x8000) }, n));
         match t {
-            0 | 0x1F | 0x20 | 0x2C.. if !self.locked => {
+            0 | 0x1F | 0x20 | 0x2C | dialect::TRANSITION_FACE if !self.locked => {
                 self.yaw = a2a;
                 self.root_yaw = a2a;
             }
             1 | 6 | 7 | 8 | TRANSITION_CONTINUE | TRANSITION_CONTINUE_2 | 0x17 | 0x1C | 0x1D | 0x25 | 0x27..=0x2B => self.root_yaw = yaw,
-            4 | 5 | 0xA => self.root_yaw = yaw,
-            9 | 0xB | 0xF | 0x18 | 0x1E | 0x23 | 0x24 | 0x26 => self.root_yaw = target,
-            0xC..=0xE => self.root_yaw = if near { a2a } else { target },
+            4 | 5 | 0xA | dialect::TRANSITION_AXIS | dialect::TRANSITION_ACROSS => self.root_yaw = yaw,
+            9 | 0xB | 0xF | 0x18 | 0x1E | 0x23 | 0x24 | 0x26 => self.root_yaw = kept,
+            0xC..=0xE => self.root_yaw = if near { a2a } else { kept },
             0x10 | 0x12 | 0x13 => self.root_yaw = a2a,
             _ => {}
         }
@@ -852,7 +1256,10 @@ impl Fighter {
                 }
             }
             0x16 => (self.mode, self.turn) = (8, None),
-            0x18 | 0x19 => self.mode = 8,
+            0x18 | 0x19 | dialect::TRANSITION_FACE => self.mode = 8,
+            // Tekken Tag's 34 / 35 (0x36BB1C, modes 0xC / 0xD): turn to the screen axis nearest the facing, or across
+            // it (the facing pass, below)
+            dialect::TRANSITION_AXIS | dialect::TRANSITION_ACROSS => (self.mode, self.turn) = (t as u8, None),
             0x17 => self.mode = 9,
             0x1C | 0x1D => (self.mode, self.turn) = (0xA, None),
             0x1E | 0x24 | 0x25 | 0x27..=0x2B => (self.mode, self.turn) = (0xB, None),
@@ -865,17 +1272,24 @@ impl Fighter {
             let (anim, af) = self.animation(gd);
             let prev = (af as i32 - self.frame_step).max(0) as u32;
             let partner = self.current.bank == Bank::Partner;
-            if let (Some(r), Some(rp)) = (anims.root(anim, af, partner), anims.root(anim, prev, partner)) {
-                let (s, c) = self.root_yaw.dsin_cos();
-                let turn = |d: Vec3| Vec3::new(d.x * c + d.z * s, 0.0, -d.x * s + d.z * c);
-                self.position = Vec3::new(root.x, self.position.y, root.z) - turn(rp);
-                self.offset = turn(r);
+            if let (Some(r), Some(rp)) = (anims.root(anim, af, partner, self.chain < 0), anims.root(anim, prev, partner, self.chain < 0)) {
+                let scale = self.tag_rules(gd).then(|| anims.root_scale(self.chain < 0));
+                self.position = Vec3::new(root.x, self.position.y, root.z) - root_offset(rp, self.root_yaw, scale);
+                self.offset = root_offset(r, self.root_yaw, scale);
             }
         }
         self.commits_root = self.current_move(gd).flags24.raw & 0x1000_0000 != 0;
         if t != 0x11 {
             let same = self.current_move(gd).anim == old_anim;
-            self.since = if same && !buffered { self.frame } else { 1 };
+            // (Tekken 3's +0x5C is 1 while +0xDA is on, 0x80030ED0: a new motion (0x8002F900), kept through commits
+            // back into the same one, as a pushed move's condition 0x33 entry makes each step)
+            self.new_motion |= !self.tag_rules(gd) && (!same || buffered || matches!(t, 1 | 3));
+            self.again = buffered;
+            // (a link the END look-ahead queued marks frame 1, 0x8002F5B4)
+            if buffered {
+                self.exec_mark = 1;
+            }
+            self.since = if same && !buffered && !self.new_motion { self.frame } else { 1 };
         }
         if to_mv.as_ref().is_some_and(|m| m.flags24.raw & 0x800 != 0) {
             self.evasive = 9;
@@ -886,8 +1300,10 @@ impl Fighter {
         }
         if t == 0x1E {
             // an air setup (0x80030574: one character's rebound, the air recoveries): a flight to the air table's entry
-            // 5 height, 10 more drift, counted as a juggle, the stun pool as an air hit's, one per airtime
-            let target = gd.reactions.air_reactions.entries.get(5).map_or(1357.0, |a| a.target_height as f32);
+            // 5 height (Tekken Tag's 4: transition 30, 0x36B570), 10 more drift, counted as a juggle, the stun pool as
+            // an air hit's, one per airtime
+            let setup = if gd.tag_juggles { 4 } else { 5 };
+            let target = gd.reactions.air_reactions.entries.get(setup).map_or(1357.0, |a| a.target_height as f32);
             self.stun = if old_flags & 0x1000 != 0 { 0 } else { (self.stun / 2).min(0x42) };
             let pop = Pop { damage: 0, strike_down: 0.0, target, prev: (old_anim.clone(), old_len, old_frame), y0: old_height, falling: old_falling, spike: false, extra_drift: 10, kind: 5 };
             self.air_pop(gd, pop);
@@ -895,25 +1311,48 @@ impl Fighter {
         } else {
             // a move change not caused by a hit ends the flight and the juggle count (0x8002F7B8)
             self.air = None;
-            self.juggle = 0;
+            (self.juggle, self.juggle_bias) = (0, 0);
         }
-        self.commit_root = self.root();
+        // the opponent's root is kept (Tekken 3's +0xAC / +0xB0 from the other's P+0xF68, 0x8002F600; Tekken Tag's +0x110
+        // / +0x114 from its +0x51C, 0x36A814): a ground roll's basis turns toward where the opponent was
+        self.commit_root = self.opponent.root;
         self.lateral = 0.0;
         if self.mode == 0xA {
             let (anim, _) = self.animation(gd);
             let partner = self.current.bank == Bank::Partner;
-            if let (Some(r), Some(r0)) = (anims.root(anim, len - 1, partner), anims.root(anim, 0, partner)) {
+            if let (Some(r), Some(r0)) = (anims.root(anim, len - 1, partner, self.chain < 0), anims.root(anim, 0, partner, self.chain < 0)) {
                 self.lateral = (r.x - r0.x).signum();
             }
         }
         self.started_with = Some(transition);
+        self.tag_swap = transition & dialect::TRANSITION_SWAP != 0;
         self.alias = alias;
     }
 
     /// Per-frame facing (driver 0x8003F098, after both fighters' move logic): the auto-turn, then the tracking
     /// mode the commit chose (switch 0x8003F890, facing_re §3).
-    fn track(&mut self, gd: &GameData) {
-        let (a2a, off, target) = self.geometry();
+    /// `seen`: both roots before this frame's root motion (mine, the opponent's): the angle between them is taken
+    /// before the roots move (Tekken 3's 0x8003F0DC before 0x8003A818; Tekken Tag's +0x3A, 0x371330, before 0x34E748).
+    /// `second`: Tekken Tag's player 2, whose +0x3A is player 1's less 0x8000 (0x371330 runs on player 1).
+    fn track(&mut self, gd: &GameData, seen: Option<[Vec3; 2]>, second: bool) {
+        if !self.tag_rules(gd) {
+            self.track_t3(gd, seen);
+            return;
+        }
+        let (a2a, off, target) = match seen {
+            Some([me, opp]) => {
+                let d = opp - me;
+                let a = if second { (tag_atan(-d.x as i32, d.z as i32) - 0x8000) & 0xFFFF } else { tag_atan(d.x as i32, -d.z as i32) };
+                self.seen = (d.x * d.x + d.z * d.z > 1.0).then_some(PI - a as f32 * ANGLE);
+                let (a, off, target) = self.geometry_from(self.seen);
+                // (the pair distance gp-0x74C8 is the integer square root)
+                if self.basis.is_none() || (d.x as i64).pow(2) + (d.z as i64).pow(2) >= 0x201 * 0x201 {
+                    self.basis = Some(target);
+                }
+                (a, off, self.basis.unwrap_or(target))
+            }
+            None => self.geometry(),
+        };
         if let Some((step, left)) = self.turn {
             self.yaw += step;
             if self.locked && !self.thrown {
@@ -925,69 +1364,63 @@ impl Fighter {
         let (a0, a1, len) = (mv.active[0], mv.active[1], mv.frames.max(1));
         let attack = a0 != 0 && mv.attack.is_some();
         let (j0, j1) = (mv.bytes_18.jump_start, mv.bytes_18.jump_end);
-        let frame = self.frame;
-        let airborne = self.juggle != 0 || self.air.is_some() || (j0 != 0 && (j0..=j1).contains(&frame));
-        let n = (a0 as i32 + 1 - frame as i32).max(1) as f32;
+        let (frame, posture) = (self.frame, mv.posture.raw);
+        let window = std::mem::replace(&mut self.jump_window, j0 != 0 && (j0..=j1).contains(&frame));
+        // a move struck in the air reaching its jump window's last frame lands (+0x137, 0x3708A8): the landing's dust.
+        // shortcut: its +0xD6 == -1 and +0x11D != 2 tests are not read; no case failed them yet
+        if frame == j1 && frame != 1 && self.struck_in_move && !self.air.as_ref().is_some_and(|a| a.kind == 4) && ((posture >> 11) & 0x1F == 9 || posture & 4 != 0) {
+            self.effects.push(MoveEffect::LandingImpact);
+        }
+        let airborne = self.juggle != 0 || self.air.is_some() || window;
         let deg = |d: f32| d.to_radians();
         let clamp = |x: f32, l: f32| x.clamp(-l, l);
         let opp_evasive = self.opponent.evasive != 0;
         let homing = opp_evasive && attack && self.since < 9;
-        let to_opp = wrap_pi(a2a - self.yaw);
-        let to_target = wrap_pi(target - self.yaw);
+        let g = |y: f32| ((PI - y) / ANGLE).round() as i32;
         match self.mode {
-            0 => self.yaw = self.root_yaw,
-            1 => {
-                let s = self.cap(clamp(to_target / n, deg(30.0)), PI);
-                self.yaw += s;
-                self.root_yaw = self.yaw;
-                self.fin(s, a0);
-            }
-            // homing: an attack starting while the opponent has just started a sidestep (or another evasive move)
+            // Tekken Tag's tracking (0x36FFEC, 0x370094, 0x370180, 0x37025C) in its s16 angles: the angle left (to +0x3A,
+            // in mode 1 to the target +0x44, from the facing +0x3C) over the frames to the first active one, cut toward
+            // zero, within the mode's step (degrees as (d << 16) - d over 360) and, the move's turn so far (+0x46)
+            // with it, within its total (0x370ED0: past it what is left of it, unless nothing is); homing (an attack
+            // starting while the opponent has just started a sidestep or another evasive move) auto-turns instead
             2 | 3 | 5 if homing => {
-                let m = a0.saturating_sub(frame).max(1);
-                self.turn = Some((clamp(to_opp / m as f32, 0x9F4 as f32 * ANGLE), m));
+                let m = (a0 as i32 - frame as i32).max(1);
+                self.turn = Some((tag_step(a2a, self.yaw, 1, m, 0x9F4), m as u32));
                 self.mode = 0xC;
             }
-            2 | 3 => {
-                let mut k = deg(if airborne {
-                    1.0
-                } else if self.since < 8 {
-                    3.0
-                } else {
-                    14.0
-                });
-                if self.mode == 3 {
-                    k /= 2.0;
+            m @ 1..=5 if !(m == 4 && (self.turn.is_some() || opp_evasive && attack)) => {
+                let d = (g(if m == 1 { target } else { a2a }) - g(self.yaw)) as i16 as i32;
+                let n = (a0 as i32 + 1 - frame as i32).max(1);
+                let deg = |k: i32| ((k << 16) - k) / 360;
+                let pick = |a: i32, b: i32, c: i32| {
+                    if airborne {
+                        a
+                    } else if self.since < 8 {
+                        b
+                    } else {
+                        c
+                    }
+                };
+                let (k, limit) = match m {
+                    1 => (0x1555, 0x7FFF),
+                    2 | 3 => (deg(pick(1, 3, 14)) >> (m - 2), 0x5555),
+                    4 => (deg(pick(1, 2, 3)), 0xE38),
+                    _ => (deg(pick(4, 3, 100)), 0x9554),
+                };
+                let mut s = (d / n).clamp(-k, k);
+                let acc = g(PI - self.acc).abs();
+                let left = (limit - acc) as i16 as i32;
+                if acc + s.abs() > limit && left != 0 {
+                    s = if s < 0 { -left } else { left };
+                    self.mode = 6;
                 }
-                let s = self.cap(clamp(to_opp / n, k), deg(120.0));
-                self.yaw += s;
-                self.fin(s, a0);
+                self.yaw = PI - (g(self.yaw) + s) as f32 * ANGLE;
+                if m == 1 {
+                    self.root_yaw = self.yaw;
+                }
+                self.fin(-(s as f32) * ANGLE, a0);
             }
-            // linear moves: no tracking while an auto-turn runs, or against a sidestep
-            4 if self.turn.is_none() && !(opp_evasive && attack) => {
-                let k = deg(if airborne {
-                    1.0
-                } else if self.since < 8 {
-                    2.0
-                } else {
-                    3.0
-                });
-                let s = self.cap(clamp(to_opp / n, k), deg(20.0));
-                self.yaw += s;
-                self.fin(s, a0);
-            }
-            5 => {
-                let k = deg(if airborne {
-                    4.0
-                } else if self.since < 8 {
-                    3.0
-                } else {
-                    100.0
-                });
-                let s = self.cap(clamp(to_opp / n, k), deg(210.0));
-                self.yaw += s;
-                self.fin(s, a0);
-            }
+            0 => self.yaw = self.root_yaw,
             // after start-up: re-aim every 5 frames at ≤ 3°/frame (0x8003FD80)
             6 => {
                 if self.connected && j0 != 0 && !airborne && frame >= a1 {
@@ -995,18 +1428,29 @@ impl Fighter {
                 } else if frame > a0 && (frame - a0).is_multiple_of(5) && off < deg(120.0) {
                     let left = len as i32 - frame as i32;
                     let m = if left < 6 { 5 } else { left as u32 };
-                    self.turn = Some((clamp(to_target / m as f32, 0x222 as f32 * ANGLE), m));
+                    self.turn = Some((tag_step(target, self.yaw, 1, m as i32, 0x222), m));
                 }
             }
             // guarding turns toward the attacker
             7 => {
                 let t = if j1 != 0 { j1 } else { len };
                 if frame <= t {
-                    self.yaw += clamp(to_target * frame as f32 / t as f32, 0x38E as f32 * ANGLE);
+                    self.yaw += tag_step(target, self.yaw, frame as i32, t as i32, 0x38E);
                 }
             }
             // walks and dashes track all the way
-            8 => self.yaw += clamp(to_target * self.since.min(8) as f32 / 8.0, 0x71C as f32 * ANGLE),
+            8 => self.yaw += tag_step(target, self.yaw, self.since.min(8) as i32, 8, 0x71C),
+            // Tekken Tag's 0xC / 0xD (0x370730): each frame toward the screen axis nearest the facing (+0x50: the camera's
+            // yaw +0x48, 0x3713C8, or half a turn from it), or across it (+0x52), at most 10° a frame
+            m if [dialect::TRANSITION_AXIS, dialect::TRANSITION_ACROSS].contains(&u32::from(m)) => {
+                let mut axis = g(self.screen_right) - if u32::from(m) == dialect::TRANSITION_AXIS { 0 } else { 0x4000 };
+                if ((axis - g(self.yaw)) as i16).unsigned_abs() >= 0x4000 {
+                    axis += 0x8000;
+                }
+                let step = (i32::from((axis - g(self.yaw)) as i16) * self.since.min(8) as i32 / 8).clamp(-0x71C, 0x71C);
+                self.yaw -= step as f32 * ANGLE;
+                self.root_yaw = self.yaw;
+            }
             // ground rolls: the basis turns back toward where the roll started
             9 => {
                 let dist = (self.opponent.root - self.root()).length();
@@ -1016,15 +1460,26 @@ impl Fighter {
                     if wrap_pi(a - self.root_yaw).abs() > FRAC_PI_2 {
                         a += PI;
                     }
-                    self.root_yaw += clamp(wrap_pi(a - self.root_yaw) * frame as f32 / len as f32, deg(8.0));
+                    let step = clamp(wrap_pi(a - self.root_yaw) * frame as f32 / len as f32, deg(8.0));
+                    self.root_yaw += step;
                     self.yaw = self.root_yaw;
+                    // the origin is rebased as the basis turns (Tekken 3's +0xBE, 0x80040070; Tekken Tag's +0x126,
+                    // 0x37068C): the root stays and the roll goes on from there, so its path curves instead of
+                    // swinging round the start
+                    self.rebase();
                 }
             }
             // sidesteps (and get-ups): face the opponent's live direction every frame, leaning up to 25° into
             // the step
             0xA if frame <= len => {
                 let o = if self.character.is_some_and(|c| gd.characters.sidestep_lean.contains(&c)) && off >= deg(135.0) { 0x71C } else { 0x11C7 };
-                self.yaw = target + self.lateral * (o as f32 * ANGLE) * frame as f32 / len as f32;
+                // (against the root's side but in the 0x71C case, in integers: 0x800400DC, 0x3706F4), the origin rebased
+                // as the basis turns (+0xBE, 0x80040108; Tekken Tag's +0x126): the step's path follows the facing round
+                // the opponent
+                let side = self.lateral;
+                let lean = if o == 0x11C7 { -side } else { side };
+                self.yaw = target + lean * (o * frame as i32 / len as i32) as f32 * ANGLE;
+                self.rebase();
                 self.root_yaw = self.yaw;
             }
             _ => {}
@@ -1032,14 +1487,175 @@ impl Fighter {
         self.evasive = self.evasive.saturating_sub(1);
     }
 
-    /// Limit a tracking step so the move's total turn stays within `limit`; reaching it ends the tracking (mode 6).
-    fn cap(&mut self, step: f32, limit: f32) -> f32 {
-        if self.acc.abs() + step.abs() > limit {
-            self.mode = 6;
-            step.signum() * (limit - self.acc.abs()).max(0.0)
-        } else {
-            step
+    /// Tekken 3's facing pass (`track`) in its 16-bit angles (0x8003F668, switch 0x8003F890): each step the
+    /// difference over the frames cut toward zero, held within a step's limit (0x800408C0) and the move's total turn
+    /// (+0x36, 0x80040904).
+    fn track_t3(&mut self, gd: &GameData, seen: Option<[Vec3; 2]>) {
+        let [me, opp] = seen.unwrap_or([self.root(), self.opponent.root]);
+        let (a2a, off, target) = self.geometry16(me, opp);
+        // (the target +0x34 is kept while the pair is 0x200 or nearer, +0xF8, 0x80043C1C: the pass reads this step's,
+        // which the pair table 0x80043684 writes just before it, and the step's end (0x80045248) takes it afresh on these
+        // roots while last step's was farther; the next step's commit reads this step's, t3sim53 c129)
+        let d = opp - me;
+        let near = (d.x as i64).pow(2) + (d.z as i64).pow(2) < 0x201 * 0x201;
+        let was = std::mem::replace(&mut self.pair_near, near);
+        if self.basis.is_none() || !near || !was {
+            self.basis = Some(target as f32);
         }
+        let target = self.basis.map_or(target, |t| t as i32);
+        let (mut yaw, mut basis, mut acc) = (t3a(self.yaw), t3a(self.root_yaw), a16(self.acc));
+        // the auto-turn (+0x114 frames of +0x116; kept as the yaw's turn, which runs the other way)
+        if let Some((step, left)) = self.turn {
+            yaw -= a16(step);
+            if self.locked && !self.thrown {
+                basis = yaw;
+            }
+            self.turn = (left > 1).then_some((step, left - 1));
+        }
+        let mv = self.current_move(gd);
+        let (a0, a1, len) = (mv.active[0] as i32, mv.active[1] as i32, mv.frames as i32);
+        let attack = a0 != 0 && mv.attack.is_some();
+        let (j0, j1) = (mv.bytes_18.jump_start as i32, mv.bytes_18.jump_end as i32);
+        let frame = self.frame as i32;
+        // (the jump window as the facing pass sees it: last frame's, as Tekken Tag's +0x135)
+        let window = std::mem::replace(&mut self.jump_window, j0 != 0 && (j0..=j1).contains(&frame));
+        let airborne = self.juggle != 0 || self.air.is_some() || window;
+        let n = (a0 + 1 - frame).max(1);
+        // degrees as the game's angles (k x 0xFFFF / 360, 0x8003FA08)
+        let deg = |k: i32| k * 0xFFFF / 360;
+        let clamp = |x: i32, l: i32| x.clamp(-l, l);
+        let opp_evasive = self.opponent.evasive != 0;
+        let homing = opp_evasive && attack && self.since < 9;
+        let to_opp = d16(a2a - yaw);
+        let to_target = d16(target - yaw);
+        let (since, mode) = (self.since as i32, self.mode);
+        // (a step and the move's total turn it is held within)
+        let step = match self.mode {
+            0 => {
+                yaw = basis;
+                None
+            }
+            1 => Some((clamp(to_target / n, 0x1555), 0x7FFF)),
+            // homing: an attack starting while the opponent has just started a sidestep (or another evasive move)
+            2 | 3 | 5 if homing => {
+                let m = (a0 - frame).max(1);
+                self.turn = Some((of16(-clamp(to_opp / m, 0x9F4)), m as u32));
+                self.mode = 0xC;
+                None
+            }
+            2 | 3 => {
+                let k = deg(if airborne {
+                    1
+                } else if since < 8 {
+                    3
+                } else {
+                    14
+                });
+                Some((clamp(to_opp / n, if self.mode == 3 { k >> 1 } else { k }), 0x5555))
+            }
+            // linear moves: no tracking while an auto-turn runs, or against a sidestep
+            4 if self.turn.is_none() && !(opp_evasive && attack) => {
+                let k = deg(if airborne {
+                    1
+                } else if since < 8 {
+                    2
+                } else {
+                    3
+                });
+                Some((clamp(to_opp / n, k), 0xE38))
+            }
+            5 => {
+                let k = deg(if airborne {
+                    4
+                } else if since < 8 {
+                    3
+                } else {
+                    100
+                });
+                Some((clamp(to_opp / n, k), 0x9554))
+            }
+            // after start-up: re-aim every 5 frames at ≤ 3°/frame (0x8003FD80); a jumping attack (+0x5E, its damage)
+            // stops turning once landed past its active frames (landed: a frame after its jump window, as the PS1's
+            // turn of the landing step still goes on)
+            6 => {
+                if self.current_move(gd).damage != 0 && self.current_move(gd).damage_type != 1 && j0 != 0 && !airborne && frame > j1 + 1 && frame >= a1 {
+                    self.turn = None;
+                } else if frame > a0 && (frame - a0) % 5 == 0 && off < 0x5556 {
+                    let m = if len - frame < 6 { 5 } else { len - frame };
+                    self.turn = Some((of16(-clamp(to_target / m, 0x222)), m as u32));
+                }
+                None
+            }
+            // guarding turns toward the attacker
+            7 => {
+                let t = if j1 != 0 { j1 } else { len };
+                if frame <= t {
+                    yaw += clamp(to_target * frame / t.max(1), 0x38E);
+                }
+                None
+            }
+            // walks and dashes track all the way
+            8 => {
+                yaw += clamp(to_target * since.min(8) / 8, 0x71C);
+                None
+            }
+            // ground rolls: the basis turns back toward where the opponent was at the commit (0x8003FFB0)
+            9 => {
+                let d = opp - me;
+                if d.x * d.x + d.z * d.z >= (0x4B0 * 0x4B0) as f32 {
+                    let d = self.commit_root - me;
+                    let mut a = t3_atan(d.x as i32, -d.z as i32);
+                    let diff = (basis - a) & 0xFFFF;
+                    if (if diff & 0x8000 != 0 { !diff & 0xFFFF } else { diff }) >= 0x4000 {
+                        a += 0x8000;
+                    }
+                    basis += clamp(d16(a - basis) * frame / len.max(1), 0x5B0);
+                    yaw = basis;
+                    // the origin is rebased as the basis turns (+0xBE, 0x80040070): the root stays and the roll goes
+                    // on from there, so its path curves instead of swinging round the start
+                    self.rebase();
+                }
+                None
+            }
+            // sidesteps (and get-ups): face the opponent's live direction every frame, leaning up to 25° into the
+            // step against the root's side as the step before left it (but in the 0x71C case, 0x800400DC), the origin
+            // rebased as the basis turns (+0xBE, 0x80040108): the step's path follows the facing round the opponent
+            0xA if frame <= len => {
+                let o = if self.character.is_some_and(|c| gd.characters.sidestep_lean.contains(&c)) && off >= 0x6000 { 0x71C } else { 0x11C7 };
+                let side = if self.root_x[0] >= 0.0 { 1 } else { -1 };
+                yaw = target + if o == 0x11C7 { side } else { -side } * (o * frame / len.max(1));
+                basis = yaw;
+                self.rebase();
+                None
+            }
+            _ => None,
+        };
+        if let Some((mut s, limit)) = step {
+            // 0x80040904: a step past the total is cut to what is left and ends the tracking (mode 6); with nothing
+            // left it goes on uncut
+            let total = d16(acc).abs();
+            let left = d16(limit - total);
+            if total + s.abs() > limit && left != 0 {
+                (s, self.mode) = (if s >= 0 { left } else { -left }, 6);
+            }
+            yaw += s;
+            acc += s;
+            if mode == 1 {
+                basis = yaw;
+            }
+            if frame >= a0 {
+                self.mode = 6;
+            }
+        }
+        (self.yaw, self.root_yaw, self.acc) = (t3y(yaw), t3y(basis), of16(acc));
+        self.evasive = self.evasive.saturating_sub(1);
+    }
+
+    /// The root basis turned (Tekken 3's +0xBE, Tekken Tag's +0x126, 0x37068C): at the next root update the origin goes
+    /// to the root less the clip's frame before in the new basis (0x8003A9C8, 0x34FA60), so the move goes on from where
+    /// it stands.
+    fn rebase(&mut self) {
+        self.rebase_root = true;
     }
 
     /// Count a tracking step; the start-up tracking ends at the first active frame.
@@ -1053,7 +1669,15 @@ impl Fighter {
     /// Start a hit reaction: it keeps the victim's facing (a hit from behind plays the back reaction), as the
     /// reaction transitions do (0x25 / 0x27..0x2B).
     fn start_reaction(&mut self, to: Current, alias: usize) {
+        // (the reaction's queue marks the frame it was struck in, 0x8002EE74)
+        self.exec_mark = self.frame;
+        // (the root stays where the struck move showed it until the reaction's first root update, a move without the
+        // commit flag's too: its basis turns on that root, t3sim52 c118)
+        let offset = self.offset;
         self.start_facing(to, self.commits_root);
+        if !self.commits_root {
+            self.offset = offset;
+        }
         self.alias = alias;
         self.chain = 0;
         self.root_yaw = self.yaw;
@@ -1080,30 +1704,75 @@ impl Fighter {
         self.connected = false;
         self.landed = None;
         self.landed_counter = false;
-        self.struck_in_move = false;
+        self.struck_in_move &= self.struck_last;
+        // any move switch ends a jump toward the opponent, a reaction's too (Tekken 3's +0x82 at 0x8002F5F4, Tekken
+        // Tag's +0xF0 at 0x36A808); a jump's link sets it again
+        self.jump_home = None;
     }
 
     /// Jumps and hops drift (0x8003F3A8): from the frame before the jump window to its end, the move's +0x16
-    /// moves the fighter along its facing by drift · (sin, cos) / 2048 a frame (negative: forward), the fractions
-    /// carried over in 1/256 units.
+    /// moves the fighter along its facing by drift · (sin, cos) / 256 a frame (Tekken Tag's along the basis
+    /// +0x1A, 0x36FDE0; negative: forward), the fractions carried over in 1/256 units.
     fn drift(&mut self, gd: &GameData) {
         let mv = self.current_move(gd);
         let (j0, j1, v) = (mv.bytes_18.jump_start, mv.bytes_18.jump_end, mv.air_drift);
         if j0 == 0 || v == 0 || self.frame + 1 < j0 || self.frame > j1 {
             return;
         }
-        let (s, c) = self.yaw.dsin_cos();
-        let table = |x: f32| (x * 4096.0).round() as i64;
-        for (k, t) in [table(s), table(c)].into_iter().enumerate() {
-            // (v * t) / 32768 truncated, then the whole units out and the fraction kept
-            self.air_frac[k] += (v as i64 * t / 32768) as i32;
+        // both games' sine is the 4096 table times 8 (Tekken 3's 0x8002A194, Tekken Tag's 0x357F18) over 0x7FFF
+        // (0x8003F40C, 0x36FE00), at the game's own basis angle >> 4 (Tekken 3's +0xE, Tekken Tag's +0x1A) and in its z
+        // (OpenKumite's negated), so a basis a hair off a quarter turn carries its z fraction the game's way round (its
+        // floor)
+        let g = if self.tag_rules(gd) { ((PI - self.root_yaw) / ANGLE).round() as i32 } else { t3a(self.root_yaw) } >> 4;
+        let t = [ball::sin12(g), ball::cos12(g)].map(|v| i64::from(v.clamp(-0xFFF, 0xFFF) * 8));
+        for (k, t) in t.into_iter().enumerate() {
+            // (v * t) / 0x7FFF truncated, then the whole units out and the fraction kept
+            self.air_frac[k] += (v as i64 * t / 32767) as i32;
             let whole = self.air_frac[k] >> 8;
             self.air_frac[k] -= whole << 8;
             if k == 0 {
                 self.position.x -= whole as f32;
             } else {
-                self.position.z -= whole as f32;
+                self.position.z += whole as f32;
             }
+        }
+    }
+
+    /// The jump toward the opponent (links 0x10 / 0x12 / 0x13; Tekken Tag's 0x36FC04, Tekken 3's +0x82 at 0x8003F104):
+    /// from the jump window's first frame the fighter moves each frame by the pair distance (at most 0xC00) less 500
+    /// over the frames left to the window's end, toward the opponent; at the end the origin takes the root.
+    fn jump_toward(&mut self, gd: &GameData, before: Vec3) {
+        let Some(step) = self.jump_home else { return };
+        let b = &self.current_move(gd).bytes_18;
+        let (j0, j1) = (b.jump_start, b.jump_end);
+        match step {
+            None if self.frame >= j0 && self.tag_rules(gd) => {
+                // (the pair distance of the frame before, gp-0x74C8)
+                let d = self.opponent.root - before;
+                let dist = (d.x * d.x + d.z * d.z).sqrt().min(3072.0) as i32 - 500;
+                let speed = dist / (j1 as i32 - self.frame as i32).max(1);
+                let [s, c] = tag_sin_cos(d.x.datan2(d.z)).map(|t| (speed * t / 0x7FFF) as f32);
+                self.jump_home = Some(Some(Vec3::new(s, 0.0, c)));
+            }
+            None if self.frame >= j0 => {
+                // (the pair distance of the frame before, 0x800AFA3C; the speed an i16, at the angle to the opponent
+                // +0x2A, in the game's z)
+                let d = self.opponent.root - before;
+                let dist = camera::isqrt((d.x as i64).pow(2) + (d.z as i64).pow(2)).min(0xC00) as i32 - 500;
+                let left = j1 as i32 - self.frame as i32;
+                let speed = i32::from((dist / if left == 0 { 1 } else { left }) as i16);
+                let a = self.geometry16(before, self.opponent.root).0 >> 4;
+                let [s, c] = [ball::sin12(a), ball::cos12(a)].map(|t| (speed * t.clamp(-0xFFF, 0xFFF) * 8 / 0x7FFF) as f32);
+                self.jump_home = Some(Some(Vec3::new(s, 0.0, -c)));
+            }
+            Some(v) => {
+                self.position += v;
+                if self.frame >= j1 {
+                    let r = self.root();
+                    (self.position.x, self.position.z, self.jump_home) = (r.x, r.z, None);
+                }
+            }
+            None => {}
         }
     }
 
@@ -1120,7 +1789,7 @@ impl Fighter {
     fn air_pop(&mut self, gd: &GameData, pop: Pop) {
         let f = self;
         let Pop { damage, strike_down, target, prev: (old_motion, old_frames, old_frame), y0, falling, spike, extra_drift, kind } = pop;
-        let n = f.juggle as i32;
+        let n = f.juggle as i32 - f.juggle_bias as i32;
         let mv = f.current_move(gd);
         let (hold, lying, same_clip) = (mv.bytes_18.hold_frame as i32, mv.posture.raw & 4 != 0, mv.anim == old_motion);
         let hold = if hold > 0 { hold } else { old_frames as i32 };
@@ -1168,14 +1837,26 @@ impl Fighter {
         // drift away from the attacker for the whole flight (0x8002F074)
         let drift = (damage.abs() + 7 * (n + 1) + 10 + extra_drift).clamp(0, 100) as f32;
         f.frame = start.max(1) as u32;
-        f.air = Some(Air { drift, y: y0, down: -vy as f32, target, spike, kind });
+        f.exec_mark = f.frame;
+        // (a hit in the air keeps the drift found the frame before, +0x9A / +0x9E: the next step still takes it)
+        let step = f.air.as_ref().map_or([0; 2], |a| a.step);
+        f.air = Some(Air { drift, y: y0, down: -vy as f32, target, spike, kind, step });
         f.juggle += 1;
-        f.pushback = None;
+        // (Tekken 3's pushback of the launching hit goes on through the flight, 0x8003F820)
+        if f.tag_rules(gd) {
+            f.pushback = None;
+        }
     }
 
     /// Where the fighter's root is drawn and its attacks originate: position + current root-motion offset.
     pub fn root(&self) -> Vec3 {
         self.position + self.offset
+    }
+
+    /// Tekken Tag's move rules (`GameData::tag_moves`) for its own fighters; Tekken 3's crossover fighters (bodies 34
+    /// on, the Tekken 3 slice) keep Tekken 3's, which their lists were made for.
+    fn tag_rules(&self, gd: &GameData) -> bool {
+        gd.tag_moves && self.character.is_some_and(|c| c < 34)
     }
 
     /// The current move's END link (its list's END entry), without trying the other entries.
@@ -1211,6 +1892,11 @@ impl Fighter {
                     let shared = &gd.shared.shared_cancels.entries;
                     let mut j = c.dest;
                     while j < shared.len() && shared[j].kind != CancelKind::Return {
+                        // (the get-up lock skips the sub-list's entries too: one walk tests both, 0x8002E024)
+                        if shared[j].transition & 0x3F == TRANSITION_GETUP && self.getup_lock > 0 {
+                            j += 1;
+                            continue;
+                        }
                         if let Some(h) = self.try_cancel(gd, &shared[j]) {
                             if shared[j].transition == TRANSITION_USE_END {
                                 skip = true;
@@ -1236,17 +1922,21 @@ impl Fighter {
         }
         if let Some((alias, exec, transition)) = hit {
             if let Some(to) = self.resolve(alias) {
-                let exec = if exec == 255 { 255 } else { exec };
-                let t = normalize_transition(transition, self.moves(gd, to.bank).moves.get(to.index), exec);
+                // (the mark as the last queue left it: Tekken Tag's 0x368CB0 normalizes before +0x178 takes the new exec)
+                let t = normalize_transition(transition, self.moves(gd, to.bank).moves.get(to.index), self.exec_mark);
+                // shortcut: the PS1 marks the window's end instead while +0x6E is negative; check one there
+                self.exec_mark = if exec == 255 { self.current_move(gd).frames } else { exec };
                 self.queued = Some((to, exec, t));
                 self.queued_alias = alias;
                 self.queued_buffered = false;
             }
         } else if let Some(e) = end_entry.filter(|_| self.frame_step > 0) {
-            // END look-ahead (0x8002DB0C): from 5 frames before the END window until it closes, an attack of the
-            // END destination's own list is buffered and takes over at the window's first frame
+            // END look-ahead (0x8002DB0C): from 5 frames before the END window, an attack of the END destination's
+            // own list is buffered and takes over at the window's first frame; inside the window that list is tried
+            // with or without a press (0x8002DB74; Tekken Tag's 0x368F78)
             let early = self.early_end.is_some_and(|f| self.frame >= f);
-            if (self.frame + 5 >= e.win_start || early) && self.frame <= e.win_end && self.input.pressed != 0 {
+            let open = self.frame >= e.win_start;
+            if (self.frame + 5 >= e.win_start || early) && self.frame <= e.win_end && (self.input.pressed != 0 || open) {
                 if let Some(dest) = self.resolve(e.dest) {
                     // the next list's back-turned conditions see the facing after this animation's net turn
                     let saved = (self.current, self.frame, self.yaw);
@@ -1270,8 +1960,8 @@ impl Fighter {
     /// Character gate (`req`, kumite_converter's reference move-properties.md §2.2): only the "this moveset" gates for
     /// now. The entry's `req` byte (0x8002DF00): own moveset is / is not, the opponent's moveset is, own character is /
     /// is not.
-    pub(crate) fn passes_gate(&self, c: &Cancel) -> bool {
-        let r = c.req as i64;
+    pub(crate) fn passes_gate(&self, req: u32) -> bool {
+        let r = req as i64;
         let ms = self.moveset.moveset_id;
         match r {
             0 => true,
@@ -1279,6 +1969,25 @@ impl Fighter {
             0x18..=0x2E => ms != Some(r - 0x18),
             0x2F..=0x45 => self.opponent.moveset_id == Some(r - 0x2F),
             0x46..=0x5C => self.character == Some(r - 0x46),
+            // a dialect's gates, widened at load to kind << 8 | value (dialect.rs; Tekken 3's are bytes)
+            0x100.. => {
+                let v = Some(r & 0xFF);
+                match r >> 8 {
+                    dialect::REQ_MOVESET => ms == v,
+                    dialect::REQ_NOT_MOVESET => ms != v,
+                    dialect::REQ_OPPONENT_MOVESET => self.opponent.moveset_id == v,
+                    dialect::REQ_BODY => self.character == v,
+                    dialect::REQ_NOT_BODY => self.character != v,
+                    dialect::REQ_PARTNER_MOVESET => self.tag_partner.is_some_and(|p| p.0 == v),
+                    dialect::REQ_PARTNER_BODY => self.tag_partner.is_some_and(|p| p.1 == v),
+                    // (bodies 19 Kazuya, 29 Devil)
+                    dialect::REQ_DEVIL_PAIR => {
+                        let pair = self.tag_partner.is_some_and(|p| matches!((self.character, p.1), (Some(19), Some(29)) | (Some(29), Some(19))));
+                        v == Some(i64::from(!pair))
+                    }
+                    _ => false,
+                }
+            }
             _ => self.character != Some(r - 0x5D),
         }
     }
@@ -1309,24 +2018,55 @@ impl Fighter {
         None
     }
 
+    /// Whether `pad` this frame would take a command of the current move's list, or within the END look-ahead's
+    /// window one of the END destination's from its frame 1 (Tekken Tag's 0x37E1D8: the practice dummy presses its
+    /// recovery only then).
+    pub fn accepts(&self, gd: &GameData, pad: Pad, facing_right: bool) -> bool {
+        let mut f = self.clone();
+        f.input.update(pad, facing_right);
+        if f.first_cancel(gd).is_some() {
+            return true;
+        }
+        let cancels = &f.moves(gd, f.current.bank).cancels;
+        let end = cancels.get(f.current_move(gd).cancel_start..).and_then(|c| c.iter().find(|c| c.kind == CancelKind::End)).cloned();
+        let Some(dest) = end.filter(|e| f.frame_step > 0 && f.frame + 5 >= e.win_start && f.frame <= e.win_end).and_then(|e| f.resolve(e.dest)) else { return false };
+        (f.current, f.frame) = (dest, 1);
+        f.first_cancel(gd).is_some()
+    }
+
     fn try_cancel(&self, gd: &GameData, c: &Cancel) -> Option<(usize, u32)> {
         if self.frame < c.win_start || self.frame > c.win_end {
             return None;
         }
-        if !self.passes_gate(c) {
+        if !self.passes_gate(c.req) || self.moveset.aliases.as_ref().and_then(|a| a.get(c.dest)).is_some_and(|r| r.bank == Bank::Off) {
             return None;
         }
-        if !self.condition(gd, c.cond, c.param) {
+        if !self.condition(gd, c.cond, c.param) || (c.cond_tag && !self.tag_test(c.param)) {
             return None;
         }
         let ok = match c.kind {
             CancelKind::Command => self.input.matches_command(c.cmd),
-            CancelKind::Sequence => gd.shared.sequences.entries.iter().find(|s| s.cmd == c.cmd).is_some_and(|s| self.input.matches_sequence(s)),
+            CancelKind::Sequence => {
+                gd.shared.sequences.entries.iter().find(|s| s.cmd == c.cmd).is_some_and(|s| if self.tag_rules(gd) { self.input.matches_tag_sequence(s) } else { self.input.matches_sequence(s) })
+            }
+            CancelKind::Dash | CancelKind::Backdash if self.tag_rules(gd) => self.input.matches_tag_dash(c.kind == CancelKind::Dash),
             CancelKind::Dash => self.input.matches_dash(true),
             CancelKind::Backdash => self.input.matches_dash(false),
             _ => false,
         };
         ok.then_some((c.dest, c.exec))
+    }
+
+    /// Tekken Tag's partner bit (0x3693E0's head): against the opponent's tagging (+0x129), so that two tagging at
+    /// once from the same side run off different ways. A parameter: passes when it is not tagging or tags from my
+    /// side + 1; none: fails when it does.
+    pub(crate) fn tag_test(&self, param: u32) -> bool {
+        let (t, me) = (self.opponent.tagging, u32::from(self.on_right) + 1);
+        if param != 0 {
+            t == 0 || me == t
+        } else {
+            t == 0 || me != t
+        }
     }
 
     /// Current posture word (actor +0x60): the move's posture, with the guard bits cleared when the stance
@@ -1335,6 +2075,9 @@ impl Fighter {
     pub fn posture(&self, gd: &GameData) -> u32 {
         let mv = self.current_move(gd);
         let raw = mv.posture.raw & 0xFFFF;
+        // Tekken 3: an airborne state (9) counts as lying from its jump window's first frame on (0x800409A0)
+        let j0 = mv.bytes_18.jump_start;
+        let raw = if !self.tag_rules(gd) && (raw >> 11) & 0x1F == 9 && j0 != 0 && self.frame >= j0 { raw | posture::LYING } else { raw };
         if mv.flags24.raw & 0x4000 != 0 && self.ki == 0 {
             if let Some(g) = self.guard_posture(gd) {
                 return g;
@@ -1453,8 +2196,10 @@ impl Fighter {
                                 // the body's turn off the opponent's direction (+0x2E, -180°..180°) and whether the
                                 // back is turned (+0x30 over 90°) (+0x2E in the game's angle sense: OpenKumite's z axis
                                 // is flipped, so the sign turns over)
-        let (a2a, _, _) = self.geometry();
+        let (a2a, _, _) = self.geometry_of(gd);
         let off = wrap_pi(a2a - self.yaw) / ANGLE;
+        // Tekken Tag: +0x3E is an s16, so half a turn is -0x8000 (back turned right, 0x29)
+        let off = if self.tag_rules(gd) { off.round() as i32 as i16 as f32 } else { off };
         let back = off.abs() > 0x4000 as f32;
         let quadrant_of = |off: f32| ((off + 0x2000 as f32).rem_euclid(65536.0) / 0x4000 as f32) as u32;
         let quadrant = quadrant_of(off);
@@ -1492,6 +2237,11 @@ impl Fighter {
             0x31 => self.stun == 0 && self.stun_timer == 0,
             0x32 => self.stun != 0 || self.stun_timer != 0,
             // opponent lying (ground attacks, pick-ups)
+            // Tekken Tag's 0x36: the body push moved me last frame (+0x3E8 / +0x3F0, 0x371CF0): a dash pushing on
+            // goes on instead of breaking into the run; Tekken 3's +0xD5 likewise (0x80043EA8: Gon's walk into a
+            // fighter turns into his shove). shortcut: Tag's 0x37 (the same and the opponent's +0x135 clear) stays
+            // false until checked there
+            0x33 => self.pushed,
             0x35 => o.posture & posture::LYING != 0,
             0x36 => o.posture & posture::LYING == 0,
             0x37 => o.posture & posture::LYING != 0 && o.jump_start == 0 && distance <= param as f32,
@@ -1503,6 +2253,15 @@ impl Fighter {
             0x44 => self.ki == 0,
             // back-turned states (0x8002E41C..0x8002E6A8, facing_re §4)
             0x24 => back,
+            dialect::COND_NOT_BACK => !back,
+            // (0x369B98: all three at 0x215 or more, or all below -0x14)
+            dialect::COND_OFF_SCREEN => self.screen_points.iter().all(|&x| x >= 0x215) || self.screen_points.iter().all(|&x| x < -0x14),
+            // Tekken Tag's 0x54-0x5B (0x3693E0): my facing's quadrant off the screen's right (+0x54, 0x371130: 0 facing
+            // right, PCSX2) is 1, 2, 0, 3, on the left of the screen, then the same on its right
+            c @ dialect::COND_SCREEN..=0x109 => {
+                let k = c - dialect::COND_SCREEN;
+                quadrant_of(wrap_pi(self.screen_right - self.yaw) / ANGLE) == [1, 2, 0, 3][k as usize & 3] && c6 == (k >= 4)
+            }
             0x25 => (0x4E38 as f32..0x8000 as f32).contains(&off),
             0x26 => (-0x8000 as f32..=(0xB1C6 - 0x10000) as f32).contains(&off),
             0x27 => quadrant == 0,
@@ -1554,8 +2313,9 @@ impl Fighter {
                 _ => false,
             }
         };
-        let ok =
-            |c: &Cancel| c.cond >= 0x45 && (c.win_start..=c.win_end).contains(&self.frame) && self.passes_gate(c) && c.kind == CancelKind::Command && self.input.matches_command(c.cmd) && catches(c);
+        let ok = |c: &Cancel| {
+            c.cond >= 0x45 && (c.win_start..=c.win_end).contains(&self.frame) && self.passes_gate(c.req) && c.kind == CancelKind::Command && self.input.matches_command(c.cmd) && catches(c)
+        };
         let mv = self.current_move(gd);
         let cancels = &self.moves(gd, self.current.bank).cancels;
         for c in cancels.get(mv.cancel_start..).into_iter().flatten() {
@@ -1576,6 +2336,8 @@ impl Fighter {
 
     /// Advance one frame of move logic.
     fn step(&mut self, gd: &GameData, pad: Pad, facing_right: bool, anims: &dyn Animations) {
+        self.before_reaction = None;
+        self.strike_from = None;
         self.started_with = None;
         self.landing = 0;
         self.deal_damage = None;
@@ -1585,17 +2347,42 @@ impl Fighter {
         self.on_right = !facing_right;
         self.commits_root = self.current_move(gd).flags24.raw & 0x1000_0000 != 0;
         // hit-stop: the move is frozen (input is still read, so presses are not lost); a juggle flight goes on,
-        // except against the last boss's move set (0x8003F248)
+        // except in a hold (+0x76) against the last boss's move set (0x8003F248)
         if self.freeze > 0 {
             self.freeze -= 1;
-            if !self.opponent.moveset_id.is_some_and(|m| gd.characters.hitstop_still.contains(&m)) {
-                self.fly();
+            let flies = !self.held || !self.opponent.moveset_id.is_some_and(|m| gd.characters.hitstop_still.contains(&m));
+            // Tekken Tag draws the root of the held frame and eases its pose all the same (0x34E748 after the move
+            // logic, its ease 0x373428): a new reaction's frame 1 shows its root step and its pose before the body
+            // push. Tekken 3's hold (+0x76, 0x8002F4A4) is
+            // the reaction's commit step (none more at hit-stop 0 or 1): only the frame stays, its pushback
+            // (0x8003F798), root and pose ease go on, the flight after them as on any step (0x8003F238)
+            if self.tag_rules(gd) {
+                if flies {
+                    self.fly(gd);
+                }
+                self.root_motion(gd, anims);
+                self.ease(gd, anims);
+            } else {
+                self.push_back();
+                self.root_motion(gd, anims);
+                self.ease(gd, anims);
+                if flies {
+                    self.fly(gd);
+                }
             }
+            // (+0xDA cleared after the ease: the reaction's hold step is its commit's, whose ease sees it, 0x8002F4A8;
+            // Tekken Tag's +0x134 stays through the hold, cleared as the frame moves on, 0x36A500)
+            self.new_motion &= self.tag_rules(gd);
             return;
         }
+        self.new_motion &= !self.tag_rules(gd);
         // knockdown stun (0x800403C0): the reaction timer runs down; in its last 30 frames the pool drains, faster
         // while buttons are pressed (2: 4 a frame, any other: 2)
-        self.stun_timer = self.stun_timer.saturating_sub(1);
+        // (a throw's victim waits on its link's frame 0 for the move logic that links it on the PS1, 0x80030910: its
+        // timer starts there)
+        if self.chain >= 0 || self.frame != 0 || self.tag_rules(gd) {
+            self.stun_timer = self.stun_timer.saturating_sub(1);
+        }
         if self.stun_timer < 31 && self.stun > 0 {
             let p = self.input.pressed;
             self.stun = self.stun.saturating_sub(
@@ -1637,8 +2424,14 @@ impl Fighter {
                 None
             };
         }
-        // the walk only runs while nothing is queued (0x8002DA14); the END link still applies at the end
-        let end_alias = if self.queued.is_none() { self.walk_cancels(gd) } else { self.end_link(gd) };
+        // the walk only runs while nothing is queued (0x8002DA14); the END link still applies at the end. A thrower
+        // linked on contact last step (frame 0) is not walked: the PS1 commits the throw in this step's move logic
+        // (0x80030E78), so a held direction or button does not reach its END look-ahead and drop the victim
+        let end_alias = match (self.queued, self.frame) {
+            (None, 0) if !self.thrown => None,
+            (None, _) => self.walk_cancels(gd),
+            _ => self.end_link(gd),
+        };
         let mv = self.current_move(gd);
         let (mv_frames, next_alias, hold) = (mv.frames.max(1), mv.next.alias, mv.bytes_18.hold_frame);
         // a queued move takes over at its exec frame (255 = when the animation ends)
@@ -1648,9 +2441,20 @@ impl Fighter {
             let reached = if self.frame_step > 0 { exec != 255 && self.frame >= exec } else { self.frame as i64 <= exec as i64 };
             if reached {
                 self.commit(gd, to, self.queued_alias, transition, false, anims);
+                // the new move's root on the frame it starts (Tekken Tag's 0x34E748 runs after the move logic; Tekken 3's
+                // root 0x8003AAF4 and ease 0x8003C270 too; its pushback, the facing pass's 0x8003F798, as on any step)
+                if !self.tag_rules(gd) {
+                    self.push_back();
+                }
+                self.shown_root = self.root();
+                self.root_motion(gd, anims);
+                self.ease(gd, anims);
                 return;
             }
         }
+        // (Tekken 3's +0xDA is cleared by a step that does not start with the queued move, 0x8002F4A8; a throw linked
+        // on contact last step (frame 0) commits in this one's move logic, 0x80030E78)
+        self.new_motion &= self.frame == 0;
         // a juggled fighter's fall animation holds its hold frame until it lands
         let holding = self.air.is_some() && hold > 0 && self.frame >= hold;
         if !holding {
@@ -1709,7 +2513,56 @@ impl Fighter {
         self.deal_damage = deal;
         self.self_damage = own;
         self.effects = effects;
-        // pushback from a hit or block, along its direction
+        // Tekken 3: a jump window's last frame lands (0x8004033C; not in a flight, whose hold count +0x6A is set): struck
+        // in the move (+0x87) and lying (an airborne state 9 counts), as a juggle's landing, with dust and a shake
+        // (+0xDD, 0x80040880: a knockback such as Nina's f+1+2's); else with landing sound 0x54 only (+0xDC)
+        // shortcut: the air entry +0x90 is not kept after a flight (5, the air setup's, gives +0xDC); keep it if a case needs it
+        let j1 = self.current_move(gd).bytes_18.jump_end;
+        if !self.tag_rules(gd) && j1 != 0 && frame == j1 && frame != 1 && self.air.is_none() && self.pin != 2 {
+            if self.struck_in_move && self.posture(gd) & posture::LYING != 0 {
+                self.landing = 1;
+                self.effects.extend([MoveEffect::LandingImpact, MoveEffect::Shake(0)]);
+            } else {
+                self.landing = 2;
+            }
+        }
+        if !self.tag_rules(gd) {
+            self.push_back();
+        }
+        // root motion (0x8003AAF4): the clip's root as stored, turned by the root basis, on top of the origin; a
+        // root pinned after a landing adds only its height
+        let before = self.root();
+        self.shown_root = self.root();
+        self.root_motion(gd, anims);
+        self.ease(gd, anims);
+        self.fly(gd);
+        if self.air.is_none() {
+            self.drift(gd);
+            self.jump_toward(gd, before);
+        }
+        let height = self.position.y + self.anim_root_y;
+        self.root_fall = self.last_height - height;
+        self.last_height = height;
+        if self.air.is_none() && self.current_move(gd).posture.raw & posture::AIRBORNE == 0 {
+            (self.juggle, self.juggle_bias) = (0, 0); // landed: the juggle counter starts again
+        }
+        self.hit_flash = self.hit_flash.saturating_sub(1);
+    }
+
+    /// A new pushback. Tekken 3's without a constant part leaves the one going on (+0x106 frames at +0x108, 0x8003F798)
+    /// to run out in the new direction.
+    fn set_pushback(&mut self, gd: &GameData, p: Option<Pushback>) {
+        let left = self.pushback.as_ref().map_or((0, 0), |o| (o.curve.constant_frames - o.frame, o.curve.velocity));
+        self.pushback = p.map(|mut p| {
+            if !self.tag_rules(gd) && p.curve.constant_frames == 0 && left.0 > 0 {
+                (p.curve.constant_frames, p.curve.velocity) = left;
+            }
+            p
+        });
+    }
+
+    /// One frame of the pushback from a hit or block, along its direction.
+    fn push_back(&mut self) {
         if let Some(p) = &mut self.pushback {
             p.frame += 1;
             let c = &p.curve;
@@ -1720,43 +2573,220 @@ impl Fighter {
                     step += 40 * self.side_chain as i32 + 10;
                 }
             }
-            self.position += Vec3::new(p.direction.x, 0.0, p.direction.y) * step as f32;
+            self.position += match p.tag {
+                Some([s, c]) => Vec3::new((step * s / 0x7FFF) as f32, 0.0, (step * c / 0x7FFF) as f32),
+                None => Vec3::new(p.direction.x, 0.0, p.direction.y) * step as f32,
+            };
             if p.frame >= c.constant_frames.max(8) {
                 self.pushback = None;
             }
         }
-        // root motion (0x8003AAF4): the clip's root as stored, turned by the root basis, on top of the origin; a
-        // root pinned after a landing adds only its height
+    }
+
+    /// The clip's root at the frame now: the offset from the origin and the height.
+    fn root_motion(&mut self, gd: &GameData, anims: &dyn Animations) {
         let (anim, f) = self.animation(gd);
         let partner = self.current.bank == Bank::Partner;
-        if let Some(r) = anims.root(anim, f, partner) {
-            let (s, c) = self.root_yaw.dsin_cos();
-            self.offset = if self.pin == 0 { Vec3::new(r.x * c + r.z * s, 0.0, -r.x * s + r.z * c) } else { Vec3::ZERO };
-            self.anim_root_y = r.y;
+        if let Some(r) = anims.root(anim, f, partner, self.chain < 0) {
+            let scale = self.tag_rules(gd).then(|| anims.root_scale(self.chain < 0));
+            let prev = (f as i32 - self.frame_step).max(0) as u32;
+            if let Some(rp) = anims.root(anim, prev, partner, self.chain < 0).filter(|_| std::mem::take(&mut self.rebase_root)) {
+                let root = self.shown_root;
+                self.position = Vec3::new(root.x, self.position.y, root.z) - root_offset(rp, self.root_yaw, scale);
+            }
+            self.offset = if self.pin == 0 { root_offset(r, self.root_yaw, scale) } else { Vec3::ZERO };
+            self.root_x = [self.root_x[1], r.x];
+            // Tekken Tag's height is scaled as the distance (0x363AB8)
+            self.anim_root_y = scale.map_or(r.y, |s| (r.y.round() as i32 * s / 4096) as f32);
         }
-        self.fly();
-        if self.air.is_none() {
-            self.drift(gd);
+    }
+
+    /// The pose ease for the frame (Tekken Tag's 0x373428, after the move logic; Tekken 3's 0x8003C270), then the root
+    /// height and the joint turns drawn with it (0x34E938, 0x34EF20; 0x8003AB78, 0x8003B0A0). Tekken 3's eased height
+    /// is the root's (P+0xF6C).
+    fn ease(&mut self, gd: &GameData, anims: &dyn Animations) {
+        let (anim, f) = self.animation(gd);
+        let tag = self.tag_rules(gd);
+        let raw = match anims.turns(anim, f, self.current.bank == Bank::Partner) {
+            Some(raw) => raw,
+            None if !tag => [[0; 9]; 18],
+            None => return,
+        };
+        let (m, frame, last) = (self.current_move(gd), self.frame as i32, self.ease_last);
+        let (fl, frames, active, next) = (if tag { m.flags24.tag } else { m.flags24.raw >> 8 }, m.frames as i32, m.active.map(|a| a as i32), m.next.alias);
+        let (j0, j1) = (m.bytes_18.jump_start as i32, m.bytes_18.jump_end as i32);
+        let last_move = last.and_then(|c| self.moves(gd, c.bank).moves.get(c.index));
+        // +0x134: a new motion started (0x36A9A0; Tekken 3's +0xDA, 0x8002F900)
+        let new_motion = if tag { self.new_motion || self.started_with.is_some_and(|t| matches!(t & 0x3F, 1 | 3) || last_move.is_some_and(|l| l.anim != m.anim)) } else { self.new_motion };
+        let last_fl = last_move.map_or(0, |l| l.flags24.tag);
+        self.ease_last = Some(self.current);
+        // (+0x131: down for the round)
+        let ko = self.health <= 0;
+        // no ease from the pose shown (a3), none toward the next move (s2). shortcut: player +0x17E (transition bit
+        // 0x4000, Unknown's only) is left out
+        // (+0x135 && +0xF3: juggled or in the move's jump window, struck in it)
+        let airborne = self.juggle != 0 || self.air.is_some() || j0 != 0 && (j0..=j1).contains(&frame);
+        let (cut, hold) = if tag {
+            (fl & 0x181 != 0 || self.reacting || last_fl & fl & 0x40 != 0 || ko, fl & 2 != 0 || (active[0] != 0 && frame <= active[1]) || self.juggle != 0 || airborne && self.struck_in_move || ko)
+        } else {
+            // Tekken 3 (0x8003C87C, 0x8003C9B4): the move's +0x24 bits 0x100 / 0x200 (a commit on the frame of a hit or
+            // block cuts too: +0x89 / +0x8A, 0x8002F7A0), juggled (+0x94), struck in the air (+0xDB, +0x87)
+            (fl & 1 != 0 || self.reacting, fl & 2 != 0 || self.juggle != 0 || (self.airborne_flag(gd) && self.struck_in_move))
+        };
+        let e = &mut self.ease;
+        if match e.mode {
+            1 => e.count == 0 || cut,
+            2 => e.count == e.frames || hold,
+            3 => e.count == e.frames || new_motion || hold,
+            _ => false,
+        } {
+            e.mode = 0;
         }
-        let height = self.position.y + self.anim_root_y;
-        self.root_fall = self.last_height - height;
-        self.last_height = height;
-        if self.air.is_none() && self.current_move(gd).posture.raw & posture::AIRBORNE == 0 {
-            self.juggle = 0; // landed: the juggle counter starts again
+        let mode = e.mode;
+        // 0x3736B8: another move eases in from the pose shown over the frames to its first active one (16 at most), 4
+        // without one (16 a throw's victim's), not past its end. shortcut: the same move again does only when player
+        // +0xF8 is 3, which is not followed
+        let left = (frames - frame).max(0);
+        let n = match active[0] {
+            _ if cut || last.is_none_or(|l| l == self.current && (tag || !self.again)) || left == 0 || (!tag && !new_motion) => 0,
+            // (Tekken 3's, 0x8003C8F0: to its first active frame, and 4 / 16 past it too; the same move again when
+            // +0x8B is 3)
+            a if !tag && a != 0 && frame < a => (a - frame).min(16),
+            _ if !tag && self.chain < 0 => 16,
+            _ if !tag => 4,
+            0 if self.chain < 0 => 16,
+            0 => 4,
+            a if frame < a - 1 => (a - frame - 1).min(16),
+            _ => 0,
+        };
+        let mut start = (n.min(left) >= 2).then_some((1, n.min(left)));
+        if start.is_none() && (if tag { !matches!(mode, 1 | 2) } else { mode == 0 }) && !hold {
+            // 0x3737B0: past its last active frame, toward the queued move's start over the frames to the switch,
+            // unless that start is in the next move's active frames
+            if let Some((to, exec, t)) = self.queued.filter(|_| !self.queued_buffered) {
+                let exec = if exec == 255 { frames } else { exec as i32 };
+                // (0x36BF58: the frame the queued move starts on)
+                let first = if matches!(t & 0x3F, 2 | 18..=22 | 25 | 26 | 0x1D | 0x2C) { exec } else { 0 };
+                let next = self.moves(gd, to.bank).moves.get(to.index).map_or([0, 0], |m| m.active.map(|a| a as i32));
+                let n = exec - frame + 1;
+                // (Tekken 3's, 0x8003CA9C: any frame before the switch)
+                if frame < exec && (!tag || active[1] < frame && (next[0] == 0 || first + 1 < next[0] || next[1] < first + 1) && n >= 2) {
+                    start = Some((2, n));
+                }
+            }
+            // 0x3738C0: the last 15 frames toward the next move's first
+            if start.is_none() && mode == 0 && self.queued.is_none() && left < 16 {
+                let n = if self.frame_step > 0 { left + 1 } else { frame };
+                start = (n >= 2).then_some((3, n));
+            }
         }
-        self.hit_flash = self.hit_flash.saturating_sub(1);
+        match start {
+            // 0x373930: the deltas, from the pose shown to this frame's (1), from this move's frame to the next move's
+            // first (2, 3)
+            Some((mode, n)) => {
+                let [a, b] = match mode {
+                    1 => [Some((self.shown_turns, self.shown_height)), Some((raw, self.anim_root_y.round() as i32))],
+                    2 => {
+                        let (to, exec, t) = self.queued.unwrap_or((self.current, 0, 0));
+                        let exec = if exec == 255 { frames as u32 } else { exec };
+                        let first = if matches!(t & 0x3F, 2 | 18..=22 | 25 | 26 | 0x1D | 0x2C) { exec } else { 0 };
+                        [self.pose_at(gd, anims, to, first), self.pose_at(gd, anims, self.current, exec)]
+                    }
+                    _ => {
+                        let next = self.resolve(next).unwrap_or(self.current);
+                        [self.pose_at(gd, anims, next, 0), self.pose_at(gd, anims, self.current, if self.frame_step > 0 { frames as u32 } else { 0 })]
+                    }
+                };
+                let (Some(a), Some(b)) = (a, b) else { return };
+                self.ease = Ease {
+                    mode,
+                    frames: n,
+                    count: if mode == 1 { n - 1 } else { 0 },
+                    height: (a.1 - b.1) as i16 as i32,
+                    turns: std::array::from_fn(|j| std::array::from_fn(|k| a.0[j][k].wrapping_sub(b.0[j][k]))),
+                };
+            }
+            // 0x373D48: the count runs down (1) or up (2, 3)
+            None => {
+                let e = &mut self.ease;
+                match e.mode {
+                    0 => e.frames = 0,
+                    1 => e.count = (e.count - 1).max(0),
+                    _ => e.count = (e.count + 1).min(e.frames),
+                }
+            }
+        }
+        // 0x34EB4C, 0x3A0340, 0x3A02C0: the deltas at the weight, on the height and each slot past the hips
+        let e = self.ease;
+        let w2 = if e.frames != 0 { (e.count << 12) / e.frames * 2 } else { 0x2000 };
+        let part = |d: i32| {
+            let v = d * w2;
+            (v + if v < 0 { 0x1FFF } else { 0 }) >> 13
+        };
+        self.shown_height = self.eased_height();
+        self.shown_turns = raw;
+        if !tag {
+            // (Tekken 3's root carries the eased height, 0x8003AB78)
+            self.anim_root_y = self.shown_height as f32;
+        }
+        if e.mode != 0 {
+            // (Tekken 3's, 0x8003B0A0: the GPF's (w d) >> 12 at P+0x186E, then 0x80075FC8)
+            let w = if e.frames != 0 { (e.count << 12) / e.frames } else { 0x1000 };
+            for (s, (r, d)) in self.shown_turns.iter_mut().zip(raw.iter().zip(&e.turns)).skip(1) {
+                *s = if tag {
+                    orthonormal(std::array::from_fn(|k| (r[k] as i32 + part(d[k] as i32)) as i16))
+                } else {
+                    t3_orthonormal(std::array::from_fn(|k| (r[k] as i32 + ((w * d[k] as i32) >> 12)) as i16))
+                };
+            }
+        }
+    }
+
+    /// The root's height with the ease's share of its delta (none without an ease).
+    fn eased_height(&self) -> i32 {
+        let (e, h) = (self.ease, self.anim_root_y.round() as i32);
+        if e.mode == 0 || e.frames == 0 {
+            return h;
+        }
+        let v = e.height * ((e.count << 12) / e.frames * 2);
+        (h as i16 as i32 + ((v + if v < 0 { 0x1FFF } else { 0 }) >> 13)) as i16 as i32
+    }
+
+    /// Move `c`'s joint turns and root height at `frame`: Tekken Tag's scaled (0x363BD8); Tekken 3's turns none for a
+    /// body without the slots (the height eases alone).
+    fn pose_at(&self, gd: &GameData, anims: &dyn Animations, c: Current, frame: u32) -> Option<(Turns, i32)> {
+        let (anim, partner) = (&self.moves(gd, c.bank).moves.get(c.index)?.anim, c.bank == Bank::Partner);
+        let y = anims.root(anim, frame, partner, self.chain < 0)?.y.round() as i32;
+        if !self.tag_rules(gd) {
+            return Some((anims.turns(anim, frame, partner).unwrap_or([[0; 9]; 18]), y));
+        }
+        Some((anims.turns(anim, frame, partner)?, y * anims.root_scale(self.chain < 0) / 4096))
+    }
+
+    /// The joint turns and the root height eased, while an ease is on (for the pose drawn).
+    pub fn eased(&self) -> Option<(Turns, f32)> {
+        // (none without the turns: Tekken 3's root carries the height)
+        (self.ease.mode != 0 && self.shown_turns[0] != [0; 9]).then_some((self.shown_turns, self.shown_height as f32 - self.anim_root_y))
     }
 
     /// Juggle flight (0x8003F238): the physics height replaces the animation's root height until landing, with
     /// the drift away from the attacker.
-    fn fly(&mut self) {
+    fn fly(&mut self, gd: &GameData) {
         let root = self.root();
+        let t3 = (!self.tag_rules(gd)).then(|| self.geometry16(root, self.opponent.root).0 + 0x8000);
         if let Some(air) = &mut self.air {
             air.down += 2.0 * AIR_GRAVITY;
             air.y -= air.down;
-            let away = root - self.opponent.root;
-            let away = glam::Vec2::new(away.x, away.z).normalize_or_zero() * air.drift;
-            self.position += Vec3::new(away.x, 0.0, away.y);
+            if let Some(a) = t3 {
+                // Tekken 3 (0x8003F268): the drift found the frame before, then the next one away from the opponent
+                // (+0x2A turned round), the 4096 sine times 8 over 0x7FFF truncated
+                self.position += Vec3::new(air.step[0] as f32, 0.0, -air.step[1] as f32);
+                air.step = [ball::sin12(a >> 4), ball::cos12(a >> 4)].map(|t| (air.drift as i64 * i64::from(t.clamp(-0xFFF, 0xFFF) * 8) / 0x7FFF) as i32);
+            } else {
+                let away = root - self.opponent.root;
+                let away = glam::Vec2::new(away.x, away.z).normalize_or_zero() * air.drift;
+                self.position += Vec3::new(away.x, 0.0, away.y);
+            }
             let y = air.y;
             // it lands only while falling, at or below the landing height
             let (spike, kind) = (air.spike, air.kind);
@@ -1792,20 +2822,122 @@ impl Fighter {
             let (s, c) = yaw.dsin_cos();
             Vec3::new(v.x * c + v.z * s, v.y, -v.x * s + v.z * c)
         };
-        let root = self.root();
         let to_world = |p: [i32; 3]| {
             let v = Vec3::new(-p[0] as f32, -p[1] as f32, p[2] as f32);
             // relative to the actor position (0x8006A230) in the root basis (the move's root lean is already
             // baked into the path), then turned about the root by the body's facing off that basis (0x8006A428)
-            let p = self.position + turn(v, self.root_yaw);
+            let (position, root) = self.strike_from.unwrap_or((self.position, self.root()));
+            let p = position + turn(v, self.root_yaw);
             root + turn(p - root, self.yaw - self.root_yaw)
         };
-        a.frames.iter().filter(|f| f.frame == self.frame).flat_map(|f| f.segments.iter().map(|s| (to_world(s[0]), to_world(s[1])))).collect()
+        let set = if matches!(self.character, Some(14 | 15)) && !a.alt_frames.is_empty() && !self.tag_rules(gd) { &a.alt_frames } else { &a.frames };
+        set.iter().filter(|f| f.frame == self.frame).flat_map(|f| f.segments.iter().map(|s| (to_world(s[0]), to_world(s[1])))).collect()
     }
+
+    /// Tekken Tag's strike this frame (0x34F288): each pair's segment from bone `start` to bone `end` of the pose, or
+    /// from the end bone's place a frame before when `start` is 0.
+    /// Ogre's (body 14) slot 0x13 is slot 6. True Ogre's slot 0x18 is his fire's (objects::TAG_FIRE).
+    /// Slot 0x19 is the mist's (objects::TAG_MIST).
+    fn pair_segments(&self, gd: &GameData, bones: &[Vec3]) -> Vec<(Vec3, Vec3)> {
+        let mv = self.current_move(gd);
+        let Some(a) = mv.attack.as_ref().filter(|a| !a.pairs.is_empty()) else { return vec![] };
+        if self.connected || self.frame < mv.active[0] || self.frame > mv.active[1] {
+            return vec![];
+        }
+        if let Some(l) = self.laser(gd, bones) {
+            return vec![l];
+        }
+        let ogre = self.tag_rules(gd) && self.character == Some(14);
+        let at = |b: &[Vec3], k: u32| b.get(if ogre && k == 0x13 { 6 } else { k as usize }).copied();
+        a.pairs.iter().filter_map(|&[s, e]| Some((if s == 0 { at(&self.last_bones, e)? } else { at(bones, s)? }, at(bones, e)?))).collect()
+    }
+}
+
+impl Fighter {
+    /// Devil's laser (0x378150, body 29, a strike to slot 0x18): from the head (slot 2) at the move's place (table
+    /// 0x506248: along the facing, up), growing each frame of the active window by its step (0x378810, move 4175: 200
+    /// along the facing; 0x378A28, moves 4177 / 4179: 102 along it and 110 down; 0x378E70, move 4180: 300 at 15° up),
+    /// its end kept on the floor (0x378500); on the first active frame it is a point (0x3780C8). Move 6728 (his win
+    /// pose 0, alias 4770) sweeps it over the sky (0x378C48).
+    pub fn laser(&self, gd: &GameData, bones: &[Vec3]) -> Option<(Vec3, Vec3)> {
+        let mv = self.current_move(gd);
+        let a = mv.attack.as_ref()?;
+        if !self.tag_rules(gd) || self.character != Some(29) || a.pairs.first().map(|p| p[1]) != Some(0x18) {
+            return None;
+        }
+        let kind = match self.current.index {
+            4175 => 1,
+            4177 | 4179 => 2,
+            6728 => 3,
+            4180 => 4,
+            _ => return None,
+        };
+        laser_line(kind, *bones.get(2)?, self.yaw, (self.frame as i32 - mv.active[0] as i32).max(0))
+    }
+}
+
+/// Devil's beam of type `kind` (0x378248's: 1 0x378810, 2 0x378A28, 3 0x378C48, 4 0x378E70) from the head `head`
+/// heading `yaw`, `k` frames on: its start and end (game units; the end kept on the floor).
+pub fn laser_line(kind: u32, head: Vec3, yaw: f32, k: i32) -> Option<(Vec3, Vec3)> {
+    let cut = |v: i32, t: i32| v * t / 0x8000;
+    if kind == 3 {
+        return Some(laser_sweep(head, yaw, k));
+    }
+    let [up15, out15] = tag_sin_cos(-0xAAA as f32 * ANGLE);
+    // (step along the facing and up; the place back along the facing and up)
+    let (along, up, back, high) = match kind {
+        1 => (200, 0, 50, 170),
+        2 => (102, -110, -100, 160),
+        4 => (cut(300, out15), -cut(300, up15), -40, 170),
+        _ => return None,
+    };
+    let [s, c] = tag_sin_cos(yaw);
+    let start = head + Vec3::new(-cut(back, s) as f32, high as f32, -cut(back, c) as f32);
+    let mut end = start + Vec3::new(cut(along, s) as f32, up as f32, cut(along, c) as f32) * k.max(0) as f32;
+    end.y = end.y.max(0.0);
+    Some((start, end))
+}
+
+/// Devil's sweep (0x378C48), `k` frames on: from 140 back and 160 over the head, 800 a frame straight up to 6400
+/// (k 1-9), then on from k 10 its top turns 0x200 a frame about the facing, back at ±0x3000 (gp-0x7194, -0x7192), and
+/// leans along that way by rand() & 0x3FF over 4096 of the sine.
+/// shortcut: the lean's rand() is a fixed stream from `k`, not the game's libc stream (0x40FBD0); share that stream
+/// to match its sway
+fn laser_sweep(head: Vec3, yaw: f32, k: i32) -> (Vec3, Vec3) {
+    let cut = |v: i32, t: i32| v * t / 0x8000;
+    let [s, c] = tag_sin_cos(yaw);
+    let start = head + Vec3::new(-cut(140, s) as f32, 160.0, -cut(140, c) as f32);
+    if k <= 0 {
+        return (start, start);
+    }
+    let up = (800 * k).min(6400) as f32;
+    let (mut angle, mut back) = (0i32, false);
+    for _ in 10..=k {
+        angle += if back { -0x200 } else { 0x200 };
+        back ^= (angle + 0x2FFF) as u16 >= 0x5FFF;
+    }
+    let lean = if k >= 10 {
+        let r = |n: u32| (n.wrapping_mul(0x41C6_4E6D).wrapping_add(12345) >> 16) as i32 & 0x3FF;
+        let [s, c] = tag_sin_cos(yaw - angle as f32 * ANGLE);
+        Vec3::new(cut(r(2 * k as u32), s) as f32, 0.0, cut(r(2 * k as u32 + 1), c) as f32)
+    } else {
+        Vec3::ZERO
+    };
+    (start, start + Vec3::new(lean.x, up, lean.z))
 }
 
 /// Segment against a hurt sphere, the game's way (0x8004770C): a height-band clip, then a horizontal
 /// distance test, so each sphere acts like a short vertical cylinder.
+/// Tekken 3's box test before the segment's (0x8004770C): on each axis the sphere's centre within the segment's
+/// half length plus the radius of its middle, both in integers halved toward zero (so a segment just touching the
+/// sphere's top can miss).
+fn in_box(a: Vec3, b: Vec3, s: &Sphere) -> bool {
+    (0..3).all(|k| {
+        let (p, q, c) = (a[k].round() as i32, b[k].round() as i32, s.centre[k].round() as i32);
+        (c - (p + q) / 2).abs() <= (q - p).abs() / 2 + s.radius as i32
+    })
+}
+
 fn segment_hits(a: Vec3, b: Vec3, s: &Sphere) -> bool {
     let (lo, hi) = (s.centre.y - s.radius, s.centre.y + s.radius);
     let (mut t0, mut t1) = (0.0f32, 1.0f32);
@@ -1909,6 +3041,15 @@ pub struct Fight {
     /// Where the player turns while no one is there to fight (fighter 1 and the extra out of play): Force's
     /// way on through the stage.
     pub idle_target: Option<Vec3>,
+    /// Tekken Tag's tag battle: each side's two members ([`Fight::start_tag`]); the fighters are the active ones.
+    pub teams: Option<Box<[TagTeam; 2]>>,
+    /// The effect objects that strike (Gon's fire and gas).
+    pub objects: objects::Objects,
+    /// Tekken 3: the two fighters' blinks.
+    pub blinks: [Blink; 2],
+    /// Tekken Tag's pair distance limit (0x371458): each fighter's kept place (x, z; 0x879610) and its move's flags
+    /// of the frame before (gp-0x6508); None until the round's first frame (0x3713F0 starts them at the places).
+    pub kept: Option<melee::KeptPlaces>,
 }
 
 /// An arena's walk grid (metres, x along a row, rows along z): cells a fighter's root cannot enter.
@@ -1944,6 +3085,239 @@ pub enum KoRule {
 }
 
 /// What a fighter sees of another (the snapshot `Fighter::opponent` holds).
+/// A clip's root `r` (game units, its own axes) as the offset from the origin, turned by the root basis `yaw`.
+/// Tekken Tag (`scale`: the body's, 4096 = 1) in the game's integers (0x363AB8, 0x34E938): the stored polar root's
+/// distance times the scale, cut toward zero, then along the facing plus the root's heading on the 4096 sine table,
+/// each product cut toward zero (the facing is 0x8000 less the basis, both 65536 a turn). Tekken 3 (None) likewise
+/// (0x8003AAF4): the root as stored (z negated) turned on the table at the facing's top 12 bits, each sum cut toward
+/// zero.
+fn root_offset(r: Vec3, yaw: f32, scale: Option<i32>) -> Vec3 {
+    let turn = |a: f64| (a * 65536.0 / std::f64::consts::TAU).round() as i32;
+    let Some(scale) = scale else {
+        let a = (turn(f64::from(yaw)) >> 4) & 0xFFF;
+        let (s, c, x, z) = (ball::sin12(a), ball::cos12(a), r.x.round() as i32, -r.z.round() as i32);
+        return Vec3::new(((x * c - z * s) / 4096) as f32, 0.0, (-(x * s + z * c) / 4096) as f32);
+    };
+    let (x, z) = (f64::from(r.x), f64::from(r.z));
+    let heading = turn(x.datan2(-z));
+    let distance = ((x * x + z * z).sqrt().round() as i32 * scale / 4096) & 0x7FFF;
+    let a = (0x8000 - turn(f64::from(yaw)) + heading) >> 4;
+    Vec3::new(-(distance * ball::sin12(a) / 4096) as f32, 0.0, (distance * ball::cos12(a) / 4096) as f32)
+}
+
+/// Tekken Tag's sine and cosine of an angle (0x357F18 / 0x357F58): its 4096 table at the angle's top 12 bits,
+/// within ±0xFFF, times 8 (0x7FF8 at most).
+/// The GTE's square root as Tekken 3 has it (0x8004AEDC, SquareRoot0): its table of sqrt((k + 64) / 64) x 4096 at the
+/// top bits past an even shift.
+pub fn gte_sqrt(a: i32) -> i32 {
+    if a <= 0 {
+        return 0;
+    }
+    let lz = (a as u32).leading_zeros() & !1;
+    let m = if lz <= 24 { (a as u32) >> (24 - lz) } else { (a as u32) << (lz - 24) } as i32;
+    let t = (f64::from(m) / 64.0).sqrt() * 4096.0;
+    ((t as i32) << ((31 - lz) >> 1)) >> 12
+}
+
+/// Tekken Tag's square root (0x39BCF8): Newton's from the power of two past the halving.
+fn tag_isqrt(n: u32) -> u32 {
+    if n == 0 {
+        return 0;
+    }
+    let (mut x, mut b) = (1u32, n);
+    while x < b {
+        (x, b) = (x << 1, b >> 1);
+    }
+    loop {
+        let y = (n / x).wrapping_add(x) >> 1;
+        if y >= x {
+            return x;
+        }
+        x = y;
+    }
+}
+
+/// A turn made orthonormal again (0x3A0388): its first column to unit length (0x39BDF0), the second square to it
+/// and to unit length, the third their cross product (0x39BEC8); 4096 = 1.
+fn orthonormal(m: [i16; 9]) -> [i16; 9] {
+    let cut = |v: i32| (v + if v < 0 { 0xFFF } else { 0 }) >> 12;
+    let unit = |v: [i32; 3]| {
+        let n = tag_isqrt(v.iter().fold(0i32, |a, x| a.wrapping_add(x.wrapping_mul(*x))) as u32) as i32;
+        let k = if n > 0 { 0x100_0000 / n } else { n };
+        v.map(|x| cut(x.wrapping_mul(k)))
+    };
+    let at = |k: usize| m[k] as i32;
+    let x = unit([at(0), at(3), at(6)]);
+    let d = (at(1) * x[0] + at(4) * x[1] + at(7) * x[2]) >> 12;
+    let y = unit([at(1) - ((d * x[0]) >> 12), at(4) - ((d * x[1]) >> 12), at(7) - ((d * x[2]) >> 12)]);
+    let z = [cut(x[1] * y[2]) - cut(x[2] * y[1]), cut(x[2] * y[0]) - cut(x[0] * y[2]), cut(x[0] * y[1]) - cut(x[1] * y[0])];
+    [x[0], y[0], z[0], x[1], y[1], z[1], x[2], y[2], z[2]].map(|v| v as i16)
+}
+
+/// Tekken 3's turn made orthonormal again (0x80075FC8): its first column to unit length (VectorNormalS 0x8003A618:
+/// times the table's 1 / sqrt at the square's top bits, 0x8001A194, then down by half its shift), the second square to
+/// it and to unit length, the third their cross product (the GTE's OP, 0x8003A6D8); 4096 = 1.
+fn t3_orthonormal(m: [i16; 9]) -> [i16; 9] {
+    let unit = |v: [i32; 3]| {
+        let sq = v.iter().fold(0i32, |a, x| a.wrapping_add(x.wrapping_mul(*x)));
+        if sq <= 0 {
+            return [0; 3];
+        }
+        let lz = (sq.leading_zeros() & 0x1E) as i32;
+        let top = if lz >= 24 { sq << (lz - 24) } else { sq >> (24 - lz) };
+        let r = (4096.0 * (64.0 / f64::from(top)).sqrt()) as i32;
+        v.map(|x| (x * r) >> ((31 - lz) >> 1))
+    };
+    let at = |k: usize| m[k] as i32;
+    let x = unit([at(0), at(3), at(6)]);
+    let d = (at(1) * x[0] + at(4) * x[1] + at(7) * x[2]) >> 12;
+    let y = unit([at(1) - ((d * x[0]) >> 12), at(4) - ((d * x[1]) >> 12), at(7) - ((d * x[2]) >> 12)]);
+    let z = [(x[1] * y[2] - x[2] * y[1]) >> 12, (x[2] * y[0] - x[0] * y[2]) >> 12, (x[0] * y[1] - x[1] * y[0]) >> 12];
+    [x[0], y[0], z[0], x[1], y[1], z[1], x[2], y[2], z[2]].map(|v| v as i16)
+}
+
+/// A Tekken Tag spring slot (0x34C508, tables set by 0x34E640): Roger's tail (slots 18-20, params 0x43BC40) and True
+/// Ogre's (20, 0x43BC30). `rest` its turn in its parent's axes (16-bit angles, 0x43BC50 / 0x43BC68), `len` the tip's
+/// reach along its x (params +8), `lag` and `down` the weights of 256 of the tip's last place and of gravity (+4, +6).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Spring {
+    pub slot: usize,
+    pub rest: [i32; 3],
+    pub len: i32,
+    pub lag: i32,
+    pub down: i32,
+}
+
+/// A 4096 turn as rows (0x20-byte matrices' 3x3), game axes (y down).
+pub type Turn = [[i32; 3]; 3];
+
+/// 0x39A670: a x b, each product cut toward zero.
+pub fn turn_mul(a: &Turn, b: &Turn) -> Turn {
+    std::array::from_fn(|i| std::array::from_fn(|j| (0..3).map(|k| (a[i][k] * b[k][j]) / 4096).sum::<i32>() as i16 as i32))
+}
+
+/// 0x39B310: m x v, each product cut toward zero.
+pub fn turn_apply(m: &Turn, v: [i32; 3]) -> [i32; 3] {
+    std::array::from_fn(|i| (0..3).map(|k| (i64::from(m[i][k]) * i64::from(v[k]) / 4096) as i32).sum())
+}
+
+/// 0x39BAE8: Rz x Ry x Rx of 12-bit angles (the 4096 sine table 0x4FCE88).
+pub fn euler(a: [i32; 3]) -> Turn {
+    let sc = |a: i32| (ball::sin12(a), ball::cos12(a));
+    let ((sx, cx), (sy, cy), (sz, cz)) = (sc(a[0]), sc(a[1]), sc(a[2]));
+    let rx = [[4096, 0, 0], [0, cx, -sx], [0, sx, cx]];
+    let ry = [[cy, 0, sy], [0, 4096, 0], [-sy, 0, cy]];
+    let rz = [[cz, -sz, 0], [sz, cz, 0], [0, 0, 4096]];
+    turn_mul(&turn_mul(&rz, &ry), &rx)
+}
+
+/// 0x3662D8 then 0x39C0E0: the 12-bit angle of (x, y) from its 45° table 0x4FC680, within ±0x800.
+fn tag_atan12(mut x: i32, mut y: i32) -> i32 {
+    while x.abs() > 0x1F_FFFF || y.abs() > 0x1F_FFFF {
+        (x, y) = (x / 2, y / 2);
+    }
+    let t = |i: i32| (f64::from(i).datan2(1024.0) * 2048.0 / std::f64::consts::PI) as i32;
+    let (ax, ay) = (x.abs(), y.abs());
+    let v = match (x >= 0, y >= 0) {
+        _ if x == 0 && y == 0 => 0,
+        (true, true) if ax >= ay => t((ay << 10) / ax),
+        (true, true) => 0x400 - t((ax << 10) / ay),
+        (true, false) if ax >= ay => 0x1000 - t((ay << 10) / ax),
+        (true, false) => 0xC00 + t((ax << 10) / ay),
+        (false, true) if ax >= ay => 0x800 - t((ay << 10) / ax),
+        (false, true) => 0x400 + t((ax << 10) / ay),
+        (false, false) if ax >= ay => 0x800 + t((ay << 10) / ax),
+        (false, false) => 0xC00 - t((ax << 10) / ay),
+    };
+    if v >= 0x800 {
+        v - 0x1000
+    } else {
+        v
+    }
+}
+
+impl Spring {
+    /// One frame of 0x34C508: the slot's turn in its parent's axes, from the parent's world turn `parent`, the slot's
+    /// world place `at` and the tip's place last frame `tip` (None: the first frame, the rest turn); and the tip's place
+    /// this frame (game units and axes, y down).
+    pub fn step(&self, parent: &Turn, at: [i32; 3], tip: Option<[i32; 3]>) -> (Turn, [i32; 3]) {
+        let rest = euler(self.rest.map(|a| (a as i16 >> 4) as i32));
+        let local = match tip {
+            None => rest,
+            Some(mut tip) => {
+                let world = turn_mul(parent, &rest);
+                let inv: Turn = std::array::from_fn(|i| std::array::from_fn(|j| world[j][i]));
+                // (not below the floor)
+                tip[1] = tip[1].min(0);
+                let d = turn_apply(&inv, std::array::from_fn(|k| tip[k] - at[k]));
+                let n = tag_isqrt(d.iter().fold(0i32, |a, x| a.wrapping_add(x.wrapping_mul(*x))) as u32) as i32;
+                let unit = d.map(|x| x.wrapping_mul(if n > 0 { 0x100_0000 / n } else { n }) / 4096);
+                // (down, 0x39B4C8 of (0, 4096, 0)); the arena's wind (0x1FAB6D0, 0x3D3D08) is left out: none blows
+                let mut s: [i32; 3] = std::array::from_fn(|k| (unit[k] * self.lag + inv[k][1] * self.down) / 256);
+                s[0] += (256 - self.lag - self.down) * 16;
+                let yaw = tag_atan12(s[0], -s[2]);
+                let pitch = tag_atan12(tag_isqrt((s[0] * s[0] + s[2] * s[2]) as u32) as i32, s[1]);
+                turn_mul(&rest, &euler([0, yaw, pitch]))
+            }
+        };
+        let world = turn_mul(parent, &local);
+        let reach = turn_apply(&world, [self.len, 0, 0]);
+        (local, std::array::from_fn(|k| at[k] + reach[k]))
+    }
+}
+
+fn tag_sin_cos(a: f32) -> [i32; 2] {
+    let a = (a / ANGLE).round() as i32 >> 4;
+    [ball::sin12(a), ball::cos12(a)].map(|v| v.clamp(-0xFFF, 0xFFF) * 8)
+}
+
+/// Tekken Tag's atan2 (0x357FA0) of the i16s `dx`, `dz`: the angle from +z toward +x in 16-bit units, from its
+/// 45° table 0x4FC680 (floor(atan(i / 1024) x 2048 / pi)) at the smaller over the larger x 4096 / 4, x 16.
+fn tag_atan(dx: i32, dz: i32) -> i32 {
+    atan16(dx, dz, |i| (f64::from(i).datan2(1024.0) * 2048.0 / std::f64::consts::PI) as i32)
+}
+
+/// Tekken 3's atan2 (0x8002A224): Tekken Tag's on Tekken 3's own table (0x8004B348: the bytes at 0x800210C8 plus half
+/// the index, gamedata/camera.json's atan), which is round(atan((i + 3/8) / 1024) x 2048 / pi).
+fn t3_atan(mut dx: i32, mut dz: i32) -> i32 {
+    // (OpenKumite's far targets, Force's way on, halved into the game's 16 bits)
+    while dx.abs() > 0x7FFF || dz.abs() > 0x7FFF {
+        (dx, dz) = (dx / 2, dz / 2);
+    }
+    atan16(dx, dz, |i| t3_atan_table(i.into()) as i32)
+}
+
+/// Tekken 3's atan table's angle at `q` (0x800210C8's byte plus half the index): round(atan((q + 3/8) / 1024) x
+/// 2048 / pi).
+pub fn t3_atan_table(q: i64) -> i64 {
+    ((q as f64 + 0.375).datan2(1024.0) * 2048.0 / std::f64::consts::PI).round() as i64
+}
+
+fn atan16(dx: i32, dz: i32, table: impl Fn(i32) -> i32) -> i32 {
+    let (x, z) = (dx as i16 as i32, dz as i16 as i32);
+    let (ax, az) = (x.abs(), z.abs());
+    let t = |r: i32| table(r >> 2);
+    let v = if ax == az {
+        0x200
+    } else if ax < az {
+        t((ax << 12) / az)
+    } else {
+        0x400 - t((az << 12) / ax)
+    } << 4;
+    (match (z >= 0, x >= 0) {
+        (true, true) => v,
+        (true, false) => !v,
+        (false, true) => 0x7FFF - v,
+        (false, false) => v - 0x8000,
+    }) & 0xFFFF
+}
+
+/// The drawn root Tekken Tag's body push measures a step from (+0x51C..+0x524: its height in, as eased, so a stance's
+/// bob counts as a step).
+fn push_place(f: &Fighter) -> Vec3 {
+    f.root() + Vec3::Y * f.eased().map_or(f.anim_root_y, |e| f.anim_root_y + e.1)
+}
+
 fn sight_of(o: &Fighter, gd: &GameData) -> Opponent {
     let posture = o.posture(gd);
     let airborne = posture & posture::AIRBORNE != 0 || o.air.is_some() || o.airborne_flag(gd);
@@ -1963,12 +3337,14 @@ fn sight_of(o: &Fighter, gd: &GameData) -> Opponent {
         airborne,
         moveset_id: o.moveset.moveset_id,
         character: o.character,
+        // shortcut: the side now, not the one when the tag move started (+0x129 is set at its start, 0x36AA70)
+        tagging: if m.posture.raw & 1 << 24 != 0 { 1 + u32::from(o.on_right) } else { 0 },
     }
 }
 
 impl Fight {
     pub fn new(data: Arc<GameData>, p1: Arc<Moveset>, p2: Arc<Moveset>) -> Self {
-        let h = data.max_health;
+        let h = data.max_health * ONE;
         let fighters = [
             // the start marks (0x8002BDB4): ∓1000 units
             Fighter::new(p1, h, Vec3::new(-1000.0, 0.0, 0.0), std::f32::consts::FRAC_PI_2, -100),
@@ -1994,7 +3370,101 @@ impl Fight {
             coop: None,
             walls: None,
             idle_target: None,
+            teams: None,
+            objects: objects::Objects::default(),
+            blinks: Default::default(),
+            kept: None,
         }
+    }
+
+    /// Tekken Tag's tag battle: each fighter gets its partner, benched (team member 1; the fighter is member 0).
+    pub fn start_tag(&mut self, partners: [TagMember; 2]) {
+        let r = &self.data.tag;
+        let [p0, p1] = partners;
+        let teams = [(0, p0), (1, p1)].map(|(i, p)| {
+            let f = &self.fighters[i];
+            let mut lead = TagMember::new(f.moveset.clone(), f.character, f.max_health, r);
+            lead.health = f.health;
+            TagTeam { members: [lead, p], active: 0 }
+        });
+        for (f, t) in self.fighters.iter_mut().zip(&teams) {
+            f.tag_partner = Some((t.partner().moveset.moveset_id, t.partner().character));
+        }
+        self.teams = Some(Box::new(teams));
+    }
+
+    /// The tag swap (0x36A70C -> 0x3D3288): fighter `i` (which has just started its own entrance with the swap bit)
+    /// and its partner exchange; the partner comes in with its health, starting its own entrance (the same alias)
+    /// at the leaving fighter's root, facing the opponent. An opponent in the air: the next hit counts as a first
+    /// air hit (the juggle count goes to -1).
+    fn tag_swap(&mut self, i: usize) {
+        let Some(t) = self.teams.as_deref_mut().map(|t| &mut t[i]) else { return };
+        let out = &self.fighters[i];
+        t.members[t.active].health = out.health;
+        t.active = 1 - t.active;
+        let m = &t.members[t.active];
+        // (the origin the leaving fighter's entrance committed, the root drawn last frame, 0x36BAE0; the entrance's first
+        // frame shows its root as the leaving body moved it)
+        let mut f = Fighter::new(m.moveset.clone(), m.max_health, Vec3::new(out.position.x, 0.0, out.position.z), out.yaw, out.side);
+        f.health = m.health;
+        f.character = m.character;
+        f.tag_partner = Some((t.partner().moveset.moveset_id, t.partner().character));
+        (f.guard_input, f.on_right, f.opponent) = (out.guard_input, out.on_right, out.opponent);
+        f.input = out.input.clone();
+        let entrance = out.alias;
+        if !f.play_alias(entrance) {
+            log::warn!("P{}: the incoming partner has no entrance (alias {entrance})", i + 1);
+        }
+        f.offset = out.offset;
+        // facing the opponent: the leaving one's +0x3A, the angle between the roots drawn last frame (0x371330)
+        let d = f.opponent.root - f.position;
+        let a = out.seen.unwrap_or_else(|| PI - tag_atan(d.x as i32, -d.z as i32) as f32 * ANGLE);
+        (f.yaw, f.root_yaw) = (a, a);
+        // the player block keeps the entrance's tracking mode (+0x11E, 8 in PCSX2): the body +0x3C turns on toward the
+        // opponent each frame, the basis +0x1A stays
+        (f.mode, f.since) = (out.mode, out.since);
+        self.fighters[i] = f;
+        let o = &mut self.fighters[1 - i];
+        if o.air.is_some() || o.juggle != 0 {
+            o.juggle_bias = o.juggle + 1;
+        }
+        log::info!("P{} tags: member {} comes in", i + 1, 1 + self.teams.as_ref().map_or(0, |t| t[i].active));
+    }
+
+    /// The tag battle's frame (0x3C1900, 0x3C1B38): swaps, then each side's active health into its entry, the
+    /// benched partner's recovery (max / 6000 a frame up to its cap, while the round runs) and the anger.
+    fn tag_frame(&mut self) {
+        for i in 0..2 {
+            if std::mem::take(&mut self.fighters[i].tag_swap) {
+                self.tag_swap(i);
+            }
+        }
+        let fighting = self.state == RoundState::Fighting;
+        let r = &self.data.tag;
+        let Some(teams) = self.teams.as_deref_mut() else { return };
+        for (t, f) in teams.iter_mut().zip(&self.fighters) {
+            let (a, b) = (t.active, 1 - t.active);
+            t.members[a].health = f.health;
+            let p = &mut t.members[b];
+            // (max / 6000 in the game's 20.12)
+            if fighting && p.health < p.cap {
+                p.health = (p.health + (((p.max_health >> 4) / r.regen_divisor) << 4)).min(p.cap);
+            }
+            // angry while at the level, losing 1 a frame; the partner's anger at the level resets this one's
+            let partner_angry = p.anger >= r.angry;
+            let m = &mut t.members[a];
+            if m.anger >= r.angry {
+                m.anger -= 1;
+            }
+            if partner_angry {
+                m.anger = r.anger_start;
+            }
+        }
+    }
+
+    /// Fighter `i`'s team's active member is angry (x1.3 damage, 0x3720C8).
+    fn angry(&self, i: usize) -> bool {
+        self.teams.as_ref().is_some_and(|t| t[i].members[t[i].active].anger >= self.data.tag.angry)
     }
 
     /// Whether fighter `i` has the opponent to its right on the pad (forward = right).
@@ -2023,6 +3493,10 @@ impl Fight {
     /// One 60 Hz step. `bodies[i]` = fighter i's collision volumes for the pose shown last frame.
     pub fn step(&mut self, pads: [Pad; 2], bodies: &[BodyVolumes; 2], anims: [&dyn Animations; 2]) {
         self.step_with(pads, bodies, anims, None);
+        // (Tekken Tag's task runner, which the game runs after its sounds and the fighters' draw)
+        if let Some((striking, struck)) = self.objects.pending.take() {
+            self.objects.step(&striking, &struck, false);
+        }
     }
 
     /// Actor `i`: 0, 1 the fighters, 2 Force's extra, 3 the co-op partner.
@@ -2121,13 +3595,13 @@ impl Fight {
             }
         };
         swap(&mut self.fighters, &mut extra, &mut partner, &mut self.more, &mut m);
-        let none = BodyVolumes { hurt: vec![], push: vec![] };
+        let none = BodyVolumes::default();
         let vols: Vec<&BodyVolumes> = (0..n).map(|k| bodies.get(k).copied().unwrap_or(&none)).collect();
         let fallback = anims[0];
         let anims: Vec<&dyn Animations> = (0..n).map(|k| anims.get(k).copied().unwrap_or(fallback)).collect();
         m.step(&pads, &vols, &anims);
         swap(&mut self.fighters, &mut extra, &mut partner, &mut self.more, &mut m);
-        self.hits = std::mem::take(&mut m.hits);
+        self.hits = m.hits.clone();
         let linked = !m.links.is_empty();
         (self.coop, self.partner, self.extra) = (Some(m), Some(partner), Some(extra));
         // Ball 2 ON 2: the court for the four, then the ball
@@ -2148,7 +3622,13 @@ impl Fight {
             } else if self.ko_rule == KoRule::Both && others_down {
                 self.state = RoundState::Ko { winner: 0 };
             } else if self.clock == 0 {
-                let (a, b) = (players.iter().map(|p| p.health).max().unwrap_or(0), self.fighters[1].health);
+                // (Ball 2 ON 2: each side's total health)
+                let (a, b) = if self.ball_doubles() {
+                    let total = |s: [usize; 2]| s.into_iter().filter_map(|i| self.actor(i)).map(|f| i64::from(f.health.max(0))).sum::<i64>();
+                    (total([0, 3]), total([1, 2]))
+                } else {
+                    (players.iter().map(|p| i64::from(p.health)).max().unwrap_or(0), i64::from(self.fighters[1].health))
+                };
                 self.state = RoundState::TimeUp { winner: if a == b { None } else { Some(if a > b { 0 } else { 1 }) } };
             }
         }
@@ -2209,6 +3689,14 @@ impl Fight {
         self.hits.clear();
         let roots_before = self.fighters.each_ref().map(Fighter::root);
         let gd = self.data.clone();
+        // (Tekken Tag's fights: after the facing angle 0x371330 took the roots, before the moves)
+        if gd.tag_moves && self.extra.is_none() && self.ball.is_none() && self.fighters.iter().all(|f| !f.inactive) {
+            self.keep_together(&gd);
+            let (a, b) = (self.fighters[0].root(), self.fighters[1].root());
+            let (x, z) = ((b.x as i32 - a.x as i32) as i64, (b.z as i32 - a.z as i32) as i64);
+            let d = Some(camera::isqrt(x * x + z * z) as i32);
+            self.fighters.iter_mut().for_each(|f| f.pair_dist = d);
+        }
         // no one to fight: the player faces the idle target
         let idle = self.idle_point();
         // ... and, standing in its stance, turns to face it (at most 22.5 degrees a frame)
@@ -2216,7 +3704,7 @@ impl Fight {
             let f = &mut self.fighters[0];
             let d = t - f.root();
             let off = wrap_pi(d.x.datan2(d.z) - f.yaw);
-            if f.alias == ALIAS_NEUTRAL && !f.inactive && off.abs() > 0.01 {
+            if f.alias == f.moveset.fixed.neutral && !f.inactive && off.abs() > 0.01 {
                 f.yaw += off.clamp(-PI / 8.0, PI / 8.0);
                 f.root_yaw = f.yaw;
             }
@@ -2251,11 +3739,12 @@ impl Fight {
                 e.partner = Some(self.fighters[0].moveset.clone());
             }
         }
-        let frozen = self.fighters.each_ref().map(|f| f.freeze > 0);
         let ball = self.ball_court();
         for f in &mut self.fighters {
             f.early_end = if ball { gd.ball.end(f.alias) } else { None };
         }
+        // (Tekken 3's link victim eases after the link, from the pose shown last frame)
+        let eased = self.fighters.each_ref().map(|f| (f.ease, f.ease_last, f.shown_turns, f.shown_height));
         for i in 0..2 {
             if self.fighters[i].inactive {
                 continue;
@@ -2268,7 +3757,11 @@ impl Fight {
                 RoundState::Ko { winner } => winner == i,
                 RoundState::TimeUp { winner } => winner == Some(i),
             };
-            let pad = if controls { pads[i] } else { Pad::default() };
+            let mut pad = if controls { pads[i] } else { Pad::default() };
+            // (the tag button only with a partner to tag)
+            if self.teams.is_none() {
+                pad.buttons &= !input::TAG;
+            }
             self.fighters[i].step(&gd, pad, facing_right, anims[i]);
         }
         let screen_right = self.screen_right;
@@ -2291,18 +3784,19 @@ impl Fight {
         if linking.len() == 2 && !self.fighters.iter().any(|f| f.thrown) {
             linking = vec![(self.frame % 2) as usize];
         }
+        let linked = !linking.is_empty();
         for i in linking {
-            self.link(&gd, i);
+            self.link(&gd, i, Some(roots_before[1 - i]));
         }
         // facing, after both fighters' logic, against where the opponent is now
         let player = sight_of(&self.fighters[0], &gd);
         if let Some(e) = self.extra.as_mut().filter(|e| !e.inactive) {
             (e.opponent.root, e.opponent.evasive) = (player.root, player.evasive);
             if e.freeze == 0 {
-                e.track(&gd);
+                e.track(&gd, None, false);
             }
         }
-        for (i, frozen) in frozen.into_iter().enumerate() {
+        for i in 0..2 {
             let o = &self.fighters[1 - i];
             let (root, evasive) = match idle {
                 Some(t) if i == 0 => (t, 0),
@@ -2310,9 +3804,40 @@ impl Fight {
             };
             let f = &mut self.fighters[i];
             (f.opponent.root, f.opponent.evasive) = (root, evasive);
-            if !frozen {
-                f.track(&gd);
+            // Tekken Tag moves the pushback and turns in the facing pass (0x36FEF0) from the frame the reaction is
+            // committed: a struck fighter starts turning to the attacker in its hit-stop frame; Tekken 3's facing pass
+            // (0x8003F098) runs in its hold as in any step
+            // shortcut: also through a hit-stop longer than 1 frame, which was not seen in PCSX2; check one there
+            if f.tag_rules(&gd) {
+                f.push_back();
             }
+            let basis = f.root_yaw;
+            f.track(&gd, idle.is_none().then_some([roots_before[i], roots_before[1 - i]]), i == 1);
+            // (Tekken Tag turns the basis before the root's update of the frame: the rebase and the basis's turn
+            // show at once, and a throw's pair shows its link frame's places; Tekken 3's rebase likewise,
+            // 0x8003A9C8, its root keeping the eased height; a link's pair takes the new move's height, as the PS1's
+            // root update 0x8003AAF4 runs after the link)
+            if f.rebase_root || f.root_yaw != basis || linked {
+                let y = f.anim_root_y;
+                f.root_motion(&gd, anims[i]);
+                if linked && f.chain < 0 {
+                    // (the victim's move starts in the link, before its root update and ease: Tekken 3's 0x800307DC and
+                    // 0x8003C270, Tekken Tag's 0x36B638 and 0x373428, which PCSX2 shows easing on the link's frame)
+                    (f.ease, f.ease_last, f.shown_turns, f.shown_height) = eased[i];
+                    f.new_motion = true;
+                    f.ease(&gd, anims[i]);
+                } else if !f.tag_rules(&gd) && !linked {
+                    f.anim_root_y = y;
+                } else if !f.tag_rules(&gd) {
+                    // (the linking fighter's height eases in from the link's step on, as its root update eases it:
+                    // Nina's reversal, t3sim52 c128)
+                    f.anim_root_y = f.eased_height() as f32;
+                }
+            }
+        }
+        // (+0x12F is cleared as the hit pass starts, 0x371DBC: the moves above saw last frame's)
+        for f in &mut self.fighters {
+            f.struck_last = false;
         }
         self.throw_damage(&gd);
         if self.ball.is_some() {
@@ -2327,14 +3852,42 @@ impl Fight {
                 }
             }
         }
+        // (Tekken 3's blinks, in each fighter's move logic before the objects, 0x8003A97C: shut by a move of flags24 bit
+        // 0x40000, or lying without bit 0x40000000; they draw from the one rand())
+        if !gd.tag_moves {
+            for (b, f) in self.blinks.iter_mut().zip(&self.fighters) {
+                let m = f.current_move(&gd);
+                let flags = m.flags24.raw;
+                let o = &mut self.objects;
+                b.step(flags & 0x4_0000 != 0 || (m.posture.raw & 4 != 0 && flags & 0x4000_0000 == 0), &mut || o.rand() as u32);
+            }
+        }
+        // the effect objects (0x8006F0F4, 0x8006F5C0), seeing last frame's contacts
+        let struck = [self.fighters[1].struck, self.fighters[0].struck];
+        self.objects.field = self.frame & 1 == 0;
+        step_objects(&mut self.objects, &gd, &self.fighters, &[&bodies[0], &bodies[1]], &anims, &struck, !gd.tag_moves);
         // the hit pass's per-frame flags (cleared at 0x80044008) and the body push's
         for f in &mut self.fighters {
-            (f.struck, f.whiffed, f.pushed) = (false, false, false);
+            (f.struck, f.whiffed, f.pushed, f.grabbed) = (false, false, false, None);
         }
         let pair = !self.fighters[0].inactive && !self.fighters[1].inactive;
         let extra_on = self.extra.as_ref().is_some_and(|e| !e.inactive) && !self.fighters[0].inactive;
+        let mut posed = None;
         if self.link.is_none() && pair {
-            self.separate(bodies.each_ref());
+            // the bodies push in the pose of this frame (Tekken Tag's 0x377338 after the moves' update; Tekken 3's spheres
+            // 0x80041F6C after the roots and the skeleton, 0x8002BA64)
+            let now: [Option<BodyVolumes>; 2] = std::array::from_fn(|i| anims[i].volumes(&self.fighters[i], &gd));
+            self.separate([now[0].as_ref().unwrap_or(&bodies[0]), now[1].as_ref().unwrap_or(&bodies[1])]);
+            // the hit pass (Tekken Tag's 0x371D68, Tekken 3's 0x80044008) strikes in the pose made before the push
+            // moves the bodies (0x34F3D8, then 0x371C68; Tekken 3's spheres 0x80041F6C, then 0x8003EC64)
+            posed = self.extra.is_none().then_some(now);
+        } else if gd.tag_push || pair {
+            // (Tekken Tag measures the push's steps from the places the pair leaves a throw at: 0x3772F0 keeps the
+            // roots each frame no one is in a throw, +0xE0; Tekken 3's push after a link steps from the link's last
+            // places too, as the PS1's +0x3E8 showed after Law's parry)
+            for f in &mut self.fighters {
+                f.push_prev = Some(push_place(f));
+            }
         }
         if let (true, Some((_, body, _))) = (extra_on && self.link.is_none(), extra) {
             self.swap_extra();
@@ -2342,14 +3895,16 @@ impl Fight {
             self.swap_extra();
         }
         // (hits are still detected after a K.O. or time-up: a falling body can be struck again)
+        let connected_before = [self.fighters[0].connected, self.fighters[1].connected];
         if self.link.is_none() && pair {
-            self.resolve_hits(&gd, bodies.each_ref(), anims);
+            let now: [Option<BodyVolumes>; 2] = posed.unwrap_or_else(|| std::array::from_fn(|i| anims[i].volumes(&self.fighters[i], &gd)));
+            self.resolve_hits(&gd, [now[0].as_ref().unwrap_or(&bodies[0]), now[1].as_ref().unwrap_or(&bodies[1])]);
         }
         // the other soldier's hits on the player and the player's on it, as a pair of their own (actor 2)
-        if let (true, Some((_, body, anim))) = (extra_on && self.state == RoundState::Fighting && self.link.is_none(), extra) {
+        if let (true, Some((_, body, _))) = (extra_on && self.state == RoundState::Fighting && self.link.is_none(), extra) {
             let before = self.hits.len();
             self.swap_extra();
-            self.resolve_hits(&gd, [&bodies[0], body], [anims[0], anim]);
+            self.resolve_hits(&gd, [&bodies[0], body]);
             self.swap_extra();
             for h in &mut self.hits[before..] {
                 if h.attacker == 1 {
@@ -2360,6 +3915,17 @@ impl Fight {
                 }
             }
         }
+        if !gd.tag_moves {
+            let gon: Vec<bool> = (0..3).map(|v| self.actor(v).is_some_and(|f| f.character == Some(17))).collect();
+            self.objects.on_hits(&self.hits, &gon);
+        } else {
+            // (Tekken Tag: True Ogre's fire sets the struck one burning, 0x35C0E0 -> 0x3A54D8)
+            for h in self.hits.iter().filter(|h| h.limb == 0x18 && !h.blocked && h.base_damage != 0) {
+                let feet = roots_before.get(h.victim).copied().unwrap_or_default();
+                self.objects.tag_burn(h.victim, h.attacker, feet);
+            }
+            self.objects.tag_hits(&self.hits);
+        }
         // the ball after the hit pass (it keeps flying after the K.O.)
         self.ball_step(&gd, &[&bodies[0], &bodies[1]]);
         // a fighter stopped by a wall: the push between the two moves the other one instead
@@ -2367,15 +3933,51 @@ impl Fight {
             self.separate(bodies.each_ref());
             self.keep_off_walls(roots_before);
         }
+        // (Tekken 3's fights but Ball's and Force's: after the push and the hit pass, 0x8002B1F4)
+        if !gd.tag_moves && self.extra.is_none() && self.ball.is_none() && pair {
+            self.keep_together_t3(roots_before);
+        }
+        // Tekken 3 links a throw on the step its attempt makes contact (the contact +0xD1 at 0x800442C8, the link
+        // 0x80030E78 before the next facing pass, read in PCSX-Redux): the pair shows the link's facings on that row,
+        // their roots where they stood until the next step's root update samples frame 1; two at once go to the
+        // frame's parity (0x800455A0)
+        for a in [0, 1].map(|k| (k + self.frame as usize) % 2) {
+            let f = &self.fighters[a];
+            if f.tag_rules(&gd) || self.extra.is_some() || self.link.is_some() || connected_before[a] || !f.connected || f.current_move(&gd).damage_type != 1 {
+                continue;
+            }
+            let f = &mut self.fighters[a];
+            let saved = (f.queued, f.queued_alias, f.queued_buffered);
+            f.walk_cancels(&gd);
+            match f.queued {
+                Some((to, exec, t)) if t == TRANSITION_LINK && f.frame >= exec => {
+                    let alias = f.queued_alias;
+                    let roots = self.fighters.each_ref().map(|f| f.root());
+                    self.fighters[a].commit(&gd, to, alias, t, false, anims[a]);
+                    self.link(&gd, a, None);
+                    for (f, r) in self.fighters.iter_mut().zip(roots) {
+                        f.frame = 0;
+                        f.new_motion = !f.tag_rules(&gd);
+                        f.offset = r - f.position;
+                    }
+                }
+                _ => (f.queued, f.queued_alias, f.queued_buffered) = saved,
+            }
+        }
         if self.state == RoundState::Fighting && self.link.is_none() {
             self.clock = self.clock.saturating_sub(1);
             let ko_candidates = if self.ko_rule == KoRule::PlayerOnly { 0..1 } else { 0..2 };
             if let Some(loser) = ko_candidates.into_iter().find(|&i| self.fighters[i].health <= 0) {
                 self.state = RoundState::Ko { winner: 1 - loser };
             } else if self.clock == 0 {
-                let (a, b) = (self.fighters[0].health, self.fighters[1].health);
+                // (a tag battle: the teams' scores, 0x36F56C)
+                let score = |i: usize| self.teams.as_ref().map_or(i64::from(self.fighters[i].health), |t| t[i].score(self.fighters[i].health));
+                let (a, b) = (score(0), score(1));
                 self.state = RoundState::TimeUp { winner: if a == b { None } else { Some(if a > b { 0 } else { 1 }) } };
             }
+        }
+        if self.teams.is_some() {
+            self.tag_frame();
         }
     }
 
@@ -2399,8 +4001,9 @@ impl Fight {
     /// thrower moves onto the victim's root and takes a facing set by the victim's orientation; the victim
     /// enters the alias the thrower's move names in the throw-victim table, at the same place and facing, so
     /// the two paired animations play from one origin. A thrown fighter that breaks free sends the thrower into
-    /// the matching break animation the same way.
-    fn link(&mut self, gd: &GameData, i: usize) {
+    /// the matching break animation the same way. `drawn`: the victim's root as drawn last frame, which Tekken Tag's
+    /// thrower goes onto (+0x51C).
+    fn link(&mut self, gd: &GameData, i: usize, drawn: Option<Vec3>) {
         let j = 1 - i;
         let mv = self.fighters[i].current_move(gd).clone();
         // the thrown fighter starting a link move is breaking free
@@ -2408,6 +4011,7 @@ impl Fight {
         // the next part of a chain throw (0x800306B8): a thrower already linked re-snaps onto the partner's root and
         // facing only when the part says so (flags24 0x80000); otherwise it keeps its place
         let relink = !breaking && self.link.is_some() && self.fighters[i].locked;
+        let (mut victim_yaw, mut tag_turn) = (None, None);
         if relink {
             if mv.flags24.raw & 0x80000 != 0 {
                 let (yaw, root) = (self.fighters[j].root_yaw, self.fighters[j].root());
@@ -2418,22 +4022,49 @@ impl Fight {
         } else if !breaking {
             let (fi, fj) = (&self.fighters[i], &self.fighters[j]);
             let quadrant = direction_quadrant(fj.yaw, fj.root(), fi.root());
-            let target = fj.root();
+            let target = drawn.unwrap_or_else(|| fj.root());
             let to = target - fi.position;
-            let yaw = to.x.datan2(to.z) + [0.0, -FRAC_PI_2, PI, FRAC_PI_2][quadrant];
+            // Tekken Tag (0x36B638): the facing +0x3C is the last facing pass's angle +0x3A turned by the quadrant; the
+            // victim turns round where it stands (0x36B77C), and over 16 frames the thrower turns to the victim's new
+            // facing, its basis with it (+0x15C / +0x15E, cut toward zero). Tekken 3 the same (0x800306D4, the
+            // victim's 0x80030858) from the push's angle to the victim +0x2A (0x8004394C, on the roots the link
+            // finds); Force's soldiers keep the old way
+            let game = |y: f32| ((PI - y) / ANGLE).round() as i32;
+            if fi.tag_rules(gd) || self.extra.is_none() {
+                let a =
+                    if fi.tag_rules(gd) { game(fi.seen.unwrap_or_else(|| fi.geometry().0)) } else { drawn.map_or_else(|| fi.geometry16(fi.root(), fj.root()), |d| fi.geometry16(fi.shown_root, d)).0 };
+                let g = a + [0, 0x4000, -0x8000, -0x4000][quadrant];
+                // shortcut: Force's soldiers keep the thrower's basis (the pair's rule moved its AI runs); check one there
+                let v = if self.extra.is_none() { fj.yaw + PI } else { fi.root_yaw };
+                victim_yaw = Some(v);
+                tag_turn = Some((PI - g as f32 * ANGLE, -(((game(v) - g) as i16 as i32) / 16) as f32 * ANGLE));
+            }
+            let yaw = tag_turn.map_or(to.x.datan2(to.z) + [0.0, -FRAC_PI_2, PI, FRAC_PI_2][quadrant], |t| t.0);
             let fi = &mut self.fighters[i];
             fi.position = Vec3::new(target.x, 0.0, target.z);
             fi.yaw = yaw;
             fi.root_yaw = yaw;
+            fi.turn = tag_turn.map(|t| (t.1, 16));
         } else {
-            let (yaw, root) = (self.fighters[j].yaw, self.fighters[j].root());
+            // the thrower linked by the break turns round (Tekken 3's 0x80030858) and the breaker takes its new basis
+            // (0x80030784), on its root before this step's root motion (+0xF68 at the commit); Tekken Tag's chicken
+            // the same in PCSX2 (the breaker 752 straight ahead of the turned thrower's root as drawn last frame)
+            let t3 = !self.fighters[j].tag_rules(gd);
+            let (yaw, root) = (self.fighters[j].yaw + PI, drawn.unwrap_or_else(|| self.fighters[j].root()));
+            victim_yaw = Some(yaw);
             let fi = &mut self.fighters[i];
+            if t3 {
+                // (the PS1 commits before the root motion: this step's clip root goes along the new basis)
+                let (s, c) = (yaw - fi.root_yaw).dsin_cos();
+                let o = fi.offset;
+                fi.offset = Vec3::new(o.x * c + o.z * s, o.y, o.z * c - o.x * s);
+            }
             fi.yaw = yaw;
             fi.root_yaw = yaw;
             fi.position = Vec3::new(root.x, 0.0, root.z);
         }
         let victim_alias = mv.reaction.is_throw().then(|| gd.reactions.throw_victims.entries.get(mv.reaction.index).copied()).flatten();
-        let (yaw, position) = (self.fighters[i].yaw, self.fighters[i].position);
+        let (yaw, position) = (victim_yaw.unwrap_or(self.fighters[i].yaw), self.fighters[i].position);
         self.fighters[i].locked = true;
         self.fighters[i].thrown = false;
         // the linking move's victim alias is in its owner's table: the thrower's (or, for a break, the set the
@@ -2443,28 +4074,40 @@ impl Fight {
             (Bank::Partner, Some(p)) => p.clone(),
             _ => fi.moveset.clone(),
         };
+        // (Tekken 3 keeps the throw's damage, timed property 0x0B, in the move's damage word from load)
+        let thrown = if fi.tag_rules(gd) { 0 } else { mv.properties.iter().flatten().filter(|p| p.op == 0x0B).map(|p| p.arg).sum::<u32>() };
         let fj = &mut self.fighters[j];
         fj.locked = true;
         // the victim link (transition 0x22, 0x800307DC) counts the victim's chain stage down
         let chain = fj.chain;
+        // (Tekken Tag's victim of a chain throw's next part, stage < 0, keeps its origin and facing, 0x36B828)
+        let (kept, old_turn, origin, root) = (fj.tag_rules(gd) && chain < 0, fj.current_move(gd).next.hi, fj.position, fj.root());
         if let Some(alias) = victim_alias {
-            let started = if Arc::ptr_eq(&owner, &fj.moveset) || *owner.moveset_id.as_ref().unwrap_or(&-1) == fj.moveset.moveset_id.unwrap_or(-2) {
-                fj.play_alias(alias)
-            } else {
-                fj.play_partner_alias(alias, owner)
-            };
+            // (Tekken 3 takes it from the victim's own merged table, 0x8002D75C -> 0x8002D178: its own entry, else the
+            // thrower's; Gon's 1+3 gives Paul his own common move)
+            let entry = fj.moveset.aliases.as_ref().and_then(|a| a.get(alias));
+            let own = !fj.tag_rules(gd) && entry.is_some_and(|r| matches!(r.bank, Bank::Own | Bank::Common))
+                || Arc::ptr_eq(&owner, &fj.moveset)
+                || *owner.moveset_id.as_ref().unwrap_or(&-1) == fj.moveset.moveset_id.unwrap_or(-2);
+            let started = if own { fj.play_alias(alias) } else { fj.play_partner_alias(alias, owner) };
             if started {
                 // a thrown fighter stays down (0x80030910): the stun timer runs over the thrower's hold frame plus
                 // the victim move (else the thrower's move), the pool from its damage word (a throw's type bits:
                 // the most, 0x42)
                 let hold = mv.bytes_18.hold_frame;
                 fj.stun_timer = if hold != 0 { hold + fj.current_move(gd).frames } else { mv.frames }.min(300);
-                let word = (mv.damage as u32 & 0x3FFF) | (mv.damage_type << 14);
+                let word = ((mv.damage as u32 + thrown) & 0x3FFF) | (mv.damage_type << 14);
                 fj.stun = (0x22 + word * 32 / 45).clamp(0x22, 0x42);
                 fj.chain = if chain > 0 { -1 } else { chain - 1 };
-                fj.yaw = yaw;
-                fj.root_yaw = yaw;
-                fj.position = position;
+                if !kept {
+                    (fj.yaw, fj.root_yaw, fj.position) = (yaw, yaw, position);
+                } else if fj.current_move(gd).flags24.raw & 0x1000 != 0 {
+                    // (a part with flags24 0x1000 turns it by the old motion's net turn +0x12, from its drawn root)
+                    fj.yaw -= old_turn as f32 * ANGLE;
+                    (fj.root_yaw, fj.position) = (fj.yaw, Vec3::new(root.x, origin.y, root.z));
+                } else {
+                    fj.position = origin;
+                }
                 fj.offset = Vec3::ZERO;
                 fj.pushback = None;
                 fj.air = None;
@@ -2484,7 +4127,7 @@ impl Fight {
         if !self.ball_court() {
             for f in &mut self.fighters {
                 if f.self_damage != 0 {
-                    f.health = (f.health - f.self_damage * ONE).clamp(0, f.max_health * ONE);
+                    f.health = (f.health - f.self_damage * ONE).clamp(0, f.max_health);
                 }
             }
         }
@@ -2499,9 +4142,10 @@ impl Fight {
             let ball = self.ball_court();
             let v = &mut self.fighters[1 - i];
             if !ball {
-                v.health = (v.health - damage * ONE).clamp(0, v.max_health * ONE);
+                v.health = (v.health - damage * ONE).clamp(0, v.max_health);
             }
             v.hit_flash = 8;
+            (v.struck_in_move, v.struck_last) = (v.struck_in_move || gd.tag_moves, gd.tag_moves);
             log::info!("P{} takes {damage} from P{} {anim} (throw) -> health {}", 2 - i, i + 1, v.health / ONE);
             let point = v.root() + Vec3::Y * 900.0;
             self.hits.push(HitEvent {
@@ -2525,11 +4169,101 @@ impl Fight {
         }
     }
 
-    /// Body collision (EXE push spheres, actor+0x324): every pair of push spheres that overlaps horizontally
+    /// Body collision: the games' push in their two-fighter fights, else OpenKumite's sphere push (Force).
+    fn separate(&mut self, bodies: [&BodyVolumes; 2]) {
+        for f in &mut self.fighters {
+            f.strike_from.get_or_insert((f.position, f.root()));
+        }
+        if self.extra.is_none() {
+            self.separate_tag(bodies)
+        } else {
+            self.push_apart(bodies)
+        }
+    }
+
+    /// Tekken Tag's pair distance limit (0x371458): with the roots 0x1D00 or more apart, a fighter whose move lacks
+    /// flags24 bit 0x2000 (the tag moves) goes back to its kept place, only an eighth of the way while its move of
+    /// the frame before had the bit (and then keeps no place); against a fighter in such a move only when 0x1D00 or
+    /// more from the other's kept place. The kept places are the roots after it, but not of a fighter with the bit
+    /// past 0x1D00.
+    fn keep_together(&mut self, gd: &GameData) {
+        let at = |f: &Fighter| [f.root().x as i32, f.root().z as i32];
+        // (against the square of the limit: its square root 0x358090 is the integer one, rounded down)
+        let far = |a: [i32; 2], b: [i32; 2], limit: i64| {
+            let (x, z) = (i64::from(b[0] - a[0]), i64::from(b[1] - a[1]));
+            x * x + z * z >= limit * limit
+        };
+        let (mut kept, mut last) = self.kept.unwrap_or((self.fighters.each_ref().map(|f| [f.position.x as i32, f.position.z as i32]), [0; 2]));
+        let flags = self.fighters.each_ref().map(|f| f.current_move(gd).flags24.raw & 0x7FFFF);
+        let free = flags.map(|x| x & 0x2000 != 0);
+        let mut keep = [true; 2];
+        if far(at(&self.fighters[0]), at(&self.fighters[1]), 0x1D00) {
+            for i in 0..2 {
+                let root = at(&self.fighters[i]);
+                match (free[i], free[1 - i]) {
+                    (true, true) => last[i] |= 0x2000,
+                    (true, false) => last[i] = flags[i],
+                    (false, true) if !far(root, kept[1 - i], 0x1D00) => {}
+                    _ => {
+                        // shortcut: the eighth moves the root too (the PS2 puts it 7/8 back until its root update), upgrade
+                        // if a pull back after a tag move shows a frame off
+                        let mut d = [kept[i][0] - root[0], kept[i][1] - root[1]];
+                        if last[i] & 0x2000 != 0 {
+                            d = d.map(|v| v / 8);
+                            keep[i] = false;
+                        } else {
+                            last[i] = flags[i];
+                        }
+                        self.fighters[i].position += Vec3::new(d[0] as f32, 0.0, d[1] as f32);
+                    }
+                }
+            }
+        } else {
+            last = flags;
+        }
+        let near = !far(at(&self.fighters[0]), at(&self.fighters[1]), 0x1D01);
+        for i in 0..2 {
+            if keep[i] && (!free[i] || near) {
+                kept[i] = at(&self.fighters[i]);
+            }
+        }
+        self.kept = Some((kept, last));
+    }
+
+    /// Tekken 3's pair distance limit (0x800430FC, P1 then P2): from 0x1D00 apart at the step before (+0xF8), a fighter
+    /// now as far or farther than that from where the other stood then (+0x12C) goes back to where it stood; past 0x1E00
+    /// it is pulled toward the other by the excess, along its angle to it (+0x2A) on the sine table; each axis at most
+    /// 2000 a step (0x80097A44, 2000 from a fight's first step on, 0x80042F40). In the game's x and z (OpenKumite's
+    /// negated).
+    fn keep_together_t3(&mut self, before: [Vec3; 2]) {
+        let at = |v: Vec3| [v.x as i64, -v.z as i64];
+        let square = |a: [i64; 2], b: [i64; 2]| (b[0] - a[0]).pow(2) + (b[1] - a[1]).pow(2);
+        // (+0xF8 the pair table's Newton root 0x8002A324, this one the GTE's 0x8004AEDC)
+        let was = camera::isqrt(square(at(before[0]), at(before[1])));
+        if was < 0x1D00 {
+            return;
+        }
+        for i in 0..2 {
+            let (me, kept, other) = (at(self.fighters[i].root()), at(before[i]), at(before[1 - i]));
+            let d = i64::from(gte_sqrt(square(me, other).min(i64::from(i32::MAX)) as i32));
+            let step = if d > 0x1E00 {
+                let a = self.fighters[i].geometry16(self.fighters[i].root(), self.fighters[1 - i].root()).0 >> 4;
+                [ball::sin12(a), ball::cos12(a)].map(|t| (d - 0x1E00) * i64::from(t.clamp(-0xFFF, 0xFFF) * 8) / 0x7FFF)
+            } else if d >= was {
+                [kept[0] - me[0], kept[1] - me[1]]
+            } else {
+                continue;
+            };
+            let [x, z] = step.map(|v| v.clamp(-2000, 2000));
+            self.fighters[i].position += Vec3::new(x as f32, 0.0, -z as f32);
+        }
+    }
+
+    /// Tekken 3's body push (EXE push spheres, actor+0x324): every pair of push spheres that overlaps horizontally
     /// (and in height) pushes the two actors apart along the line between them, half each. The actor
     /// positions (not the animation's root lean) are moved; their roots never come closer than
     /// [`PUSH_DISTANCE`].
-    fn separate(&mut self, bodies: [&BodyVolumes; 2]) {
+    pub(crate) fn push_apart(&mut self, bodies: [&BodyVolumes; 2]) {
         // (between the drawn roots; the push moves the origins)
         let (a, b) = (self.fighters[0].root(), self.fighters[1].root());
         let d = glam::Vec2::new(b.x - a.x, b.z - a.z);
@@ -2560,15 +4294,184 @@ impl Fight {
         }
     }
 
+    /// Tekken Tag's body push (0x377338): the deepest overlap of the push spheres (in 3D; sized by the moves, 0x377B58)
+    /// is shared by how far each moved since the last push, each backing off along its facing's axis (turned towards
+    /// the other) and carried by the other's step along its axis; half of it a frame, all of it in a trade.
+    /// Tekken 3's (0x80046D34, its push control 0x8003EC64) is the same but for: no mode shared, its modes 6 and 7 are
+    /// Tekken Tag's 7 and 8, flags24 bit 0x20000 drops spheres 4 to 7, the GTE's square root (0x8004AEDC), and the
+    /// halves cut down (`>> 1`).
+    fn separate_tag(&mut self, bodies: [&BodyVolumes; 2]) {
+        let gd = self.data.clone();
+        let t3 = !gd.tag_push;
+        let ctrl: [u32; 2] = std::array::from_fn(|i| self.fighters[i].current_move(&gd).push_control.raw & 0xFFFF);
+        let radii: [Vec<f32>; 2] = std::array::from_fn(|i| {
+            // (mode 6 of either side is both sides')
+            let c = match ctrl[i] & 0xF {
+                6 | 7 if t3 => ctrl[i] + 1,
+                8 | 9 if t3 => 0xF,
+                _ if !t3 && ctrl[1 - i] & 0xF == 6 => 6,
+                _ => ctrl[i],
+            };
+            let f = &self.fighters[i];
+            let m = f.current_move(&gd);
+            let near = c & 0x1000 == 0 || m.active[0] == 0 || (f.frame + 8 > m.active[0] && f.frame < m.active[1]);
+            let mut r: Vec<f32> = bodies[i]
+                .push
+                .iter()
+                .enumerate()
+                .map(|(k, s)| {
+                    let (base, ends) = (s.radius, k == 0 || k == 3);
+                    match c & 0xF {
+                        0 if near && c >> (k + 4) & 1 != 0 => 0.0,
+                        1 => {
+                            if ends {
+                                base
+                            } else {
+                                1.0
+                            }
+                        }
+                        2 => 1.0,
+                        3 => (base as i32 >> 1) as f32,
+                        4 => 0.0,
+                        5 | 6 => {
+                            if ends {
+                                (base as i32 >> 1) as f32
+                            } else {
+                                1.0
+                            }
+                        }
+                        7 => match k {
+                            0 => base + 60.0,
+                            4..=7 => 1.0,
+                            _ => base,
+                        },
+                        8 => base + 100.0,
+                        9 => {
+                            if k == 0 {
+                                base + 60.0
+                            } else {
+                                1.0
+                            }
+                        }
+                        _ => base,
+                    }
+                })
+                .collect();
+            // an attack drops the forearms'; else an airborne one (+0x135) struck its 6 and 7, one in a move of flags24
+            // bit 0x400 its 4 to 7 (0x377EC0)
+            let (j0, j1) = (m.bytes_18.jump_start, m.bytes_18.jump_end);
+            let drop = if m.active[0] != 0 {
+                1..3
+            } else if (f.juggle != 0 || j0 != 0 && (j0..=j1).contains(&f.frame)) && f.reacting {
+                6..8
+            } else if m.flags24.raw & if t3 { 0x20000 } else { 0x400 } != 0 {
+                4..8
+            } else {
+                0..0
+            };
+            r.iter_mut().take(drop.end).skip(drop.start).for_each(|x| *x = 0.0);
+            r
+        });
+        // in the game's integers (0x377338): the spheres' places and radii as its s16, the square roots as
+        // 0x3985D8's (float, truncated), the sines 4096 to one, each product's twelfth bits cut toward zero
+        let isqrt = |v: i32| if t3 { gte_sqrt(v) } else { (v.max(0) as f32).sqrt() as i32 };
+        let s16 = |v: i32| v as i16 as i32;
+        let point = |v: Vec3| [v.x as i32, v.y as i32, v.z as i32];
+        let mut depth = 0;
+        for (p, rp) in bodies[0].push.iter().zip(&radii[0]) {
+            for (q, rq) in bodies[1].push.iter().zip(&radii[1]) {
+                let (rp, rq) = (*rp as i32, *rq as i32);
+                if rp > 0 && rq > 0 {
+                    let (a, b, r) = (point(p.centre), point(q.centre), rp + rq);
+                    let d = [0, 1, 2].map(|k| s16(b.get(k).copied().unwrap_or(0) - a.get(k).copied().unwrap_or(0)));
+                    if d.iter().all(|x| x.abs() < r) {
+                        depth = depth.max(s16(r - isqrt(d.iter().map(|x| x * x).sum())));
+                    }
+                }
+            }
+        }
+        let drawn = push_place;
+        let roots = [drawn(&self.fighters[0]), drawn(&self.fighters[1])].map(point);
+        // (the basis +0x1A, not the body's facing +0x3C: a jump's re-aim turns only the body, 0x36FEE4)
+        // (as 0x377338: the s16 angle over 16, cut toward zero)
+        let angle = |f: &Fighter| {
+            let pi = std::f32::consts::PI;
+            2048 - ((pi - f.root_yaw) * 32768.0 / pi).round() as i32 as i16 as i32 / 16
+        };
+        let cut = |v: i32| v / 4096;
+        // a trade: both attacking, their points 200 ahead within 500 of each other and passed (their places' gap
+        // against the points'): the whole push, at least 400, at once
+        let mut whole = false;
+        if self.fighters.iter().all(|f| f.current_move(&gd).active[0] != 0) && (depth > 0 || (roots[0][1] - roots[1][1]).abs() < 300) {
+            let ahead = |i: usize| {
+                let a = angle(&self.fighters[i]);
+                [roots[i][0] + cut(200 * ball::sin12(a)), roots[i][2] + cut(200 * ball::cos12(a))]
+            };
+            let (p, q) = (ahead(0), ahead(1));
+            let (dx, dz) = (q[0] - p[0], q[1] - p[1]);
+            let (a, b) = (self.fighters[0].position, self.fighters[1].position);
+            if dx.abs() < 500 && dz.abs() < 500 && (b.x as i32 - a.x as i32) * dx + (b.z as i32 - a.z as i32) * dz < 0 {
+                (whole, depth) = (true, depth.max(400));
+            }
+        }
+        let moved: [i32; 2] = std::array::from_fn(|i| {
+            let p = self.fighters[i].push_prev.map_or(roots[i], point);
+            isqrt((0..3).map(|k| s16(roots[i].get(k).copied().unwrap_or(0) - p.get(k).copied().unwrap_or(0)).pow(2)).sum()) & 0xFFFF
+        });
+        for f in &mut self.fighters {
+            f.push_prev = Some(drawn(f));
+        }
+        if depth <= 0 {
+            return;
+        }
+        let to = [roots[1][0] - roots[0][0], roots[1][2] - roots[0][2]];
+        // each one's axis: its facing, turned round when it points away from the other (more than a quarter turn)
+        let axis = |f: &Fighter, sign: i32| {
+            let a = angle(f);
+            let (s, c) = (ball::sin12(a), ball::cos12(a));
+            if (s * to[0] + c * to[1]) * sign < 0 {
+                [-s, -c]
+            } else {
+                [s, c]
+            }
+        };
+        let ax = [axis(&self.fighters[0], 1), axis(&self.fighters[1], -1)];
+        let (m0, m1) = if moved == [0, 0] { (1, 1) } else { (moved[0], moved[1]) };
+        let share = [depth * m0 / (m0 + m1), depth * m1 / (m0 + m1)];
+        for i in 0..2 {
+            let (o, a) = (ax[1 - i], ax[i]);
+            let d = [cut(o[0] * moved[1 - i]) - cut(a[0] * share[i]), cut(o[1] * moved[1 - i]) - cut(a[1] * share[i])];
+            let f = &mut self.fighters[i];
+            let half = if whole { 1 } else { 2 };
+            if t3 {
+                // (cut down in the game's z, OpenKumite's negated)
+                f.position.x += (d[0] >> (half - 1)) as f32;
+                f.position.z -= (-d[1] >> (half - 1)) as f32;
+            } else {
+                f.position.x += (d[0] / half) as f32;
+                f.position.z += (d[1] / half) as f32;
+            }
+            // (Tekken 3's +0xD5: this fighter's push vector is not nothing)
+            f.pushed = !t3 || d != [0, 0];
+            // (the next frame measures from here: 0x8A7A90 keeps the place after the push)
+            f.push_prev = Some(drawn(f));
+        }
+    }
+
     /// Both directions are tested before any reaction is applied, so trades hit both fighters.
-    fn resolve_hits(&mut self, gd: &GameData, bodies: [&BodyVolumes; 2], anims: [&dyn Animations; 2]) {
+    fn resolve_hits(&mut self, gd: &GameData, bodies: [&BodyVolumes; 2]) {
         let mut hits = Vec::new();
         // the strike's downward speed: segment 0's travel this frame (units, down positive), for spikes
         let mut strike_down = [0.0f32; 2];
         // postures before any reaction of this frame is applied (a trade checks both against the same state)
         let postures = [self.fighters[0].posture(gd), self.fighters[1].posture(gd)];
         for a in 0..2 {
-            let segs = self.fighters[a].attack_segments(gd);
+            let mut segs = self.fighters[a].attack_segments(gd);
+            segs.extend(self.fighters[a].pair_segments(gd, &bodies[a].bones));
+            if !self.fighters[a].connected {
+                segs.extend(self.objects.strikes(a));
+            }
+            self.fighters[a].last_bones.clone_from(&bodies[a].bones);
             strike_down[a] = segs.first().map_or(0.0, |(p, q)| p.y - q.y);
             if log::log_enabled!(log::Level::Debug) {
                 for (p, q) in &segs {
@@ -2600,7 +4503,8 @@ impl Fight {
                 continue;
             }
             // segment by segment, each against spheres 0..13 in order: the first contact decides the zone (0x80047CBC)
-            let contact = segs.iter().find_map(|(p, q)| bodies[1 - a].hurt.iter().find(|s| segment_hits(*p, *q, s)).map(|s| (s, *p, *q)));
+            // (Tekken 3: the PS1's box test first)
+            let contact = segs.iter().find_map(|(p, q)| bodies[1 - a].hurt.iter().find(|s| (gd.tag_juggles || in_box(*p, *q, s)) && segment_hits(*p, *q, s)).map(|s| (s, *p, *q)));
             if let Some((s, p, q)) = contact {
                 // the strike's closest point to the sphere centre, pulled onto the sphere surface
                 let d = q - p;
@@ -2611,11 +4515,10 @@ impl Fight {
             }
         }
         // an attack on its last active frame without contact whiffed (+0xD2, 0x80044374)
-        for a in 0..2 {
-            let f = &self.fighters[a];
+        for (a, f) in self.fighters.iter_mut().enumerate() {
             let m = f.current_move(gd);
             if m.active[0] != 0 && f.frame == m.active[1] && !f.connected && !hits.iter().any(|h| h.0 == a) {
-                self.fighters[a].whiffed = true;
+                f.whiffed = true;
             }
         }
         // reversals and parries (0x80045104), before any damage, P1 first on odd frames: a struck fighter whose list
@@ -2636,17 +4539,13 @@ impl Fight {
             let Some(to) = fv.resolve(e.dest) else { continue };
             let t = normalize_transition(e.transition & 0x3F, fv.moves(gd, to.bank).moves.get(to.index), e.exec);
             fv.reversal_damage = Some(damage / 2 + 25);
+            fv.exec_mark = e.exec;
             log::info!("P{} reverses P{}'s {anim} (cond {:#x})", v + 1, a + 1, e.cond);
-            if e.exec == 255 || fv.frame < e.exec {
-                fv.queued = Some((to, e.exec, t));
-                fv.queued_alias = e.dest;
-                fv.queued_buffered = false;
-            } else {
-                fv.commit(gd, to, e.dest, t, false, anims[v]);
-                if t == TRANSITION_LINK {
-                    self.link(gd, v);
-                }
-            }
+            // (both games commit it in the next frame's moves, as a reaction: PCSX2 shows the reversed attack's hit
+            // frame first, the reversal's frame 1 on the next; the PS1's hit pass only queues it, 0x8002D8B4)
+            fv.queued = Some((to, e.exec, t));
+            fv.queued_alias = e.dest;
+            fv.queued_buffered = false;
         }
         if hits.is_empty() {
             return;
@@ -2677,10 +4576,16 @@ impl Fight {
             }
             if mv.damage_type == 1 {
                 self.fighters[1 - a].struck_in_move = true;
+                self.fighters[1 - a].struck_last = gd.tag_moves;
+                self.fighters[1 - a].grabbed = Some(point);
                 // a throw attempt: contact only (+0xD1); its command list links the throw (reactions.md §5.1)
                 continue;
             }
             let v = 1 - a;
+            let fv = &mut self.fighters[v];
+            if fv.tag_rules(gd) && fv.before_reaction.is_none() {
+                fv.before_reaction = Some(Box::new(fv.clone()));
+            }
             let victim_posture = postures[v];
             // (the actual roots: a fighter's position lags behind by its move's root motion)
             let to_attacker = self.fighters[a].root() - self.fighters[v].root();
@@ -2699,10 +4604,10 @@ impl Fight {
             // chip (0x80044BD8): with GUARD DAMAGE on, or from a charging attacker; a chip KO becomes a clean hit
             // but keeps the chip's damage (0x80044730)
             let chip = blocked && (self.guard_damage || ki[a]);
-            let chip_ko = chip && self.fighters[v].health <= (mv.damage / 10 + 2) * ONE;
+            let chip_ko = chip && self.fighters[v].health <= (mv.damage / 10 + gd.chip_add) * ONE;
             let mut damage = if blocked {
                 if chip {
-                    mv.damage / 10 + 2
+                    mv.damage / 10 + gd.chip_add
                 } else {
                     0
                 }
@@ -2713,12 +4618,13 @@ impl Fight {
             };
             if counter {
                 // D * 12/10 + (3 * (3 * |victim's move damage| / 10) / 10) * f / max(startup, f), truncating each
-                // step (0x80044C94); during a ki charge the bonus is 0.3 * |victim's move damage|
+                // step (0x80044C94; Tekken Tag's bonus has one 3 / 10, 0x3720C8: `counter_bonus`); during a ki charge
+                // the bonus is 0.3 * |victim's move damage|
                 let vm = &moves[v];
                 let f = self.fighters[v].frame as i32;
                 let dv = vm.damage.abs();
                 let startup = vm.active[0] as i32;
-                let bonus = if ki[0] || ki[1] { dv * 3 / 10 } else { 3 * (3 * dv / 10) / 10 * f / if startup == 0 || startup < f { f.max(1) } else { startup } };
+                let bonus = if ki[0] || ki[1] { dv * 3 / 10 } else { gd.counter_bonus.iter().fold(dv, |x, k| x * k / 10) * f / if startup == 0 || startup < f { f.max(1) } else { startup } };
                 damage = damage * 12 / 10 + bonus;
             }
             if chip_ko {
@@ -2728,12 +4634,30 @@ impl Fight {
             self.fighters[a].landed_counter = counter;
             if airborne && !blocked {
                 // juggle damage: the first air hit 80 %, later ones 50 %
-                damage = damage * if self.fighters[v].juggle == 0 { gd.juggle_percent[0] } else { gd.juggle_percent[1] } / 100;
+                let fv = &self.fighters[v];
+                damage = damage * if fv.juggle <= fv.juggle_bias { gd.juggle_percent[0] } else { gd.juggle_percent[1] } / 100;
+            }
+            // a tag partner's anger: x1.3 without a ki charge (0x3720C8)
+            if !blocked && !ki[a] && self.angry(a) {
+                damage = damage * gd.tag.angry_tenths / 10;
             }
             // Ball: the hit plays but takes no health (0x800446C0 gives it back); health stays within 0..max
             if !self.ball_court() {
                 let fv = &mut self.fighters[v];
-                fv.health = (fv.health - damage * ONE).clamp(0, fv.max_health * ONE);
+                fv.health = (fv.health - damage * ONE).clamp(0, fv.max_health);
+            }
+            if let Some(t) = self.teams.as_deref_mut().map(|t| &mut t[v]) {
+                // the recoverable cap loses 6 / 10 of the damage, a first air hit's 14 / 10 down to the health; a clean
+                // hit angers the partner (0x3720C8, 0x3C1B38)
+                let (fv, r) = (&self.fighters[v], &gd.tag);
+                let first_air = airborne && fv.juggle <= fv.juggle_bias;
+                let (active, partner) = (t.active, 1 - t.active);
+                let m = &mut t.members[active];
+                m.cap = if first_air { (m.cap - damage * ONE * r.cap_tenths[1] / 10).max(fv.health) } else { m.cap - damage * ONE * r.cap_tenths[0] / 10 };
+                if !blocked {
+                    let add = r.anger(t.members[partner].character, t.members[active].character, damage);
+                    t.members[partner].anger += add;
+                }
             }
             let ko = self.fighters[v].health <= 0;
             let skip_reaction = died && !blocked;
@@ -2749,6 +4673,7 @@ impl Fight {
             };
             if !skip_reaction {
                 self.fighters[v].freeze = if ko { 1 } else { hitstop.max(1) };
+                self.fighters[v].held = !ko && hitstop > 0;
             }
             // a clean hit ends both fighters' ki charges (0x8004078C) and the knockdown stun's hold (0x800403E4)
             if !blocked {
@@ -2763,7 +4688,7 @@ impl Fight {
             let mut pushback = None;
             if skip_reaction {
                 // (the survivor of a trade that killed the other: no reaction)
-            } else if airborne && !blocked && self.juggle_hit(gd, AirHit { victim: v, attacker: a, damage, quadrant, strike_down: strike_down[a], angle: param(0) }, anims[v]) {
+            } else if airborne && !blocked && self.juggle_hit(gd, AirHit { victim: v, attacker: a, damage, quadrant, strike_down: strike_down[a], angle: param(0) }) {
                 // a spike slides on its own
             } else if airborne && !blocked {
                 // air hits use the fixed air pushback curve, straight away from the attacker
@@ -2774,7 +4699,13 @@ impl Fight {
                 }
                 let away = -glam::Vec2::new(to_attacker.x, to_attacker.z).normalize_or_zero();
                 let curve = PushbackCurve { index: 0, constant_frames: 0, velocity: 0, impulses };
-                self.fighters[v].pushback = Some(Pushback { curve, frame: 0, direction: away });
+                // (Tekken 3's straight away on the sine table, as any pushback's +0x10C, 0x8003F820)
+                let fv = &self.fighters[v];
+                let tag = (!fv.tag_rules(gd)).then(|| {
+                    let a = (fv.geometry16(fv.root(), self.fighters[a].root()).0 - 0x8000) >> 4;
+                    [ball::sin12(a), -ball::cos12(a)].map(|v| v.clamp(-0xFFF, 0xFFF) * 8)
+                });
+                self.fighters[v].set_pushback(gd, Some(Pushback { curve, frame: 0, direction: away, tag }));
             } else {
                 let (slot, curve, angle) = if blocked {
                     (10 + st, param(6), param(0))
@@ -2801,12 +4732,23 @@ impl Fight {
                 }
                 if let Some(&alias) = entry.and_then(|e| e.victims.get(slot)) {
                     if let Some(to) = self.fighters[v].resolve(alias) {
+                        // (Force's soldier hitting is not always the one the facing pass faced: its basis is not on him)
+                        let pair = self.extra.is_none();
+                        let at = self.fighters[a].root();
                         let fv = &mut self.fighters[v];
                         fv.start_reaction(to, alias);
+                        // (the reaction commit sets Tekken 3's +0xDA, the hit pass's +0x8B 1, 0x80045394, 0x8002F910;
+                        // Tekken Tag's +0x134, its +0xF8 1, 0x368C30 -> 0x36A9A0; the motion the same too: the hold
+                        // steps' ease sees it)
+                        fv.new_motion = true;
                         // blocks and counter hits (0x800309E4, 0x80030C8C): the root basis on the attacker, and the
-                        // body turning to it while it reels (mode 7)
+                        // body turning to it while it reels (mode 7); Tekken Tag's basis is the facing pass's target
+                        // +0x44 (0x36B8FC), not one from the roots now; Tekken 3's the target +0x34 on both roots as
+                        // the step leaves them (the attacker's own, not the one seen before the root update; Force's
+                        // soldiers the seen one)
                         if blocked || counter {
-                            fv.root_yaw = fv.geometry().2;
+                            fv.root_yaw =
+                                fv.basis.filter(|_| pair && fv.tag_rules(gd)).unwrap_or_else(|| if fv.tag_rules(gd) || !pair { fv.geometry_of(gd).2 } else { t3y(fv.geometry16(fv.root(), at).2) });
                             fv.mode = 7;
                         }
                         if !blocked && !lying && !counter && quadrant != 0 {
@@ -2819,18 +4761,24 @@ impl Fight {
                 // guard cleared) unless the reaction is a lying one or has a jump window, or its next move is the
                 // stance anyway; elsewhere a reaction going back to the stance falls through the air table
                 let (to_stance, lying_or_air) = {
-                    let m = self.fighters[v].current_move(gd);
-                    (m.next.alias == 3 || m.next.alias == 0x28, m.posture.raw & 4 != 0 || m.bytes_18.jump_start != 0)
+                    let (m, fixed) = (self.fighters[v].current_move(gd), &self.fighters[v].moveset.fixed);
+                    (m.next.alias == fixed.neutral || m.next.alias == fixed.crouch, m.posture.raw & 4 != 0 || m.bytes_18.jump_start != 0)
                 };
                 if ko && !blocked {
                     if self.ko_collapse && (to_stance || !lying_or_air) {
                         let fv = &mut self.fighters[v];
-                        if let Some(to) = fv.resolve(KO_COLLAPSE) {
-                            fv.start_reaction(to, KO_COLLAPSE);
+                        let collapse = fv.moveset.fixed.ko_collapse;
+                        if let Some(to) = fv.resolve(collapse) {
+                            fv.start_reaction(to, collapse);
                             fv.freeze = 0;
+                            // Tekken 3's pushback comes with the reaction's commit (0x800309E4), which the collapse
+                            // replaces (0x8002D82C, transition 6): the K.O.'d fighter does not slide
+                            if !fv.tag_rules(gd) {
+                                pushback = None;
+                            }
                         }
                     } else if !self.ko_collapse && to_stance && !lying {
-                        self.juggle_hit(gd, AirHit { victim: v, attacker: a, damage, quadrant, strike_down: strike_down[a], angle: param(0) }, anims[v]);
+                        self.juggle_hit(gd, AirHit { victim: v, attacker: a, damage, quadrant, strike_down: strike_down[a], angle: param(0) });
                         pushback = None;
                     }
                 }
@@ -2843,9 +4791,21 @@ impl Fight {
                 let away = -glam::Vec2::new(to_attacker.x, to_attacker.z).normalize_or_zero();
                 let turn = angle as f32 * std::f32::consts::TAU / 65536.0;
                 let direction = glam::Vec2::from_angle(turn).rotate(away);
-                self.fighters[v].pushback = gd.reactions.pushback_curves.entries.iter().find(|c| c.index as i32 == curve_ref).map(|curve| Pushback { curve: curve.clone(), frame: 0, direction });
+                // the game's angle to the attacker turned by the angle, less half a turn: Tekken Tag's +0x156 from the
+                // last facing pass's +0x3A (0x36B8E0), Tekken 3's +0x10C from the commit's +0x2A (0x80030A5C), each
+                // step cut toward zero on the sine table (0x36FF60, 0x8003F820)
+                let fv = &self.fighters[v];
+                let to = if fv.tag_rules(gd) { ((PI - fv.seen.unwrap_or_else(|| fv.geometry().0)) / ANGLE).round() as i32 } else { fv.geometry16(fv.root(), self.fighters[a].root()).0 };
+                let a = (to + angle - 0x8000) >> 4;
+                let tag = Some([ball::sin12(a), -ball::cos12(a)].map(|v| v.clamp(-0xFFF, 0xFFF) * 8));
+                let p = gd.reactions.pushback_curves.entries.iter().find(|c| c.index as i32 == curve_ref).map(|curve| Pushback { curve: curve.clone(), frame: 0, direction, tag });
+                self.fighters[v].set_pushback(gd, p);
             }
-            self.fighters[v].struck_in_move = true;
+            let fv = &mut self.fighters[v];
+            (fv.struck_in_move, fv.struck_last, fv.reacting) = (true, gd.tag_moves, true);
+            if let Some(b) = fv.before_reaction.as_deref_mut() {
+                (b.health, b.struck, b.struck_in_move, b.struck_last, b.reacting) = (fv.health, fv.struck, true, fv.struck_last, true);
+            }
             let what = if blocked {
                 "blocks"
             } else if counter {
@@ -2882,17 +4842,46 @@ impl Fight {
     /// own), popped up again: vy = clamp(4·dmg + 40 − 7·n + falling speed / 8, ±100), at least up to the
     /// reaction's target height; the fall animation is phased so its hold frame comes at the landing.
     /// Returns whether it was a spike (straight into the floor, its own slide instead of the air pushback).
-    fn juggle_hit(&mut self, gd: &GameData, hit: AirHit, _anims: &dyn Animations) -> bool {
+    fn juggle_hit(&mut self, gd: &GameData, hit: AirHit) -> bool {
         let AirHit { victim: v, attacker: a, damage, quadrant, strike_down, angle } = hit;
         let table = &gd.reactions.air_reactions.entries;
         // the air reaction (0x8002EE94): a late fall (low, or already falling sideways), a spike (the striking limb
         // moving down 110+ units this frame, or two moves the code names), else by the side hit
-        let (vf, af) = (&self.fighters[v], &self.fighters[a]);
+        let (Some(vf), Some(af)) = (self.actor(v), self.actor(a)) else { return false };
         let plays = |f: &Fighter, alias: usize| f.resolve(alias) == Some(f.current);
         let queued = |f: &Fighter, alias: usize| f.queued.is_some_and(|q| f.resolve(alias) == Some(q.0));
-        let late = plays(vf, AIR_LATE) || ((plays(vf, AIR_SIDE[0]) || plays(vf, AIR_SIDE[1])) && vf.frame >= 19);
-        let index = if late {
-            if plays(vf, AIR_LATE) || (vf.position.y + vf.anim_root_y).abs() < 0x400 as f32 {
+        let fixed = &vf.moveset.fixed;
+        let late = plays(vf, fixed.air_late) || ((plays(vf, fixed.air_side[0]) || plays(vf, fixed.air_side[1])) && vf.frame >= 19);
+        let index = if gd.tag_juggles {
+            // Tekken Tag (0x374048): a face-down victim, or one in aliases 0x129B-0x129D (0x129E / 0x129F before frame
+            // 19), takes 7 on a spike, else 5 / 6 by height; the others the attacker's move's own entry (+0x2F), 1 on
+            // a spike, 0 in the launch fall 0x1279, 2 / 3 from quadrant 3 / 1, else 0
+            let spiked = strike_down >= 0x6E as f32;
+            let early = matches!(vf.alias, 0x129B..=0x129D) || (matches!(vf.alias, 0x129E | 0x129F) && vf.frame < 19);
+            if vf.posture(gd) & posture::LYING_FACEDOWN != 0 || early {
+                // shortcut: the root's height stands in for +0x520 (not decoded); decode it if 5 / 6 look wrong
+                if spiked {
+                    7
+                } else if (vf.position.y + vf.anim_root_y).abs() > 0x2DF as f32 {
+                    5
+                } else {
+                    6
+                }
+            } else if af.current_move(gd).air_reaction != 0 {
+                af.current_move(gd).air_reaction
+            } else if spiked {
+                1
+            } else if vf.alias == 0x1279 {
+                0
+            } else {
+                match quadrant {
+                    3 => 2,
+                    1 => 3,
+                    _ => 0,
+                }
+            }
+        } else if late {
+            if plays(vf, fixed.air_late) || (vf.position.y + vf.anim_root_y).abs() < 0x400 as f32 {
                 2
             } else {
                 0
@@ -2903,7 +4892,7 @@ impl Fight {
             let normal = rule.is_some_and(|s| s.unless_queued.iter().any(|&q| queued(af, q)));
             if !normal && (rule.is_some() || strike_down >= 0x6E as f32) {
                 1
-            } else if plays(vf, AIR_RECOVERY) {
+            } else if plays(vf, fixed.air_recovery) {
                 0
             } else {
                 match quadrant {
@@ -2913,9 +4902,10 @@ impl Fight {
                 }
             }
         };
-        let spike = index == 1;
+        let spike = index == 1 || (gd.tag_juggles && index == 7);
         let Some(air) = table.get(index).or_else(|| table.first()) else { return false };
-        let f = &mut self.fighters[v];
+        let from = af.root();
+        let Some(f) = self.actor_mut(v) else { return false };
         // knockdown stun (0x80030AF8): this hit's damage plus half the pool left (none after a 0x1000 move)
         f.stun = if f.current_move(gd).flags24.raw & 0x1000 != 0 { 0 } else { (damage.unsigned_abs() + f.stun / 2).min(0x42) };
         let (old_motion, old_frames, old_frame) = {
@@ -2928,15 +4918,18 @@ impl Fight {
         let target = air.target_height as f32;
         let Some(to) = f.resolve(air.alias) else { return false };
         let left_1000 = f.current_move(gd).flags24.raw & 0x1000 != 0;
-        let toward = f.geometry().2;
+        // (Tekken 3's +0x34 from the attacker's root as it struck, 0x80030B88)
+        let toward = if f.tag_rules(gd) { f.geometry_of(gd).2 } else { t3y(f.geometry16(f.root(), from).2) };
         f.start_reaction(to, air.alias);
         // the fall's root travel runs along the line to the attacker (0x80030A7C), turned by p0 after a 0x1000 move
         f.root_yaw = toward + if left_1000 { angle as f32 * std::f32::consts::TAU / 65536.0 } else { 0.0 };
         let mv_frames = f.current_move(gd).frames;
-        f.air_pop(gd, Pop { damage, strike_down, target, prev: (old_motion, old_frames, old_frame), y0, falling, spike, extra_drift: 0, kind: index });
+        // (kind 5 is the air setup's; Tekken Tag's entry 5 a face-down fall)
+        let kind = if gd.tag_juggles { 0 } else { index };
+        f.air_pop(gd, Pop { damage, strike_down, target, prev: (old_motion, old_frames, old_frame), y0, falling, spike, extra_drift: 0, kind });
         if spike {
             // it slides 40 units a frame away from the attacker for the rest of the animation
-            let away = f.root() - self.fighters[a].root();
+            let away = f.root() - from;
             let direction = glam::Vec2::new(away.x, away.z).normalize_or_zero();
             // (with the air curve's impulses on top, 0x8002F2F8)
             let mut impulses = [0; 8];
@@ -2944,7 +4937,7 @@ impl Fight {
                 impulses[k] = *v;
             }
             let curve = PushbackCurve { index: 0, constant_frames: mv_frames as i32 - 6, velocity: 40, impulses };
-            self.fighters[v].pushback = Some(Pushback { curve, frame: 0, direction });
+            f.pushback = Some(Pushback { curve, frame: 0, direction, tag: None });
         }
         spike
     }
@@ -2958,4 +4951,132 @@ pub fn direction_quadrant(yaw: f32, from: Vec3, other: Vec3) -> usize {
     let to = d.x.datan2(d.z);
     let diff = (to - yaw + std::f32::consts::FRAC_PI_4).rem_euclid(std::f32::consts::TAU);
     ((diff / FRAC_PI_2) as usize).min(3)
+}
+
+/// A move of descriptor byte 0x18 or more starts its object on each frame of its active window; the objects strike
+/// for their owner while it is in such a move past the window's start. `struck[k]`: fighter k's strike landed last
+/// frame (the fight's pair, or a brawl's actors). `run`: the objects run now; else they wait for the task runner
+/// ([`objects::Objects::pending`]).
+pub(crate) fn step_objects(objects: &mut objects::Objects, gd: &GameData, fighters: &[Fighter], bodies: &[&BodyVolumes], anims: &[&dyn Animations], struck: &[bool], run: bool) {
+    let mut striking = vec![None; fighters.len()];
+    let t3 = !gd.tag_moves;
+    objects.started.resize(fighters.len(), None);
+    for (i, f) in fighters.iter().enumerate() {
+        let mv = f.current_move(gd);
+        // (Tekken 3's descriptors: Tekken Tag's strikes run between bone pairs)
+        // (Tekken Tag's True Ogre: a strike to slot 0x18 is his fire, 0x3A6390; slot 0x19 the mist)
+        let to = |slot: u32| mv.attack.as_ref().is_some_and(|a| a.pairs.first().is_some_and(|p| p[1] == slot)) && f.tag_rules(gd);
+        let fire = match () {
+            _ if to(0x18) && f.character == Some(20) => Some(objects::TAG_FIRE),
+            // (any body's strike to slot 0x19 is the mist, 0x3A5810)
+            _ if to(0x19) => Some(objects::TAG_MIST),
+            _ => None,
+        };
+        let byte = fire.or_else(|| mv.attack.as_ref().filter(|a| a.pairs.is_empty()).and_then(|a| a.header_bytes.first().copied()).filter(|&b| b >= 0x18));
+        // (0x8006F2F0: a ki-charged fighter's hands glow; in a move with limb bytes, up to its active window's end, the
+        // limbs it strikes with instead, which leave trails; Gon's hands always)
+        let bytes = mv.attack.as_ref().map_or(&[][..], |a| &a.header_bytes[..a.header_bytes.len().min(4)]);
+        let mask = match () {
+            _ if !t3 || f.ki == 0 => 0,
+            _ if f.character == Some(17) || bytes.iter().all(|&b| b == 0) => 0x440,
+            _ if f.frame <= mv.active[1] => bytes.iter().filter_map(|&b| objects::LIMB_GLOWS.get(b as usize).filter(|&&s| s != 0)).fold(0, |m, s| m | 1 << s | 1 << 31),
+            _ => 0,
+        };
+        objects.glow_mask.resize(fighters.len(), 0);
+        objects.glow_mask[i] = mask;
+        // (Tekken 3's burns and glows on the fighter: where its joints are this frame)
+        if t3 && (mask != 0 || objects.list.iter().any(|o| matches!(o.kind, objects::Kind::Burn { victim, .. } if victim == i))) {
+            objects.joints.resize(fighters.len(), Vec::new());
+            objects.joints[i] = anims.get(i).and_then(|a| a.volumes(f, gd)).map(|v| v.joints).unwrap_or_default();
+        }
+        let (Some(byte), Some(&body), Some(anim)) = (byte.filter(|_| !f.inactive), bodies.get(i), anims.get(i)) else { continue };
+        let key = (mv.active[0]..=mv.active[1]).contains(&f.frame).then_some((f.current.index, f.frame));
+        if key.is_some() && objects.started[i] != key {
+            let v = anim.volumes(f, gd);
+            let slots = v.as_ref().map_or(body.slots, |v| v.slots);
+            objects.start(i, byte, f.frame == mv.active[0], &slots, v.and_then(|v| v.head));
+        }
+        objects.started[i] = key;
+        striking[i] = (f.frame >= mv.active[0]).then_some(byte);
+    }
+    // (Tekken Tag: the runner after the fight frame moves the tasks and registers their segments, 0x346608)
+    if !t3 {
+        objects.registered = Some(objects.list.iter().filter(|o| o.strikes).map(|o| (o.owner, o.prev, o.pos)).collect());
+    }
+    if run {
+        objects.step(&striking, struck, t3);
+    } else {
+        objects.pending = Some((striking, struck.to_vec()));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tekken_tags_root_is_scaled_and_cut_as_the_ps2s() {
+        // Paul's walk 74 at frame 8 (heading 32767, distance 350) facing +x: Xiaoyu's scale (98 %%) takes it to 342
+        // (350 x 4014 / 4096 = 342.99, cut), as PCSX2's +0x51C; at 4096 the whole 350, and Tekken 3's floats keep it
+        let h = f64::from(32767u16) * std::f64::consts::TAU / 65536.0;
+        let r = Vec3::new((h.sin() * 350.0) as f32, 1039.0, (-h.cos() * 350.0) as f32);
+        let yaw = FRAC_PI_2;
+        assert_eq!(root_offset(r, yaw, Some(4014)), Vec3::new(342.0, 0.0, 0.0));
+        assert_eq!(root_offset(r, yaw, Some(4096)), Vec3::new(350.0, 0.0, 0.0));
+        assert!((root_offset(r, yaw, None) - Vec3::new(350.0, 0.0, 0.0)).length() < 0.1);
+    }
+
+    #[test]
+    fn tekken_tags_eased_turns_are_squared_up() {
+        // halfway between no turn and a quarter turn about y: the columns back to unit length and square
+        let half = [2048, 0, 2048, 0, 4096, 0, -2048, 0, 2048];
+        assert_eq!(orthonormal(half), [2896, 0, 2896, 0, 4096, 0, -2896, 0, 2896]);
+        assert_eq!(orthonormal([4096, 0, 0, 0, 4096, 0, 0, 0, 4096]), [4096, 0, 0, 0, 4096, 0, 0, 0, 4096]);
+        assert_eq!((tag_isqrt(0), tag_isqrt(1), tag_isqrt(16_777_216), tag_isqrt(99)), (0, 1, 4096, 9));
+    }
+
+    /// 0x366108's quadrants, and a level spring (Roger's weights) sagging under gravity (y down) from its rest.
+    #[test]
+    fn a_spring_sags_from_its_rest() {
+        assert_eq!([(100, 0), (0, 100), (-100, 0), (0, -100), (100, 100), (-100, -50)].map(|(x, y)| tag_atan12(x, y)), [0, 0x400, -0x800, -0x400, 0x200, -0x6D2]);
+        let s = Spring { slot: 18, rest: [0; 3], len: 128, lag: 128, down: 24 };
+        let up: Turn = [[4096, 0, 0], [0, 4096, 0], [0, 0, 4096]];
+        let (first, tip) = s.step(&up, [0, -500, 0], None);
+        assert_eq!((first, tip), (up, [128, -500, 0]));
+        let (next, tip) = s.step(&up, [0, -500, 0], Some(tip));
+        assert!(next != up && tip[1] > -500 && tip[0] > 120, "{next:?} {tip:?}");
+    }
+
+    /// Devil's sweep (move 6728) as PCSX2's block 0x8A7AD0 has it: 140 back and 160 over the head, 800 a frame up to
+    /// 6400, then from its 10th frame leaning at most 1023 along the facing turned 0x200 a frame.
+    #[test]
+    fn devils_sweep_rises_then_sways() {
+        let head = Vec3::new(0.0, 1900.0, 0.0);
+        let (start, end) = laser_sweep(head, 0.0, 0);
+        // (sines of 4095 x 8: 140 is 139 along)
+        assert_eq!((start, end), (head + Vec3::new(0.0, 160.0, -139.0), start));
+        let up: Vec<f32> = (1..=10).map(|k| (laser_sweep(head, 0.0, k).1 - start).y).collect();
+        assert_eq!(up, [800.0, 1600.0, 2400.0, 3200.0, 4000.0, 4800.0, 5600.0, 6400.0, 6400.0, 6400.0]);
+        assert_eq!(laser_sweep(head, 0.0, 9).1.x, start.x);
+        for k in 10..120 {
+            let d = laser_sweep(head, 0.0, k).1 - start;
+            assert!(d.x.abs() < 1024.0 && d.z.abs() < 1024.0 && d.y == 6400.0, "{k} {d}");
+        }
+    }
+
+    #[test]
+    fn tekken_tags_atan_takes_its_table() {
+        // the axes (straight back is 0x7FFF, as 0x358064 has it), 45°, and the table's steps of 16: table entry 3 is 1
+        assert_eq!([(0, 100), (100, 0), (0, -100), (-100, 0), (50, 50)].map(|(x, z)| tag_atan(x, z)), [0, 0x4000, 0x7FFF, 0xBFFF, 0x2000]);
+        assert_eq!(tag_atan(12, 4096), 16);
+        assert_eq!(tag_atan(-12, 4096), 0xFFEF);
+    }
+
+    #[test]
+    fn tekken_3s_atan_takes_its_own_table() {
+        // the axes as Tekken Tag's; its table entry 3 is 2 (0x800210C8's byte 1 plus 3 / 2)
+        assert_eq!([(0, 100), (100, 0), (0, -100), (-100, 0), (50, 50)].map(|(x, z)| t3_atan(x, z)), [0, 0x4000, 0x7FFF, 0xBFFF, 0x2000]);
+        assert_eq!(t3_atan(12, 4096), 32);
+        assert_eq!(t3_atan(-12, 4096), 0xFFDF);
+    }
 }

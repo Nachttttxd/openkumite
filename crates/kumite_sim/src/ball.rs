@@ -6,7 +6,9 @@
 //!
 //! 2 ON 2 (OpenKumite's own): the four of [`Fight`]'s co-op melee on the court, the players' side actors 0 and 3,
 //! the other 1 and 2 ([`side_of`]). Each side keeps its one gauge; whoever hits the ball aims it at the foe it
-//! faces; a point costs the side's nearest standing player. With two (actors 0, 1) everything is as the original.
+//! faces; a point costs both of the side still standing, and only the ball deals damage (as in 1 ON 1); one at no
+//! health is out of the round (nobody's target, the ball passes it); the round is lost when both of a side are out.
+//! With two (actors 0, 1) everything is as the original.
 
 use crate::detmath::DetMath;
 use crate::{posture, segment_hits, BallPush, Fight, GameData, Sphere, ONE};
@@ -108,6 +110,10 @@ pub struct Ball {
     just_hit: bool,
     /// Body-test segments: (previous, current) of position + offset.
     segs: [[[i32; 3]; 2]; 4],
+    /// Last step's strike segments of each actor on the court (what the ball meets this step).
+    strikes: Vec<(usize, Vec<(Vec3, Vec3)>)>,
+    /// The court's actors' roots after the last two steps, the newest first (the fighters' distance P1+0xF8 lags).
+    past: [Vec<(usize, Vec3)>; 2],
     pub owner: usize,
     pub receiver: usize,
     smash_target: usize,
@@ -154,6 +160,8 @@ impl Ball {
             cooldown: 0,
             just_hit: false,
             segs: [[[0; 3]; 2]; 4],
+            strikes: Vec::new(),
+            past: Default::default(),
             owner: server,
             receiver: 1 - server,
             smash_target: 1 - server,
@@ -315,7 +323,7 @@ impl Fight {
             let zc = (self.pos_of(0)[2] + self.pos_of(1)[2]) / 2;
             (zc - 0x80, zc + 0x80)
         };
-        let ry = self.actor(receiver).map_or(0, |f| -(f.root().y as i32));
+        let ry = self.actor(receiver).map_or(0, |f| -((f.root().y + f.anim_root_y).round() as i32));
         CourtView { band, receiver: self.pos_of(receiver), receiver_y: ry }
     }
 
@@ -335,8 +343,10 @@ impl Fight {
         for i in self.ball_actors() {
             let Some(f) = self.actor_mut(i) else { continue };
             let (lo, hi) = if side_of(i) == 0 { (-FIGHTER_X, 0.0) } else { (0.0, FIGHTER_X) };
-            f.position.x = f.position.x.clamp(lo, hi);
-            f.position.z = f.position.z.clamp(-court_z, court_z);
+            // the root (P+0xF68) is kept in, by moving the fighter (Tekken Tag's moves carry the root off its place)
+            let r = f.root();
+            f.position.x += r.x.clamp(lo, hi) - r.x;
+            f.position.z += r.z.clamp(-court_z, court_z) - r.z;
         }
     }
 
@@ -354,6 +364,26 @@ impl Fight {
         }
         self.ball_machine(gd, bodies, &mut b);
         b.visual_state();
+        // the strike's segments the ball meets next step (the PS1 strikes the ball a step after the move's active
+        // frame: P+0x1AC read in the next step's hook, seen in PCSX-Redux): Tekken 3's paths, or Tekken Tag's bone
+        // pairs of the pose (the Tekken 3 slice's Ball)
+        // shortcut: the hit pass has made this pose the last, so a pair from the end bone's last place is its point
+        // now; keep the last pose for the ball too if Tekken Tag's fast strikes pass through it
+        // (a move that starts an effect object, Gon's fire and gas, strikes with the object's: 0x80047D98 reads
+        // 0x8006E51C's segments when the descriptor's byte 0 is 0x18 or more)
+        b.strikes = self
+            .ball_actors()
+            .into_iter()
+            .filter_map(|i| {
+                let f = self.actor(i)?;
+                let mut s = f.attack_segments(gd);
+                s.extend(bodies.get(i).map_or_else(Vec::new, |v| f.pair_segments(gd, &v.bones)));
+                s.extend(self.objects.strikes(i));
+                Some((i, s))
+            })
+            .collect();
+        let roots = self.ball_actors().into_iter().filter_map(|i| Some((i, self.actor(i)?.root()))).collect();
+        b.past = [roots, std::mem::take(&mut b.past[0])];
         self.ball = Some(b);
         self.ball_rules = rules;
     }
@@ -456,16 +486,25 @@ impl Fight {
                     } else {
                         let side = usize::from(b.pos[0] >= 0);
                         b.charge[side] = 0;
-                        let v = self.point_loser(side, b.pos);
-                        if let Some(f) = self.actor_mut(v) {
-                            f.health = (f.health - 30 * ONE).max(0);
-                        }
                         (b.state, b.timer) = (7, 5);
                         b.events.push(BallEvent::Impact);
-                        if self.link.is_none() {
-                            // the forced hit reaction, from the ball's spot, with the last hitter's move
+                        for v in self.point_losers(side) {
+                            if let Some(f) = self.actor_mut(v) {
+                                f.health = (f.health - 30 * ONE).max(0);
+                            }
+                            if self.link.is_some() {
+                                continue;
+                            }
+                            // the forced hit, from the ball's spot, with the last hitter as the attacker
                             let attacker = b.p3.unwrap_or(self.ball_target(v));
-                            self.ball_strike(gd, v, attacker, 0, to_sim(b.pos), false);
+                            // a juggle hit: the air table's reaction and its pop, whatever the loser plays (on the PS1 Gon
+                            // standing took alias 0xD56 through 0x8002F074, read in PCSX-Redux); 2 ON 2's partners alike
+                            if let Some(quadrant) = self.actor(v).map(|fv| crate::direction_quadrant(fv.yaw, fv.root(), to_sim(b.pos))) {
+                                self.juggle_hit(gd, crate::AirHit { victim: v, attacker, damage: 0, quadrant, strike_down: 0.0, angle: 0 });
+                            }
+                            if let Some(f) = self.actor_mut(v) {
+                                (f.hit_flash, f.struck, f.struck_in_move) = (8, true, true);
+                            }
                         }
                     }
                     b.move_on(&self.court_view(b.receiver), self.frame);
@@ -500,26 +539,23 @@ impl Fight {
         b.move_on(&self.court_view(b.receiver), self.frame);
     }
 
-    /// Who a point on `side` costs: its fighter, or (2 ON 2) the one of its two standing nearest the ball.
-    fn point_loser(&self, side: usize, at: [i32; 3]) -> usize {
+    /// Who a point on `side` costs: its fighter, or (2 ON 2) both of its two still standing.
+    fn point_losers(&self, side: usize) -> Vec<usize> {
         let members: Vec<usize> = self.ball_actors().into_iter().filter(|&i| side_of(i) == side).collect();
         let standing: Vec<usize> = members.iter().copied().filter(|&i| self.actor(i).is_some_and(|f| f.health > 0)).collect();
-        let pool = if standing.is_empty() { &members } else { &standing };
-        let d = |i: usize| {
-            let p = self.pos_of(i);
-            let (dx, dz) = ((p[0] - at[0]) as i64, (p[2] - at[2]) as i64);
-            dx * dx + dz * dz
-        };
-        pool.iter().copied().min_by_key(|&i| d(i)).unwrap_or(side)
+        if standing.is_empty() {
+            members
+        } else {
+            standing
+        }
     }
 
     /// The fighters' attack segments against the ball (0x80047D98): returns whether one hit it.
     fn ball_attacked(&mut self, gd: &GameData, b: &mut Ball) -> bool {
         let centre = to_sim(b.pos);
         let sphere = Sphere { centre, radius: RADIUS, zone: 0 };
-        // who hit it this frame, the players' side first (with two: P1 before P2)
-        let hitters: Vec<(usize, Vec3)> =
-            self.ball_actors().into_iter().filter_map(|i| self.actor(i)?.attack_segments(gd).into_iter().find(|(p, q)| segment_hits(*p, *q, &sphere)).map(|(p, q)| (i, q - p))).collect();
+        // who hit it with last step's strikes, the players' side first (with two: P1 before P2)
+        let hitters: Vec<(usize, Vec3)> = b.strikes.iter().filter_map(|(i, s)| s.iter().find(|(p, q)| segment_hits(*p, *q, &sphere)).map(|(p, q)| (*i, *q - *p))).collect();
         let Some(&(h, d)) = hitters.first() else { return false };
         let both = hitters.iter().any(|&(i, _)| side_of(i) != side_of(h));
         let o = self.ball_target(h);
@@ -532,19 +568,22 @@ impl Fight {
         let airborne = f.posture(gd) & posture::AIRBORNE != 0 || f.air.is_some() || f.airborne_flag(gd);
         let (moveset, alias) = (f.moveset.moveset_id, f.alias);
         let (spd, lob, g) = (b.kind.speed_unit, b.kind.lob_unit, b.kind.gravity);
+        log::info!("P{} hits the ball with {} (damage {dmg}, mask {mask:#x})", h + 1, mv.anim);
         (b.owner, b.receiver, b.homing) = (h, o, false);
         b.p3 = Some(h);
         if let Some(fh) = self.actor_mut(h) {
             fh.connected = true;
             fh.landed = Some(true);
+            fh.ball_hit_target();
         }
         b.cooldown = 5;
-        let (p, q) = (self.pos_of(o), b.pos);
+        // (aimed at the receiver's root two steps back: Dr. B's hit flew at Gon's place then, read in PCSX-Redux)
+        let (p, q) = (self.past_root(b, o).map_or_else(|| self.pos_of(o), |r| [r.x.round() as i32, (-r.y).round() as i32, (-r.z).round() as i32]), b.pos);
         b.heading = atan2_12(p[0] - q[0], p[2] - q[2]);
         b.squash_axis = [0, atan2_12(d.x as i32, -d.z as i32), atan2_12(d.x as i32, -d.y as i32)];
         b.just_hit = true;
         b.squash = dmg * 8 + 0x140;
-        let dist = self.ball_distance(h, o);
+        let dist = self.ball_distance(b, h, o);
         let ox = q[0].abs();
         let target_z = p[2];
         if both {
@@ -615,10 +654,15 @@ impl Fight {
     }
 
     /// The distance between the fighters (P1+0xF8): with four, between the hitter and its foe.
-    fn ball_distance(&self, a: usize, c: usize) -> i32 {
-        let (Some(a), Some(c)) = (self.actor(a), self.actor(c)) else { return 0 };
-        let (a, c) = (a.root(), c.root());
+    /// It is of the roots two steps back (the PS1's ball speeds off a bump follow them so, read in PCSX-Redux).
+    fn ball_distance(&self, b: &Ball, a: usize, c: usize) -> i32 {
+        let (Some(a), Some(c)) = (self.past_root(b, a), self.past_root(b, c)) else { return 0 };
         glam::Vec2::new(a.x - c.x, a.z - c.z).length() as i32
+    }
+
+    /// Actor `i`'s root two steps back (what the ball's speeds and aims take, P1+0xF8's copy).
+    fn past_root(&self, b: &Ball, i: usize) -> Option<Vec3> {
+        b.past[1].iter().find(|r| r.0 == i).map(|r| r.1).or_else(|| self.actor(i).map(crate::Fighter::root))
     }
 
     /// The ball's segments against the fighters' hurt spheres (0x80047F14).
@@ -626,6 +670,14 @@ impl Fight {
         let mut hit = None;
         for v in self.ball_actors() {
             let Some(body) = bodies.get(v) else { continue };
+            // a body striking this step (+0xE3 set) does not bump it (the PS1's kick met it a step later, no bump between)
+            if self.actor(v).is_some_and(|f| !f.attack_segments(gd).is_empty()) {
+                continue;
+            }
+            // 2 ON 2: one out of the round is not hit
+            if self.state == crate::RoundState::Fighting && self.ball_doubles() && self.actor(v).is_some_and(|f| f.health <= 0) {
+                continue;
+            }
             // after the K.O. only the loser can be hit
             if self.state != crate::RoundState::Fighting {
                 if let crate::RoundState::Ko { winner } = self.state {
@@ -657,7 +709,7 @@ impl Fight {
         }
         let (p, q) = (self.pos_of(o), b.pos);
         b.heading = atan2_12(p[0] - q[0], p[2] - q[2]);
-        let dist = self.ball_distance(v, o);
+        let dist = self.ball_distance(b, v, o);
         let t = (dist >> 7) + 12;
         b.vel[1] = ((-g * t) >> 1) - (q[1] + 0x1000);
         b.g = g;
@@ -722,7 +774,7 @@ impl Fight {
         let away = -glam::Vec2::new(to_ball.x, to_ball.z).normalize_or_zero();
         let turn = angle as f32 * std::f32::consts::TAU / 65536.0;
         let direction = glam::Vec2::from_angle(turn).rotate(away);
-        fv.pushback = gd.reactions.pushback_curves.entries.iter().find(|c| c.index as i32 == curve).map(|c| crate::Pushback { curve: c.clone(), frame: 0, direction });
+        fv.pushback = gd.reactions.pushback_curves.entries.iter().find(|c| c.index as i32 == curve).map(|c| crate::Pushback { curve: c.clone(), frame: 0, direction, tag: None });
         fv.struck = true;
         fv.struck_in_move = true;
         log::info!("P{} {} the ball ({damage}, reaction of {}) -> health {}", v + 1, if blocked { "blocks" } else { "is hit by" }, mv.anim, fv.health / ONE);
@@ -786,7 +838,7 @@ impl Ball {
             if self.speed > 0x1000 {
                 let d = isqrt(dx as i64 * dx as i64 + dz as i64 * dz as i64) as i32;
                 let t = (d / (self.speed >> 8)).max(1);
-                // the receiver's bone 1 height (y down)
+                // the receiver's root height (P+0xF6C, y down: the clip's root height in it)
                 let ry = court.receiver_y;
                 let e = (self.pos[1] + ((self.vel[1] + t * self.g) >> 8) - ry) << 8;
                 let c = (self.vel[1] - e) / t;

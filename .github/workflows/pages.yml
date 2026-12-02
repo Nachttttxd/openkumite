@@ -1,25 +1,23 @@
-# The browser version on GitHub Pages (https://openkumite.github.io/openkumite/), from main. Built with
-# --no-server-assets: the site holds no game data; each player drops the folder kumite_converter wrote onto the page,
-# and their browser keeps it (OPFS, the same pack kumite_converter's own page on this site writes).
+# The browser version on GitHub Pages (https://openkumite.github.io/openkumite/) and on Cloudflare (Workers static
+# assets: packaging/cloudflare/play.jsonc, https://play.openkumiteengine.dev; its secrets in the "cloudflare"
+# environment), from a release only: release.yml
+# calls this after it publishes a release (vX.Y.Z; not a pre-release), so the site is always a released version. Run
+# by hand (Actions, pages, Run workflow), it deploys only from a version tag ("Use workflow from": the tag), to put a
+# release on the site again; the github-pages environment takes deployments from v* tags alone. Built with
+# --no-server-assets: the site holds no game data; each player converts their own copies on the page, and their
+# browser keeps the result (OPFS).
 name: pages
 
 on:
-  push:
-    branches: [main]
-    # (the site has no Markdown in it: a docs-only change leaves it as it is)
-    paths-ignore: ["**.md", "**/LICENSE*", "LICENSE*"]
+  workflow_call:
   workflow_dispatch:
 
 permissions:
   contents: read
 
-# (one deployment at a time; a newer push waits for the running one)
-concurrency:
-  group: pages
-  cancel-in-progress: false
-
 jobs:
   build:
+    if: github.ref_type == 'tag'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -36,15 +34,23 @@ jobs:
           # (Pages compresses on its own: no .gz / .br copies)
           mkdir -p site/pkg site/fonts
           cp web/fonts/* site/fonts/
-          cp web/index.html web/store_worker.js web/sw.js web/manifest.webmanifest web/preload.json site/
+          cp web/index.html web/store_worker.js web/convert_worker.js web/sw.js web/manifest.webmanifest web/preload.json site/
           find web/pkg -maxdepth 1 -type f ! -name '*.gz' ! -name '*.br' -exec cp {} site/pkg/ \;
       - uses: actions/configure-pages@v6
       - uses: actions/upload-pages-artifact@v5
         with:
           path: site
+      - uses: actions/upload-artifact@v7
+        with:
+          name: site
+          path: site
 
   deploy:
     needs: build
+    # (one deployment at a time; a newer one waits for the running one)
+    concurrency:
+      group: pages
+      cancel-in-progress: false
     permissions:
       pages: write
       id-token: write
@@ -55,3 +61,28 @@ jobs:
     steps:
       - id: deployment
         uses: actions/deploy-pages@v5
+
+  # the same site on Cloudflare
+  cloudflare:
+    needs: build
+    concurrency:
+      group: cloudflare-play
+      cancel-in-progress: false
+    environment:
+      name: cloudflare
+      url: https://play.openkumiteengine.dev
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: site
+          path: site
+      - name: Deploy
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          npx --yes wrangler@4.163.0 deploy -c packaging/cloudflare/play.jsonc --message "$TAG"
+          echo "### $TAG on https://play.openkumiteengine.dev" >> "$GITHUB_STEP_SUMMARY"

@@ -3,18 +3,41 @@
 //! WAV each VAB program/key plays). Playback is the app's job; this decides *what* plays, so it is testable.
 
 use crate::bout::Bout;
+use crate::Game;
 use anyhow::{Context, Result};
 use kumite_assets::Assets;
 use kumite_sim::Current;
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
-/// One sound to start: a WAV file and a volume (0..1).
+/// One sound to start: a WAV file, a volume (0..1) and the speed it plays at (1: its own rate).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Sound {
     pub file: PathBuf,
     pub volume: f32,
+    pub speed: f32,
+    /// Tekken 3: the SPU voice it plays on (SePlay 0x800753BC: code bits 13-10, voices 6 on player 2's one up), keyed
+    /// off before; with no file it only keys it off (0x800755A4, 0x8004B770).
+    pub voice: Option<u8>,
+    /// A looping sample's loop point (seconds, audio/index.json `loop`): it plays on until its voice is keyed off.
+    pub loop_at: Option<f64>,
+}
+
+impl Sound {
+    /// Voice `v` keyed off.
+    fn off(v: u8) -> Self {
+        Sound { file: PathBuf::new(), volume: 0.0, speed: 1.0, voice: Some(v), loop_at: None }
+    }
+
+    /// On player `p`'s voices (SePlay adds player 2's 1 to voices 6 on).
+    fn of_player(mut self, p: usize) -> Self {
+        if let Some(v) = self.voice.as_mut().filter(|v| **v >= 6) {
+            *v += u8::from(p > 0);
+        }
+        self
+    }
 }
 
 struct Sample {
@@ -23,9 +46,46 @@ struct Sample {
     /// The tone's index in its program (what SePlay's code names, SsUtKeyOnV 0x800885D8), when the bank has them.
     tone: Option<u32>,
     file: PathBuf,
+    seconds: f64,
+    loop_at: Option<f64>,
 }
 
+/// A music track as its game's sound driver plays it: the file, whether it loops, where it starts and where a loop
+/// goes back to (seconds), its level (1: the file's own).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Track {
+    pub file: PathBuf,
+    pub looped: bool,
+    pub start: f64,
+    pub loop_at: f64,
+    pub gain: f32,
+}
+
+impl Track {
+    /// A file from its start, at its own level.
+    pub fn plain(file: &Path, looped: bool) -> Self {
+        Self { file: file.to_path_buf(), looped, start: 0.0, loop_at: 0.0, gain: 1.0 }
+    }
+
+    /// A music.json column: Tekken Tag's start, loop point and its BGM entry's volume (`raw[2]`, 0x50CD00's u16:
+    /// measured in PCSX2, the PS2 plays a track at volume / 16384 x 0.85 of full scale, which `TTT_MUSIC_LEVEL` makes
+    /// of OpenKumite's music volume).
+    fn of(dir: &Path, col: &serde_json::Value) -> Self {
+        let num = |k: &str| col[k].as_f64().unwrap_or(0.0);
+        let gain = col["raw"][2].as_f64().map_or(1.0, |v| (v / 16384.0) as f32 * TTT_MUSIC_LEVEL);
+        Self { file: dir.join(col["file"].as_str().unwrap_or_default()), looped: col["loop"].as_bool().unwrap_or(false), start: num("start_seconds"), loop_at: num("loop_seconds"), gain }
+    }
+}
+
+/// Tekken Tag's music level: the PS2's 0.85 (a track's volume 16384) over OpenKumite's music volume (0.55).
+const TTT_MUSIC_LEVEL: f32 = 0.85 / 0.55;
+
+#[derive(Default)]
 pub struct SoundData {
+    /// Tekken Tag's tables (sound.json's dialect "ttt"): its sounds are played by [`Tag`], none of the others.
+    tag: Option<Tag>,
+    /// Tekken Tag: the fight's BGM id by arena (music.json `by_arena`, 0x4FB9C0).
+    arena_bgm: Vec<usize>,
     /// Move sound-list index -> SePlay code (0x80097050).
     codes: Vec<u16>,
     /// Character voice rows: counts per category and codes.
@@ -62,9 +122,9 @@ pub struct SoundData {
     /// Bank key ("sys", "ann", "m071", ...) -> samples with the tones that play them.
     banks: HashMap<String, Vec<Sample>>,
     /// Music by BGM id (column 0, the arranged tracks) and the characters each belongs to.
-    pub music: Vec<(PathBuf, bool, Vec<String>)>,
+    pub music: Vec<(Track, Vec<String>)>,
     /// The same BGM ids' column 1 (the arcade originals), as the Theater's music player plays them.
-    pub music_arcade: Vec<(PathBuf, bool)>,
+    pub music_arcade: Vec<Track>,
     /// Announcer calls: sound-table indices traced in the round code (sound.json `announcer`).
     announcer: serde_json::Value,
     /// The SePlay volumes (0x800278FC, sound.json `volumes`).
@@ -135,6 +195,10 @@ pub struct SoundState {
     pub script: Vec<Option<(usize, u32)>>,
     /// rand() for the light arm impacts' pick (0x8007A318).
     pub seed: u32,
+    /// Tekken Tag: the arena (its floor's steps and landing) and each fighter's footstep pair's second step to come
+    /// (frames).
+    pub arena: usize,
+    pub footstep: Vec<Option<u32>>,
     /// Each fighter's voice lock (the original's 0x800971E8, the extra fighters' 0x800A1AF4): frames left before a
     /// voice may play again.
     pub voice_lock: Vec<u32>,
@@ -143,6 +207,40 @@ pub struct SoundState {
     /// A wooden copying character (0x800954A8: picked with down held as the fight loads): its blocks and the hits on it
     /// sound as wood.
     pub wooden: Vec<bool>,
+}
+
+/// The fighters' sound player as the fight step runs it ([`Game::sound`]): Tekken 3's draws from the fight's one
+/// rand() in the PS1's order (after the objects, 0x8002B4C4), so what it picks is the simulation's; the app plays
+/// `heard`.
+#[derive(Clone)]
+pub struct FightSound {
+    pub data: Arc<SoundData>,
+    pub state: SoundState,
+    /// The two fighters' sound banks ("m071") and voice rows (+0x1A); a co-op partner's (actor 3: Force's, Ball 2 ON
+    /// 2's), actor 2's own (Ball 2 ON 2), Force's 3P and 4P's: their banks and voice rows.
+    pub banks: [String; 2],
+    pub voices: [usize; 2],
+    pub partner: Option<(String, usize)>,
+    pub extra: Option<(String, usize)>,
+    pub more: [Option<(String, usize)>; 2],
+    /// The sounds the last step started.
+    pub heard: Vec<Sound>,
+}
+
+impl FightSound {
+    pub fn new(data: Arc<SoundData>, banks: [String; 2], voices: [usize; 2], state: SoundState) -> Self {
+        Self { data, state, banks, voices, partner: None, extra: None, more: Default::default(), heard: Vec::new() }
+    }
+
+    /// The sounds of the step `game` just made.
+    pub(crate) fn step(&mut self, game: &Game) {
+        let banks = [self.banks[0].as_str(), self.banks[1].as_str()];
+        fn pair(v: &Option<(String, usize)>) -> Option<(&str, usize)> {
+            v.as_ref().map(|(b, c)| (b.as_str(), *c))
+        }
+        let more = self.more.each_ref().map(pair);
+        self.heard = self.data.step_game(game, &mut self.state, banks, self.voices, pair(&self.partner), pair(&self.extra), &more);
+    }
 }
 
 /// The attacker's damage the impacts and voices weigh (+0x5E, set as the move starts, 0x8002F648): the move's,
@@ -171,6 +269,22 @@ impl SoundData {
         let sound = read(assets.root.join("gamedata/sound.json"))?;
         let audio = read(assets.root.join("audio/index.json"))?;
         let music_json = read(assets.root.join("gamedata/music.json"))?;
+        let music_dir = assets.root.join("audio/music");
+        let music = music_json["bgm"]
+            .as_array()
+            .context("music.json: bgm")?
+            .iter()
+            .map(|b| {
+                let names = b["characters"].as_array().into_iter().flatten().filter_map(|n| n.as_str()).map(str::to_string).collect();
+                (Track::of(&music_dir, &b["columns"][0]), names)
+            })
+            .collect();
+        let music_arcade = music_json["bgm"].as_array().into_iter().flatten().map(|b| Track::of(&music_dir, &b["columns"][1])).collect();
+        if sound["dialect"] == "ttt" {
+            let arena_bgm = music_json["by_arena"]["bgm"].as_array().into_iter().flatten().filter_map(|v| v.as_u64()).map(|v| v as usize).collect();
+            let tag = Tag::load(&sound, &audio, assets.root.join("audio/sfx"))?;
+            return Ok(Self { tag: Some(tag), arena_bgm, music, music_arcade, announcer: sound["announcer"].clone(), ..Default::default() });
+        }
         let codes: Vec<u16> = sound["sfx_table"]["codes"].as_array().context("sound.json: sfx_table")?.iter().map(|v| v.as_u64().unwrap_or(0) as u16).collect();
         let voices = sound["voice_rows"]["rows"]
             .as_array()
@@ -208,30 +322,11 @@ impl SoundData {
                 for t in s["tones"].as_array().into_iter().flatten() {
                     let v = |k: usize| t[k].as_u64().unwrap_or(0) as u32;
                     let tone = t.get(3).and_then(|x| x.as_u64()).map(|x| x as u32);
-                    banks.entry(key.clone()).or_default().push(Sample { program: v(0), keys: (v(1), v(2)), tone, file: sfx_dir.join(file) });
+                    let seconds = s["seconds"].as_f64().unwrap_or(0.0);
+                    banks.entry(key.clone()).or_default().push(Sample { program: v(0), keys: (v(1), v(2)), tone, file: sfx_dir.join(file), seconds, loop_at: s["loop"].as_f64() });
                 }
             }
         }
-        let music_dir = assets.root.join("audio/music");
-        let music = music_json["bgm"]
-            .as_array()
-            .context("music.json: bgm")?
-            .iter()
-            .map(|b| {
-                let col = &b["columns"][0];
-                let names = b["characters"].as_array().into_iter().flatten().filter_map(|n| n.as_str()).map(str::to_string).collect();
-                (music_dir.join(col["file"].as_str().unwrap_or_default()), col["loop"].as_bool().unwrap_or(false), names)
-            })
-            .collect();
-        let music_arcade = music_json["bgm"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .map(|b| {
-                let col = &b["columns"][1];
-                (music_dir.join(col["file"].as_str().unwrap_or_default()), col["loop"].as_bool().unwrap_or(false))
-            })
-            .collect();
         let scripts =
             sound["scripts"]["entries"].as_array().into_iter().flatten().map(|s| s.as_array().into_iter().flatten().map(|e| [0, 1, 2].map(|k| e[k].as_u64().unwrap_or(0) as u32)).collect()).collect();
         let system_start = sound["voice_rows"]["rows"].as_array().into_iter().flatten().map(|r| r["system_start"].as_u64().map(|s| s as usize)).collect();
@@ -268,6 +363,7 @@ impl SoundData {
             volumes,
             impacts,
             moves,
+            ..Default::default()
         })
     }
 
@@ -280,6 +376,10 @@ impl SoundData {
     /// character's own bank (`own` = "m071" etc.); the program's tone of that index (SsUtKeyOnV), or in a bank without
     /// the indices (the extra fighters' ones) the tone whose key range holds tone + 60.
     pub fn file(&self, code: u16, own: &str) -> Option<&Path> {
+        self.sample(code, own).map(|s| s.file.as_path())
+    }
+
+    fn sample(&self, code: u16, own: &str) -> Option<&Sample> {
         let bank = match code >> 14 {
             1 => "sys",
             2 => "ann",
@@ -289,10 +389,10 @@ impl SoundData {
         let (program, tone) = (((code >> 4) & 3) as u32, (code & 0xF) as u32);
         let samples = self.banks.get(bank)?;
         if let Some(s) = samples.iter().find(|s| s.program == program && s.tone == Some(tone)) {
-            return Some(s.file.as_path());
+            return Some(s);
         }
         let note = tone + 60;
-        samples.iter().find(|s| s.program == program && s.tone.is_none() && s.keys.0 <= note && note <= s.keys.1).map(|s| s.file.as_path())
+        samples.iter().find(|s| s.program == program && s.tone.is_none() && s.keys.0 <= note && note <= s.keys.1)
     }
 
     /// The SePlay volume (bits 9-6) through the game's table 0x800278FC (out of 127; full without it).
@@ -300,8 +400,12 @@ impl SoundData {
         self.volumes.get(((code >> 6) & 0xF) as usize).map_or(1.0, |&v| v as f32 / 127.0)
     }
 
-    /// A system sound (menus: bank 1) by its SePlay code.
+    /// A system sound (menus: bank 1) by its SePlay code; Tekken Tag: by its sound id (the Tekken 3 slice's Force
+    /// sounds are a group of their own).
     pub fn system(&self, code: u16) -> Option<Sound> {
+        if let Some(t) = &self.tag {
+            return t.sound(code, 0, 0, false);
+        }
         self.sound(code, "")
     }
 
@@ -334,11 +438,15 @@ impl SoundData {
         if (2..=5).contains(&kind) {
             return self.voice(character, own, kind - 2, index);
         }
+        // (type 0 keys its table sound's voice off, 0x800755A4: a looping one stops)
+        if kind == 0 {
+            return self.codes.get(index).filter(|&&c| c & 0xC000 != 0).map(|&c| Sound::off(((c >> 10) & 0xF) as u8));
+        }
         self.table_for(index, own, character)
     }
 
     fn sound(&self, code: u16, own: &str) -> Option<Sound> {
-        self.file(code, own).map(|f| Sound { file: f.to_path_buf(), volume: self.volume(code) })
+        self.sample(code, own).map(|s| Sound { file: s.file.clone(), volume: self.volume(code), speed: 1.0, voice: Some(((code >> 10) & 0xF) as u8), loop_at: s.loop_at })
     }
 
     fn index(&self, path: &[&str]) -> Option<u16> {
@@ -358,7 +466,8 @@ impl SoundData {
         use crate::bout::Announcement as A;
         let index = match a {
             A::Round(_) => self.index(&["round"]),
-            A::RoundNumber(n) => self.announcer["round_numbers"]["by_round"].get(n as usize).and_then(|v| v.as_u64()).map(|i| i as u16),
+            // (Tekken Tag's table starts at round 1)
+            A::RoundNumber(n) => (n as usize).checked_sub(usize::from(self.tag.is_some())).and_then(|k| self.announcer["round_numbers"]["by_round"].get(k)).and_then(|v| v.as_u64()).map(|i| i as u16),
             A::FinalRound => self.index(&["final_round"]),
             A::Fight => self.index(&["fight"]),
             A::TimeUp => self.index(&["result", "time_up"]),
@@ -369,7 +478,23 @@ impl SoundData {
             A::Wins(i) => self.index(&["match", if humans[i] { "you_win" } else { "you_lose" }]),
             A::Draw => self.index(&["match", "draw"]),
         }?;
+        // Tekken Tag: sound entries (1 << 12 | id) the round code plays (0x36EC50, 0x36EEE0)
+        if let Some(t) = &self.tag {
+            return t.sound(index, 0, 0, false).map(|s| Sound { volume: s.volume * TTT_ANNOUNCER_LEVEL, ..s });
+        }
         self.table(index)
+    }
+
+    /// The match winner's own call (0x800757A8): code 0xC640 of its bank, 0xC64B for voice row 21 (True Ogre).
+    pub fn winner_voice(&self, own: &str, row: usize) -> Option<Sound> {
+        self.sound_of(if row == 21 { 0xC64B } else { 0xC640 }, own, row)
+    }
+
+    /// WINS after the winner's own call: 0x800757A8's caller starts task 0x8006F1D4, which plays 0x86DA once the
+    /// name's voice has ended (0x80074494 polls 0x8008D658); the steps after the name (PS1: Xiaoyu 73, Jin 72, Gon 48).
+    pub fn wins_after(&self, name: &Sound) -> Option<(u32, Sound)> {
+        let seconds = self.banks.values().flatten().find(|s| s.file == name.file)?.seconds;
+        Some(((seconds * 60.0).ceil() as u32 + 1, self.sound(0x86DA, "")?))
     }
 
     /// The announcer outside the fight.
@@ -382,34 +507,77 @@ impl SoundData {
         self.table(index)
     }
 
-    /// The fight music of a character (BGM ids 7..27 belong to the characters), and whether it loops.
-    pub fn music_for(&self, name: &str) -> Option<(&Path, bool)> {
-        self.music.iter().find(|m| m.2.iter().any(|n| n == name)).map(|m| (m.0.as_path(), m.1))
+    /// The fight music of a character (BGM ids 7..27 belong to the characters).
+    pub fn music_for(&self, name: &str) -> Option<&Track> {
+        self.music.iter().find(|m| m.1.iter().any(|n| n == name)).map(|m| &m.0)
     }
 
-    /// Music by BGM id from column 0 (arranged) or 1 (arcade), and whether it loops.
-    pub fn music_column(&self, id: usize, column: usize) -> Option<(&Path, bool)> {
+    /// Music by BGM id from column 0 (arranged) or 1 (arcade).
+    pub fn music_column(&self, id: usize, column: usize) -> Option<&Track> {
         if column == 1 {
-            return self.music_arcade.get(id).map(|m| (m.0.as_path(), m.1));
+            return self.music_arcade.get(id);
         }
         self.music(id)
     }
 
-    /// Music by BGM id, and whether it loops (the jingles play once).
-    pub fn music(&self, id: usize) -> Option<(&Path, bool)> {
-        self.music.get(id).map(|m| (m.0.as_path(), m.1))
+    /// Tekken Tag: the fight music of arena `stage` (music.json `by_arena`).
+    pub fn arena_music(&self, stage: usize) -> Option<&Track> {
+        self.music(*self.arena_bgm.get(stage)?)
+    }
+
+    /// Music by BGM id (the jingles play once).
+    pub fn music(&self, id: usize) -> Option<&Track> {
+        self.music.get(id).map(|m| &m.0)
+    }
+
+    /// Tekken Tag: a sound entry (`kind << 12 | id`) as Tekken Bowl plays them: kinds 2-5 a voice of the character
+    /// file `model_record`'s voice row, the others sound `id` (with its bank), on arena `arena`.
+    pub fn tag_entry(&self, code: u16, model_record: usize, arena: usize) -> Option<Sound> {
+        let t = self.tag.as_ref()?;
+        let (bank, row) = t.voice_banks.iter().find(|v| v.model_record == model_record).map_or((0, usize::MAX), |v| (v.bank, v.voice_row));
+        let (kind, id) = (usize::from(code >> 12), code & 0xFFF);
+        let id = if (2..=5).contains(&kind) { t.voice(row, kind - 2, id.into())? } else { id };
+        t.sound(id, bank, arena, false)
     }
 
     /// Sounds started by the last bout step. `last` holds each fighter's move before the step (updated
     /// here); `banks` the characters' sound banks ("m071"), `characters` their character ids (voice rows).
     pub fn step(&self, bout: &Bout, state: &mut SoundState, banks: [&str; 2], characters: [usize; 2]) -> Vec<Sound> {
-        self.step_with_partner(bout, state, banks, characters, None, None)
+        self.step_with_partner(bout, state, banks, characters, None, None, &[])
     }
 
-    /// [`SoundData::step`] with a co-op partner (actor 3: Force's, Ball 2 ON 2's) and actor 2's own
+    /// [`SoundData::step`] with a co-op partner (actor 3: Force's, Ball 2 ON 2's), Force's 3P and 4P (`more`: actors 4,
+    /// 5; the soldiers after them play the target's bank, unvoiced) and actor 2's own
     /// voice (Ball 2 ON 2): their banks and character ids.
-    pub fn step_with_partner(&self, bout: &Bout, state: &mut SoundState, banks: [&str; 2], characters: [usize; 2], partner: Option<(&str, usize)>, extra: Option<(&str, usize)>) -> Vec<Sound> {
-        let f = &bout.game.fight;
+    pub fn step_with_partner(
+        &self,
+        bout: &Bout,
+        state: &mut SoundState,
+        banks: [&str; 2],
+        characters: [usize; 2],
+        partner: Option<(&str, usize)>,
+        extra: Option<(&str, usize)>,
+        more: &[Option<(&str, usize)>],
+    ) -> Vec<Sound> {
+        self.step_game(&bout.game, state, banks, characters, partner, extra, more)
+    }
+
+    /// [`SoundData::step_with_partner`] of a game's step.
+    #[allow(clippy::too_many_arguments)]
+    fn step_game(
+        &self,
+        game: &Game,
+        state: &mut SoundState,
+        banks: [&str; 2],
+        characters: [usize; 2],
+        partner: Option<(&str, usize)>,
+        extra: Option<(&str, usize)>,
+        more: &[Option<(&str, usize)>],
+    ) -> Vec<Sound> {
+        if let Some(t) = &self.tag {
+            return t.step(game, state);
+        }
+        let f = &game.fight;
         // (Force's other soldier is actor 2: it plays the target's sound bank, unvoiced)
         let mut fighters: Vec<&kumite_sim::Fighter> = f.fighters.iter().chain(f.extra.as_deref()).collect();
         let (eb, ec) = extra.unwrap_or((banks[1], characters[1]));
@@ -429,9 +597,32 @@ impl SoundData {
                 voiced.push(3);
             }
         }
+        if fighters.len() == 4 {
+            for (k, m) in f.more.iter().enumerate() {
+                let own = more.get(k).copied().flatten();
+                let (bank, ch) = own.unwrap_or((banks[1], characters[1]));
+                fighters.push(m);
+                banks.push(bank);
+                characters.push(ch);
+                if own.is_some() {
+                    voiced.push(4 + k);
+                }
+            }
+        }
         let n = fighters.len();
         let opponents: Vec<usize> = (0..n).map(|i| f.opponent_index(i)).collect();
         self.step_actors(&fighters, &opponents, &voiced, &f.hits, &f.data, f.frame, state, &banks[..n], &characters[..n])
+    }
+
+    /// The tag brawl's sounds: Tekken Tag's for its four (their model records), else [`SoundData::step_actors`]'s.
+    pub fn step_melee(&self, m: &kumite_sim::melee::Melee, models: &[usize], state: &mut SoundState, banks: &[&str], characters: &[usize]) -> Vec<Sound> {
+        let fighters: Vec<&kumite_sim::Fighter> = m.actors.iter().collect();
+        let opponents: Vec<usize> = (0..fighters.len()).map(|i| m.facing(i)).collect();
+        if let Some(t) = &self.tag {
+            return t.step_actors(&fighters, models, &opponents, &m.hits, &m.fight.data, state, m.fight.objects.loops);
+        }
+        let voiced: Vec<usize> = (0..fighters.len()).collect();
+        self.step_actors(&fighters, &opponents, &voiced, &m.hits, &m.fight.data, m.fight.frame, state, banks, characters)
     }
 
     /// The same for any number of actors: `opponents[i]` actor i's opponent (cmd 2 entries), the `voiced` actors
@@ -466,12 +657,17 @@ impl SoundData {
         let pick = |list: &[u16], r: u32| list.get(((r & 0xFF) as usize * list.len()) >> 8).copied();
         // the opponents' scripts a type-9 entry 1 stops (applied after the loop)
         let mut stop_script = Vec::new();
+        // (where each actor's sounds start in `out`: they play on its voices)
+        let mut owners = Vec::new();
         for &i in voiced.iter().filter(|&&i| i < n) {
+            owners.push((out.len(), i));
             let fighter = fighters[i];
             let row = characters[i];
             let second = self.system_start.get(row).copied().flatten().is_some();
             let now = (fighter.current, fighter.frame);
-            let started = fighter.frame <= 1 && state.last[i].is_none_or(|(c, fr)| c != fighter.current || fr > 1);
+            // (a move a link puts on frame 0, a throw's, starts on its frame 1 as the PS1's sound player sees it: the link
+            // commits in the next step's move logic, t3sim53 c138 / c139)
+            let started = fighter.frame == 1 && state.last[i].is_none_or(|(c, fr)| c != fighter.current || fr != 1);
             let advanced = state.last[i] != Some(now);
             let last_move = state.last[i].map(|(c, _)| c);
             state.last[i] = Some(now);
@@ -484,6 +680,10 @@ impl SoundData {
             let entries: Vec<&kumite_sim::data::SoundEntry> = mv.sounds.iter().flatten().take(3).collect();
             let alive = !(fighter.health <= 0 && !hits.is_empty());
             let mut voiced_now = false;
+            // a clean hit (+0xD0) or a throw's first frame on it keys voice 0 off (0x8004B720)
+            if hits.iter().any(|h| h.victim == i && !h.blocked) || (fighter.chain < 0 && started) {
+                out.push(Sound::off(0));
+            }
             // the K.O. (+0xDE): a category-2 voice (0x80040F0C)
             if !second && hits.iter().any(|h| h.victim == i && h.health <= 0) {
                 let k = self.voices.get(row).map_or(0, |v| v.0[2]);
@@ -495,10 +695,11 @@ impl SoundData {
             }
             // timed sound scripts (type 8, 0x800413E0): a move's script starts with it and keeps running after the
             // move changes; its counter is the move's frame; each entry fires on its frame. cmd 0 plays a table
-            // sound, cmd 1 an entry for this fighter, cmd 2 for the opponent
-            let new_move = started || last_move.is_none_or(|c| c != fighter.current);
+            // sound, cmd 1 an entry for this fighter, cmd 2 for the opponent; script 0 is none (0x8004136C: Gun Jack's
+            // motion_101 has it, and its frame 1 still draws the attack voice, t3sim53 c148)
+            let new_move = started || fighter.frame != 0 && last_move.is_none_or(|c| c != fighter.current);
             if new_move {
-                if let Some(e) = entries.iter().find(|e| e.kind == 8 && e.index != 255) {
+                if let Some(e) = entries.iter().find(|e| e.kind == 8 && !matches!(e.index, 0 | 255)) {
                     state.script[i] = Some((e.index as usize, fighter.frame.saturating_sub(1)));
                 }
             }
@@ -616,10 +817,17 @@ impl SoundData {
                 if advanced && js != 0 && fighter.frame == js && fighter.frame != 1 {
                     out.extend(self.table(m.take_off & 0xFFF));
                 }
-                match fighter.landing {
-                    1 => out.extend(self.table(m.landing & 0xFFF)),
-                    2 => out.extend(self.table(m.air_landing & 0xFFF)),
-                    _ => {}
+                // (a jump move lands on its jump window's last frame too, 0x8004033C: +0xDD when struck in it with
+                // posture state 9 or bit 4, else +0xDC; t3sim53 c148, Gun Jack's motion_101. shortcut: not its
+                // +0x6A / +0xB8 / +0x90 tests, upgrade when a case lands a jump move in those states)
+                let j1 = mv.bytes_18.jump_end;
+                let jumped = advanced && j1 > 1 && fighter.frame == j1;
+                let dd = jumped && fighter.struck_in_move && ((mv.posture.raw >> 11) & 0x1F == 9 || mv.posture.raw & 4 != 0);
+                if fighter.landing == 2 || jumped && !dd {
+                    out.extend(self.table(m.air_landing & 0xFFF));
+                }
+                if fighter.landing == 1 || dd {
+                    out.extend(self.table(m.landing & 0xFFF));
                 }
             }
             // the attack's swing, hit or not: the original's whoosh (`move_sounds.swing`) the frame before
@@ -636,6 +844,12 @@ impl SoundData {
                 } else if mv.attack.is_some() && a0 > 1 && fighter.frame == a0 - 1 {
                     out.extend(self.table(m.swing & 0xFFF));
                 }
+            }
+        }
+        let ends: Vec<usize> = owners.iter().skip(1).map(|o| o.0).chain([out.len()]).collect();
+        for (&(from, i), &to) in owners.iter().zip(&ends) {
+            for s in &mut out[from..to] {
+                *s = s.clone().of_player(i);
             }
         }
         for o in stop_script {
@@ -659,16 +873,16 @@ impl SoundData {
             let (row_a, row_v) = (characters.get(a).copied().unwrap_or(0), characters.get(v).copied().unwrap_or(0));
             let impacts: Vec<u16> = mv.sounds.iter().flatten().take(3).filter(|e| e.kind == 1 || e.kind == 7).map(|e| ((e.kind << 12) | e.index) as u16).collect();
             let system = self.system_start.get(row_a).copied().flatten();
-            let play = |out: &mut Vec<Sound>, index: usize, bank: &str, row: usize| {
+            let play = |out: &mut Vec<Sound>, index: usize, owner: usize, row: usize| {
                 if let Some(code) = self.codes.get(index).copied().filter(|&c| c != 0) {
-                    out.extend(self.sound_of(code, bank, row));
+                    out.extend(self.sound_of(code, banks[owner], row).map(|s| s.of_player(owner)));
                 }
             };
             if h.health <= 0 && !h.blocked {
                 if let Some(start) = system {
-                    play(&mut out, start + self.system_ko[usize::from(limb >= 0xB)], banks[a], row_a);
+                    play(&mut out, start + self.system_ko[usize::from(limb >= 0xB)], a, row_a);
                 } else {
-                    play(&mut out, index(self.impacts.ko[usize::from(limb >= 0xB)]), banks[a], row_a);
+                    play(&mut out, index(self.impacts.ko[usize::from(limb >= 0xB)]), a, row_a);
                 }
                 continue;
             }
@@ -676,38 +890,435 @@ impl SoundData {
             for &code in &impacts {
                 if h.blocked && wooden {
                     // a wooden character's block (on him)
-                    play(&mut out, index(self.impacts.wooden_block[usize::from(limb >= 0xC)]), banks[v], row_v);
+                    play(&mut out, index(self.impacts.wooden_block[usize::from(limb >= 0xC)]), v, row_v);
                 } else if h.blocked {
                     if let Some(start) = system {
-                        play(&mut out, start + self.system_blocked, banks[a], row_a);
+                        play(&mut out, start + self.system_blocked, a, row_a);
                     } else {
-                        play(&mut out, index(self.impacts.blocked[usize::from(limb >= 0xC)]), banks[a], row_a);
+                        play(&mut out, index(self.impacts.blocked[usize::from(limb >= 0xC)]), a, row_a);
                     }
                 } else if let Some((arm, leg)) = self.struck.get(row_v).and_then(|x| *x) {
-                    out.extend(self.sound_of(if limb < 0xB { arm } else { leg }, banks[v], row_v));
+                    out.extend(self.sound_of(if limb < 0xB { arm } else { leg }, banks[v], row_v).map(|s| s.of_player(v)));
                 } else if system.is_none() && Some(row_v) == self.metal_row {
                     let (vd, metal) = (attack_damage(fv.current_move(data)), &self.impacts.metal);
-                    play(&mut out, index(if damage < 7 || vd < 0x10 { metal.light } else { metal.ring[usize::from(frame & 3 == 0)] }), banks[v], row_v);
+                    play(&mut out, index(if damage < 7 || vd < 0x10 { metal.light } else { metal.ring[usize::from(frame & 3 == 0)] }), v, row_v);
                 } else if wooden {
                     // a clean hit on a wooden character: one of the wood sounds (0x80041C40)
                     let wood = &self.impacts.wood.entries;
                     let k = ((rand(&mut state.seed) & 0xFF) as usize * wood.len()) >> 8;
                     if let Some(&w) = wood.get(k) {
-                        play(&mut out, index(w), banks[v], row_v);
+                        play(&mut out, index(w), v, row_v);
                     }
                 } else if system.is_some() || !self.impacts.auto.contains(&code) {
-                    play(&mut out, index(code), banks[a], row_a);
+                    play(&mut out, index(code), a, row_a);
                 } else if limb >= 0xC {
-                    play(&mut out, index(self.impacts.legs[tier(damage)]), banks[a], row_a);
+                    play(&mut out, index(self.impacts.legs[tier(damage)]), a, row_a);
                 } else {
                     let (r, arms) = (rand(&mut state.seed), &self.impacts.arms);
                     let entry = match tier(damage) {
                         0 => arms.light[usize::from((r >> 6) & 2 != 0)],
                         t => arms.tiers[t - 1],
                     };
-                    play(&mut out, index(entry), banks[a], row_a);
+                    play(&mut out, index(entry), a, row_a);
                 }
             }
+        }
+        out
+    }
+}
+
+/// Tekken Tag's sounds (sound.json's dialect "ttt"; ok_tekken_tag_converter FIGHT_DATA.md section 14): entries are
+/// `type << 12 | id`, the id a sample of the group holding it.
+struct Tag {
+    /// The groups (0x42EBD8); each WAV's rate by bank file; where the banks are.
+    groups: Vec<TagGroup>,
+    rates: HashMap<u32, Vec<u32>>,
+    sfx: PathBuf,
+    /// Each character file's voice bank and voice row (the roster's byte 6, player +0x2C).
+    voice_banks: Vec<VoiceBank>,
+    rows: Vec<VoiceRow>,
+    impacts: TagImpacts,
+    moves: TagMoves,
+    arenas: TagArenas,
+    /// Timed sound scripts (0x505C10): [frame, kind, entry].
+    scripts: Vec<Vec<[u32; 3]>>,
+    /// The swings (0x376680) and the three a script step of kind 3 picks from (0x376578).
+    swing: TagSwing,
+    kind3: Vec<u16>,
+}
+#[derive(Default, Deserialize)]
+struct TagSwing {
+    bodies: Vec<i64>,
+    early: Vec<u16>,
+    late: Vec<u16>,
+}
+
+#[derive(Deserialize)]
+struct TagGroup {
+    first_id: u16,
+    count: u16,
+    /// The bank file; none: a voice group, the fighter's own bank.
+    bank: Option<u32>,
+    samples: Vec<TagSample>,
+}
+/// Tekken Tag's round calls and results under their volume byte (29): measured in PCSX2's capture of an arcade fight
+/// (round 1's call, a time up), they play at 0.38 of their WAV against the music's 0.53 (BGM 16, 10649): 2.3 dB below
+/// volume / 51.
+const TTT_ANNOUNCER_LEVEL: f32 = 0.77;
+
+/// The Tekken Tag sample volume heard as OpenKumite's full effect volume.
+const VOLUME_FULL: u32 = 51;
+
+fn volume_full() -> u32 {
+    VOLUME_FULL
+}
+
+#[derive(Deserialize)]
+struct TagSample {
+    /// 0x1000 = 48 kHz.
+    pitch: u32,
+    /// The SPU volume the sample plays at (0x374B48's entry byte 6).
+    #[serde(default = "volume_full")]
+    volume: u32,
+}
+#[derive(Deserialize)]
+struct VoiceBank {
+    model_record: usize,
+    bank: u32,
+    voice_row: usize,
+}
+#[derive(Deserialize)]
+struct VoiceRow {
+    counts: [usize; 4],
+    codes: Vec<u16>,
+    cooldown: u32,
+    /// The attack voices (0x3764D8) and the light and heavy hurt ones (0x376410): entries (none for the crossover's
+    /// rows, Tekken 3's characters).
+    #[serde(default)]
+    attack: Vec<u16>,
+    #[serde(default)]
+    hurt: Vec<Vec<u16>>,
+}
+#[derive(Deserialize)]
+struct TagImpacts {
+    blocked: u16,
+    ko: [u16; 2],
+    ko_arm_end_bone_below: u32,
+    auto: Vec<u16>,
+    damage_bands: [i32; 3],
+    legs: [u16; 4],
+    arms: TagArms,
+}
+/// By damage band: column 0, or 0 / 1 by rand() in band 0; the bodies' own rows (0x500D10).
+#[derive(Deserialize)]
+struct TagArms {
+    rows: Vec<[u16; 4]>,
+    bodies: Vec<i64>,
+    rows_of_bodies: Vec<[u16; 4]>,
+}
+#[derive(Deserialize)]
+struct TagMoves {
+    take_off: u16,
+    footsteps_gap_frames: u32,
+    landing: u16,
+}
+#[derive(Deserialize)]
+struct TagArenas {
+    /// [landing, step, step] by arena (0x5007F8).
+    by_arena: Vec<[u16; 3]>,
+    specials: Vec<TagSpecial>,
+}
+#[derive(Deserialize)]
+struct TagSpecial {
+    id: u16,
+    arenas: Vec<usize>,
+    sounds: Vec<u16>,
+}
+
+/// The id a script plays that starts a footstep pair.
+const FOOTSTEPS: u16 = 0x13;
+/// The arena's footstep id (0x3755C8).
+const STEP: u16 = 0x321;
+
+impl Tag {
+    fn load(sound: &serde_json::Value, audio: &serde_json::Value, sfx: PathBuf) -> Result<Self> {
+        let get = |what: &str| -> Result<serde_json::Value> { Ok(sound.pointer(what).with_context(|| format!("sound.json: {what}"))?.clone()) };
+        let rates = audio["sfx"]
+            .as_array()
+            .context("audio/index.json: sfx")?
+            .iter()
+            .filter_map(|b| Some((b["bank"].as_u64()? as u32, b["samples"].as_array()?.iter().map(|s| s["rate"].as_u64().unwrap_or(0) as u32).collect())))
+            .collect();
+        // (what a later conversion brought: an older one's swings and kind-3 steps are silent, as before them)
+        let newer = |what: &str| {
+            sound.pointer(what).cloned().unwrap_or_else(|| {
+                log::warn!("sound.json: no {what} (an older conversion; CONVERT AGAIN): silent");
+                serde_json::Value::Null
+            })
+        };
+        Ok(Self {
+            groups: serde_json::from_value(get("/groups/entries")?)?,
+            rates,
+            sfx,
+            voice_banks: serde_json::from_value(get("/voice_banks/characters")?)?,
+            rows: serde_json::from_value(get("/voice_rows/rows")?)?,
+            impacts: serde_json::from_value(get("/impact_rules")?)?,
+            moves: serde_json::from_value(get("/move_sounds")?)?,
+            arenas: serde_json::from_value(get("/arena_sounds")?)?,
+            scripts: serde_json::from_value(get("/scripts/entries")?)?,
+            swing: serde_json::from_value::<Option<_>>(newer("/swing"))?.unwrap_or_default(),
+            kind3: serde_json::from_value::<Option<_>>(newer("/script_kind_3/entries"))?.unwrap_or_default(),
+        })
+    }
+
+    /// Sound `id` (an entry's low 12 bits; 0x374B48): sample id - first of its group, from bank file `voice` for a
+    /// voice group; ids 0x321-0x326 are the arena's (0x3755C8: 0x321 its step, the second of a pair the other
+    /// one; 0x322 its landing). Played at the sample's pitch (x 48000 / 4096 Hz).
+    fn sound(&self, id: u16, voice: u32, arena: usize, second: bool) -> Option<Sound> {
+        let floor = self.arenas.by_arena.get(arena);
+        let id = match id & 0xFFF {
+            STEP => floor?[1 + usize::from(second)],
+            0x322 => floor?[0],
+            k @ 0x323..=0x326 => self.arenas.specials.iter().find(|s| s.id == k).and_then(|s| s.sounds.get(s.arenas.iter().position(|&a| a == arena)?).copied())?,
+            k => k,
+        };
+        let g = self.groups.iter().find(|g| id != 0 && (g.first_id..g.first_id.saturating_add(g.count)).contains(&id))?;
+        let n = usize::from(id - g.first_id);
+        let bank = g.bank.unwrap_or(voice);
+        let rate = self.rates.get(&bank)?.get(n).copied().filter(|&r| r > 0)?;
+        let (pitch, volume) = g.samples.get(n).map_or((0x1000, VOLUME_FULL), |s| (s.pitch, s.volume));
+        // (measured in PCSX2: a volume 25 effect plays at 0.8 of the select's music; the music here plays at the file's
+        // level, so volume / 51 keeps that balance)
+        Some(Sound {
+            file: self.sfx.join(format!("{bank:03}/{n:03}.wav")),
+            volume: volume as f32 / VOLUME_FULL as f32,
+            speed: pitch as f32 * 48000.0 / 4096.0 / rate as f32,
+            voice: None,
+            loop_at: None,
+        })
+    }
+
+    /// Voice `index` of category `cat` (entry types 2-5) of voice row `row` (0x375AA8).
+    fn voice(&self, row: usize, cat: usize, index: usize) -> Option<u16> {
+        let r = self.rows.get(row)?;
+        if index >= *r.counts.get(cat)? {
+            return None;
+        }
+        r.codes.get(r.counts[..cat].iter().sum::<usize>() + index).copied()
+    }
+
+    /// The step's sounds (0x375B60 a fighter a frame, the hits, the arena's steps). Each fighter's voice bank and
+    /// row come from its character file (a tag swap brings the partner's).
+    fn step(&self, g: &Game, state: &mut SoundState) -> Vec<Sound> {
+        let f = &g.fight;
+        // (and Force's, Ball 2 ON 2's other actors: the soldier, the partner, 3P, 4P, the soldiers after them)
+        let fighters: Vec<&kumite_sim::Fighter> = (0..f.actor_count()).map_while(|k| f.actor(k)).collect();
+        let models: Vec<usize> = (0..fighters.len()).map(|k| g.body_of(k).map_or(usize::MAX, |b| b.model_record)).collect();
+        let opponents: Vec<usize> = (0..fighters.len()).map(|k| f.opponent_index(k)).collect();
+        let mut out = self.step_actors(&fighters, &models, &opponents, &f.hits, &f.data, state, f.objects.loops);
+        // Ball (the Tekken 3 slice's): its sounds are ids of a group of their own (ball.json `constants.sounds`)
+        for e in f.ball.iter().flat_map(|b| &b.events) {
+            if let kumite_sim::ball::BallEvent::Sound(id) = *e {
+                out.extend(self.sound(id, 0, state.arena, false));
+            }
+        }
+        out
+    }
+
+    /// The same for any number of actors (the tag brawl's): the models' voice banks, `opponents[i]` actor i's (a
+    /// script's kind 2 entries), hits naming actors by index.
+    fn step_actors(
+        &self,
+        fighters: &[&kumite_sim::Fighter],
+        models: &[usize],
+        opponents: &[usize],
+        hits: &[kumite_sim::HitEvent],
+        data: &kumite_sim::GameData,
+        state: &mut SoundState,
+        loops: u32,
+    ) -> Vec<Sound> {
+        let (n, arena, mut out) = (fighters.len(), state.arena, Vec::new());
+        state.last.resize(n.max(state.last.len()), None);
+        state.script.resize(n.max(state.script.len()), None);
+        state.voice_lock.resize(n.max(state.voice_lock.len()), 0);
+        state.footstep.resize(n.max(state.footstep.len()), None);
+        let voices: Vec<(u32, usize)> = models.iter().map(|&m| self.voice_banks.iter().find(|v| v.model_record == m).map_or((0, usize::MAX), |v| (v.bank, v.voice_row))).collect();
+        // (libc rand(), 0x40FBD0: the fight's one stream)
+        let rand = |seed: &mut u32| {
+            *seed = seed.wrapping_mul(0x41C6_4E6D).wrapping_add(0x3039);
+            *seed & 0x7FFF_FFFF
+        };
+        let pick = |list: &[u16], r: u32| list.get(((r & 0xFF) as usize * list.len()) >> 8).copied();
+        // an entry of fighter `who`'s: types 2-5 its voices, the others an effect (0x13 a footstep pair)
+        let entry = |out: &mut Vec<Sound>, footstep: &mut Option<u32>, who: usize, code: u32| {
+            let (kind, id) = ((code >> 12) as usize, (code & 0xFFF) as u16);
+            let (bank, row) = voices[who];
+            if (2..=5).contains(&kind) {
+                out.extend(self.voice(row, kind - 2, id.into()).and_then(|v| self.sound(v, bank, arena, false)));
+            } else if id == FOOTSTEPS {
+                out.extend(self.sound(STEP, bank, arena, false));
+                *footstep = Some(self.moves.footsteps_gap_frames);
+            } else {
+                out.extend(self.sound(id, bank, arena, false));
+            }
+        };
+        // a fighter's hit sounds (types 1 and 7) on the frame its move connects (0x3769D0): a K.O. 0x0A by an arm (end
+        // bone below 0xB) else 0x0D; guarded 0x10; the generic ids by the attacker's damage band and limb (end bone 0xC
+        // and up a leg), an arm's with a rand() in every band (0x376AB8..0x376C0C), band 0 one of two by its bit 7; the
+        // other ids as written
+        let im = &self.impacts;
+        let hit_sounds = |out: &mut Vec<Sound>, seed: &mut u32, i: usize| {
+            for h in hits.iter().filter(|h| h.attacker == i) {
+                let fa = fighters[i];
+                let mv = fa.current_move(data);
+                let end = mv.attack.as_ref().and_then(|a| a.bones.as_ref()).map_or(0, |b| b.end0);
+                if h.health <= 0 && !h.blocked {
+                    out.extend(self.sound(im.ko[usize::from(end >= im.ko_arm_end_bone_below)], 0, arena, false));
+                    continue;
+                }
+                let band = im.damage_bands.iter().filter(|&&b| attack_damage(mv) >= b).count();
+                for e in mv.sounds.iter().flatten().take(3).filter(|e| e.kind == 1 || e.kind == 7) {
+                    let code = ((e.kind << 12) | e.index) as u16;
+                    let id = if h.blocked {
+                        im.blocked
+                    } else if !im.auto.contains(&code) {
+                        code
+                    } else if end >= 0xC {
+                        im.legs[band]
+                    } else {
+                        let rows = if fa.character.is_some_and(|c| im.arms.bodies.contains(&c)) { &im.arms.rows_of_bodies } else { &im.arms.rows };
+                        let r = rand(seed);
+                        let column = if band == 0 { (r >> 7 & 1) as usize } else { 0 };
+                        rows.get(band).map_or(0, |r| r[column])
+                    };
+                    out.extend(self.sound(id, 0, arena, false));
+                }
+            }
+        };
+        // each fighter a frame (0x375B60, P1's then P2's)
+        for i in 0..n {
+            let fighter = fighters[i];
+            let (bank, row) = voices[i];
+            let now = (fighter.current, fighter.frame);
+            let started = fighter.frame <= 1 && state.last[i].is_none_or(|(c, fr)| c != fighter.current || fr > 1);
+            let advanced = state.last[i] != Some(now);
+            let new_move = started || state.last[i].is_none_or(|(c, _)| c != fighter.current);
+            state.last[i] = Some(now);
+            // a footstep pair's second step, 4 frames after the first
+            if advanced {
+                if let Some(n) = state.footstep[i].as_mut() {
+                    *n = n.saturating_sub(1);
+                    if *n == 0 {
+                        state.footstep[i] = None;
+                        out.extend(self.sound(STEP, bank, arena, true));
+                    }
+                }
+            }
+            let mv = fighter.current_move(data);
+            let entries: Vec<&kumite_sim::data::SoundEntry> = mv.sounds.iter().flatten().take(3).collect();
+            let voice_row = self.rows.get(row);
+            // (+0x8: a voice played this frame)
+            let mut voiced = false;
+            // the K.O. (+0x138): a category-2 voice, then the fighter is silent (+0xB6)
+            if hits.iter().any(|h| h.victim == i && h.health <= 0 && !h.blocked) {
+                let k = voice_row.map_or(0, |r| r.counts[2]);
+                let c = ((rand(&mut state.seed) & 0xFF) as usize * k) >> 8;
+                out.extend(self.voice(row, 2, c).and_then(|v| self.sound(v, bank, arena, false)));
+                voiced = true;
+            }
+            let silent = fighter.health <= 0;
+            hit_sounds(&mut out, &mut state.seed, i);
+            // types 2 and 3 (0x375CAC): a category-0 / 1 voice on the move's first frame while no voice cooldown runs;
+            // type 2 sets the cooldown (the row's: 10 or 6 frames), type 3 counts as this frame's voice
+            for e in entries.iter().filter(|_| started && !silent) {
+                if voiced || state.voice_lock[i] != 0 {
+                    break;
+                }
+                match e.kind {
+                    2 => {
+                        out.extend(self.voice(row, 0, e.index as usize).and_then(|v| self.sound(v, bank, arena, false)));
+                        state.voice_lock[i] = voice_row.map_or(10, |r| r.cooldown);
+                    }
+                    3 => {
+                        out.extend(self.voice(row, 1, e.index as usize).and_then(|v| self.sound(v, bank, arena, false)));
+                        voiced = true;
+                    }
+                    _ => {}
+                }
+            }
+            // timed scripts (type 8, 0x37623C): one starts with its move and runs on (the move's frame) to its last
+            // step; kind 0 an effect, 1 an entry of the fighter's, 2 of the opponent's, 3 one of three on the
+            // opponent's side (0x376578)
+            if new_move {
+                if let Some(e) = entries.iter().find(|e| e.kind == 8 && e.index != 255) {
+                    state.script[i] = Some((e.index as usize, fighter.frame.saturating_sub(1)));
+                }
+            }
+            let o = opponents.get(i).copied().unwrap_or(i).min(n - 1);
+            // (a script running, +0xDC: no hurt voice, attack voice, steps or swing this frame, 0x375F74)
+            if let Some((index, counter)) = state.script[i].as_mut() {
+                if advanced {
+                    *counter += 1;
+                    let list = self.scripts.get(*index).map(Vec::as_slice).unwrap_or_default();
+                    for &[_, kind, code] in list.iter().filter(|e| e[0] == *counter) {
+                        match kind {
+                            0 => out.extend(self.sound(code as u16, bank, arena, false)),
+                            1 => entry(&mut out, &mut state.footstep[i], i, code),
+                            2 => entry(&mut out, &mut state.footstep[o], o, code),
+                            3 => {
+                                let k = ((rand(&mut state.seed) & 0xFF) * 3) >> 8;
+                                out.extend(self.kind3.get(k as usize).and_then(|&c| self.sound(c, 0, arena, false)));
+                            }
+                            _ => {}
+                        }
+                    }
+                    if list.last().is_none_or(|e| e[0] <= *counter) {
+                        state.script[i] = None;
+                    }
+                }
+            } else {
+                // struck (+0x131): a hurt voice (0x376410), only on main-loop frames not a multiple of 4: the row's light
+                // ones, its heavy ones for an attacker's damage of 20 or more
+                if !voiced && !silent && loops & 3 != 0 && hits.iter().any(|h| h.victim == i && !h.blocked) {
+                    let heavy = usize::from(attack_damage(fighters[o].current_move(data)) >= 20);
+                    if let Some(list) = voice_row.and_then(|r| r.hurt.get(heavy)).filter(|l| !l.is_empty()) {
+                        if let Some(code) = pick(list, rand(&mut state.seed)) {
+                            out.extend(self.voice(row, usize::from(code >> 12).saturating_sub(2), usize::from(code & 0xFFF)).and_then(|v| self.sound(v, bank, arena, false)));
+                        }
+                        voiced = true;
+                    }
+                }
+                // a move starting with damage outside a chain (+0x134, +0xCA, +0xE0): an attack voice one time in two
+                // (0x3764D8), which sets the cooldown
+                if state.voice_lock[i] == 0 && !voiced && started && attack_damage(mv) != 0 && fighter.chain == 0 && rand(&mut state.seed) & 1 != 0 {
+                    if let Some(code) = voice_row.and_then(|r| pick(&r.attack, rand(&mut state.seed))) {
+                        out.extend(self.voice(row, usize::from(code >> 12).saturating_sub(2), usize::from(code & 0xFFF)).and_then(|v| self.sound(v, bank, arena, false)));
+                    }
+                    state.voice_lock[i] = voice_row.map_or(10, |r| r.cooldown);
+                }
+                // the jump's take-off (move +0x19), the landing (+0x137: the arena's); a type 9 entry 0 mutes both for
+                // the frame (0x376578 sets gp-0x71A0[side], read at 0x376008)
+                // shortcut: type 9's entries 1-3 (a voice and the opponent's script stopped, the voice lock, one of three
+                // sounds) are not played, upgrade when a move is heard missing one
+                let muted = entries.iter().any(|e| e.kind == 9 && e.index == 0);
+                let js = mv.bytes_18.jump_start;
+                if advanced && js != 0 && fighter.frame == js && !muted {
+                    out.extend(self.sound(self.moves.take_off, bank, arena, false));
+                }
+                if fighter.landing != 0 && !muted {
+                    out.extend(self.sound(self.moves.landing, bank, arena, false));
+                }
+                // the frame before the move's first active one: a swing (0x376680), bodies 5, 7, 10 and 18 their own
+                // before frame 9
+                if fighter.frame + 1 == mv.active[0] {
+                    let r = rand(&mut state.seed);
+                    let own = fighter.character.is_some_and(|c| self.swing.bodies.contains(&c)) && fighter.frame < 9;
+                    let code = if own { self.swing.early.get(((r >> 6) & 3) as usize) } else { self.swing.late.get((((r & 0xFF) * 3) >> 8) as usize) };
+                    out.extend(code.and_then(|&c| self.sound(c, bank, arena, false)));
+                }
+            }
+            // the voice cooldown runs down a frame (0x37608C)
+            state.voice_lock[i] = state.voice_lock[i].saturating_sub(1);
         }
         out
     }
