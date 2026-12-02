@@ -78,6 +78,7 @@ impl Root {
                             // (the game's own name back: the screen's was "game data")
                             w.set_title("OpenKumite");
                             app.start(event_loop, w, r);
+                            app.take_window();
                         }
                         self.now = Now::Game(Box::new(app));
                     }

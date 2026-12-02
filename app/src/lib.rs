@@ -8071,6 +8071,21 @@ impl App {
         self.graphics_preset = None;
     }
 
+    /// The Game data screen's window taken over (made at that screen's size, windowed): the settings' size, full
+    /// screen and rendering put on it, as a window of the game's own is made with them.
+    pub(crate) fn take_window(&mut self) {
+        if let Some(w) = &self.window {
+            self.graphics.apply(w);
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.fullscreen_pending = self.graphics.display != graphics::DisplayMode::Window;
+        }
+        if let Some(r) = self.renderer.as_mut() {
+            r.set_settings(self.graphics.render());
+        }
+    }
+
     /// The display and the GPU as they are now (the window may have moved to another screen, the page resized).
     fn query_display(&mut self) {
         let monitor = self.window.as_ref().and_then(|w| w.current_monitor().or_else(|| w.primary_monitor()));
