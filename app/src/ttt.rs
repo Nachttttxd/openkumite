@@ -6748,6 +6748,31 @@ mod tests {
         assert_eq!((first_body(&d, 15), body_name(&d, 15), d.name(549).as_deref(), d.body(549, 15)), (36, "TETSUJIN".to_string(), Some("MOKUJIN"), 15));
     }
 
+    /// The arenas are read by paths a browser's conversion has (no ".."; it found none, every fight on arena 0): the
+    /// arcade ladder's fights 1-6 on six different arenas of the 20, then Ogre's and Unknown's (0x3C02D8), and VS's
+    /// RANDOM on more than one. Needs `OK_TTT_ASSETS`.
+    #[test]
+    fn fights_change_arenas() {
+        let Some(root) = std::env::var_os("OK_TTT_ASSETS").map(std::path::PathBuf::from) else { return };
+        kumite_fs::record();
+        let roster = crate::menu::Roster::load(&root.join("gamedata"));
+        let dotted: Vec<_> = kumite_fs::recorded().into_iter().filter(|p| p.components().any(|c| c == std::path::Component::ParentDir)).collect();
+        assert!(dotted.is_empty(), "{dotted:?}");
+        let d = roster.ttt.clone().unwrap();
+        assert_eq!(d.arenas.len(), 20);
+        let mut seed = 7;
+        let mut firsts = std::collections::BTreeSet::new();
+        for _ in 0..4 {
+            let run = Run::new(&d, &roster, &Progress::default(), ARCADE, [vec![(0, 0), (1, 0)], vec![]], &mut seed);
+            let arenas: Vec<usize> = run.ladder.iter().map(|f| f.1).collect();
+            let six: std::collections::BTreeSet<usize> = arenas[..6].iter().copied().collect();
+            assert!(six.len() == 6 && !six.contains(&6) && !six.contains(&14) && arenas[6..] == [6, 14], "{arenas:?}");
+            firsts.insert(arenas[0]);
+        }
+        let vs: std::collections::BTreeSet<usize> = (0..4).map(|_| Run::new(&d, &roster, &Progress::default(), VS, [vec![(0, 0), (1, 0)], vec![(2, 0), (3, 0)]], &mut seed).stage).collect();
+        assert!(firsts.len() > 1 && vs.len() > 1, "{firsts:?} {vs:?}");
+    }
+
     /// The select's 3D characters play the moves the PS2 plays (read in PCSX2 at the select's fighter +0xC0: [character,
     /// stance, pick]) and stand at its size: Kuma's body 2992 / 4096 of its own about the root, Paul's 4352; their hands
     /// close to pose 17 in a frame of the stance (op 0x11 1). Needs `OK_TTT_ASSETS`.

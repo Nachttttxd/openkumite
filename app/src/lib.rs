@@ -166,7 +166,6 @@ struct Scene {
     /// An extra stage: the sky drum follows the camera; the floor patch (tile size, tiles a side).
     camera_drum: bool,
     floor_patch: Option<[f32; 2]>,
-    floor_light: Option<(u32, f32, [f32; 32])>,
     floor_shading: Option<kumite_assets::FloorShading>,
     floor_levels: Option<kumite_assets::FloorLevels>,
     fog: Option<([f32; 3], [f32; 2])>,
@@ -1583,7 +1582,6 @@ impl App {
             strip: None,
             camera_drum: false,
             floor_patch: None,
-            floor_light: None,
             floor_shading: None,
             floor_levels: None,
             fog: None,
@@ -1712,7 +1710,7 @@ impl App {
                     })
                     .and_then(|p| Some((p, tex.get(p.image)?.clone(), st.textures.get(p.image).map(|t| [t.width as f32, t.height as f32])?, r.texture(1, 1, &[255; 4]))));
                 scene.background = st.background;
-                (scene.camera_drum, scene.floor_patch, scene.floor_light, scene.floor_levels, scene.fog) = (st.camera_drum, st.floor_patch, st.floor_light, st.floor_levels, st.fog);
+                (scene.camera_drum, scene.floor_patch, scene.floor_levels, scene.fog) = (st.camera_drum, st.floor_patch, st.floor_levels, st.fog);
                 scene.floor_shading = st.floor_shading.clone();
                 if let Some((m, at)) = st.strip.as_ref().filter(|(m, _)| !m.indices.is_empty()) {
                     // the strip flat on the screen, as the original's sprites: x in its texels, y 0..1 its height
@@ -6362,7 +6360,7 @@ impl App {
                 if force_final {
                     cam.floor_clip = Some([-1e6, 1e6, -(force_final_floor_z(&view) as f32) / kumite_game::UNITS, 1e6]);
                 }
-                // Tekken 3's floor: its vertices' colours as the PS1 works them out each frame, on the game's camera
+                // the floor: its vertices' colours as the game works them out each frame, on the game's camera
                 cam.floor_shades = scene.floor_shading.as_ref().map(|l| {
                     let u = kumite_game::UNITS;
                     let xz = |p: glam::Vec3| [p.x.round() as i32, -p.z.round() as i32];
@@ -6641,7 +6639,8 @@ impl App {
             // (Tekken Tag's dust: blended at its texture's alpha, as the arenas' soft particles)
             let (atlas, mut others): (Vec<_>, Vec<_>) = v.sprites().into_iter().partition(|s| s.sheet == 0);
             effect_quads(&atlas, v.atlas(), &cam, &mut p_alpha, &mut p_add, &mut soft_alpha);
-            // (Tekken Tag's characters' own sheets)
+            // (Tekken Tag's characters' own sheets, filtered as the PS2 does; Tekken 2's sparks' as the PS1's cells)
+            let smooth = self.roster.ttt.is_some();
             others.sort_by_key(|s| s.sheet);
             let mut ids: Vec<usize> = others.iter().map(|s| s.sheet).chain(v.ribbons.iter().map(|b| b.sheet)).collect();
             ids.sort_unstable();
@@ -6649,7 +6648,7 @@ impl App {
             for id in ids {
                 let Some((file, cols, rows)) = v.data.as_ref().and_then(|d| d.sheets.get(id.wrapping_sub(1))) else { continue };
                 let root = &self.assets.root;
-                let Some(t) = self.effect_sheets.entry(file.clone()).or_insert_with(|| effect_atlas(r, &root.join("pictures/effects").join(file), true)).clone() else { continue };
+                let Some(t) = self.effect_sheets.entry(file.clone()).or_insert_with(|| effect_atlas(r, &root.join("pictures/effects").join(file), smooth)).clone() else { continue };
                 let (mut a, mut b) = (Vec::new(), Vec::new());
                 let group: Vec<_> = others.iter().filter(|s| s.sheet == id).copied().collect();
                 // (Tekken 3's half-blended gas on Tekken 3's sheet: at its colour's alpha, a half)
@@ -7580,34 +7579,34 @@ fn stage_lights(gd: &Path) -> std::collections::HashMap<usize, (Option<kumite_re
         .flatten()
         .filter_map(|s| {
             let id = s["id"].as_u64()? as usize;
-            let Some(l) = s.get("light") else {
-                // a stage without a light table: its own shadow entry (towards the light, y up), if any
-                let sh = s.get("shadow")?;
+            // the stage's own shadow entry (towards the light, y up), if any: Tekken Tag's, Tekken 2's
+            let own = s.get("shadow").map(|sh| {
                 let t = &sh["toward"];
                 let toward = glam::Vec3::new(f(&t[0]), f(&t[1]), f(&t[2])).normalize_or_zero();
                 // (Tekken Tag's: the floor darkened by its `alpha`)
                 let alpha = sh["alpha"].as_f64().map(|a| a.clamp(0.0, 1.0) as f32);
-                return Some((id, (ttt_light(&s["lights"]), Some(kumite_render::Shadow { toward, floor: 0.0, colour: rgb(&sh["colour"]), alpha }), None)));
+                kumite_render::Shadow { toward, floor: 0.0, colour: rgb(&sh["colour"]), alpha }
+            });
+            let Some(l) = s.get("light") else {
+                return Some((id, (ttt_light(&s["lights"]), Some(own?), None)));
             };
             let amb = (l["ambient"].as_u64()? >> 4) as f32 / 256.0;
-            let key = &l["key_color_rgb"];
-            let mat = &l["material_rgbc"];
+            let v3 = |v: &serde_json::Value| glam::Vec3::new(f(&v[0]), f(&v[1]), f(&v[2]));
             let kd = &l["key_direction_raw"];
             let toward = glam::Vec3::new(-f(&kd[0]), f(&kd[1]), f(&kd[2])).normalize_or_zero();
-            let light = kumite_render::StageLight {
-                ambient: glam::Vec3::splat(amb),
-                key: glam::Vec3::new(f(&key[0]), f(&key[1]), f(&key[2])) / 256.0,
-                toward,
-                material: glam::Vec3::new(f(&mat[0]), f(&mat[1]), f(&mat[2])) / 128.0,
-                more: None,
-            };
+            let key = v3(&l["key_color_rgb"]) / 256.0;
+            // (light 3 from above: Tekken 2's own colour (0x800709A4), pulsing on Hong Kong; Tekken 3's half the key)
+            let bytes = |v: &serde_json::Value| [0, 1, 2].map(|k| v[k].as_u64().unwrap_or(0).min(255) as u8);
+            let pulse = l.get("fill_pulse").map(|p| (bytes(&p["from"]), bytes(&p["to"]), p["step"].as_u64().unwrap_or(0) as u32));
+            let fill = l.get("fill_rgb").map_or(key * 0.5, |c| v3(c) / 256.0);
+            let light = kumite_render::StageLight { ambient: glam::Vec3::splat(amb), key, toward, material: v3(&l["material_rgbc"]) / 128.0, fill, pulse, more: None };
             let sa = &l["shadow_angles"];
             let turn = |v: f32| v * std::f32::consts::TAU / 4096.0;
             let (b, a) = (turn(f(&sa[0])), turn(f(&sa[1])));
             // (the game's axes to the metres': y up, z flipped)
             let shadow = kumite_render::Shadow { toward: glam::Vec3::new(a.cos() * b.cos(), b.sin(), -(a.sin() * b.cos())), floor: 0.0, colour: rgb(&l["unknown_10"]), alpha: None };
-            let blob = [0, 1, 2].map(|k| l["unknown_18"][k].as_u64().unwrap_or(0) as u8);
-            Some((id, (Some(light), Some(shadow), Some(blob))))
+            let blob = l.get("unknown_18").map(|b| [0, 1, 2].map(|k| b[k].as_u64().unwrap_or(0) as u8));
+            Some((id, (Some(light), Some(own.unwrap_or(shadow)), blob)))
         })
         .collect()
 }
@@ -7616,7 +7615,15 @@ fn stage_lights(gd: &Path) -> std::collections::HashMap<usize, (Option<kumite_re
 fn ttt_light(ls: &serde_json::Value) -> Option<kumite_render::StageLight> {
     let v = |a: &serde_json::Value| glam::Vec3::new(art::num(&a[0]), art::num(&a[1]), art::num(&a[2]));
     let lit = |k: usize| (v(&ls["colour"][k]) / 128.0, v(&ls["toward"][k]));
-    ls.is_object().then(|| kumite_render::StageLight { ambient: v(&ls["ambient"]) / 128.0, key: lit(0).0, toward: lit(0).1, material: glam::Vec3::ONE, more: Some([lit(1), lit(2)]) })
+    ls.is_object().then(|| kumite_render::StageLight {
+        ambient: v(&ls["ambient"]) / 128.0,
+        key: lit(0).0,
+        toward: lit(0).1,
+        material: glam::Vec3::ONE,
+        fill: glam::Vec3::ZERO,
+        pulse: None,
+        more: Some([lit(1), lit(2)]),
+    })
 }
 
 /// Tekken Tag's scenes' lights by arena (stages.json `scene_lights`, 0x455170: a fight's fighters and an ending's
@@ -7636,8 +7643,21 @@ fn force_message(head: &str, score: u32, players: &[(usize, u32)]) -> Screen {
 }
 
 /// The stage's light and the fighters' shadows on a camera.
+/// Tekken 2's Hong Kong: light 3 goes from colour `a` to `b` and back with the floor's neon on `frame` (0x80070F74,
+/// 0x80082664): f = (cos p + 0x1000) / 8 of 1024, p = `step` a frame; each byte a + ((b - a) f + 0x200) / 1024, cut
+/// toward 0.
+fn pulse_colour(a: [u8; 3], b: [u8; 3], step: u32, frame: u64) -> [u8; 3] {
+    let f = (kumite_sim::ball::cos12(((u64::from(step) * frame) & 0xFFF) as i32) + 0x1000) / 8;
+    std::array::from_fn(|k| (i32::from(a[k]) + ((i32::from(b[k]) - i32::from(a[k])) * f + 0x200) / 1024).clamp(0, 255) as u8)
+}
+
 fn scene_lighting(cam: &mut Camera, scene: &Scene) {
     cam.light = scene.light;
+    if let Some(l) = cam.light.as_mut() {
+        if let Some((a, b, step)) = l.pulse {
+            l.fill = glam::Vec3::from(pulse_colour(a, b, step, scene.frame).map(|c| f32::from(c) / 256.0));
+        }
+    }
     // (a bolt of arena 4's lightning near the screen's centre: lights 0 and 1 with x and z negated, 0x353758)
     if let (Some(l), true) = (cam.light.as_mut(), scene.weather.as_ref().is_some_and(|w| w.lit())) {
         let flip = |v: glam::Vec3| glam::Vec3::new(-v.x, v.y, -v.z);
@@ -7764,10 +7784,6 @@ fn stage_view(cam: &mut Camera, scene: &Scene, pair: [glam::Vec3; 2], free_cam: 
     if scene.walls.is_some() || scene.cutaway {
         let at = |i: usize| glam::Vec3::new(pair[i].x, 0.0, pair[i].z);
         cam.cutaway = Some(([at(0), at(1)], 0.5));
-    }
-    if let Some((mode, shade, table)) = scene.floor_light {
-        let f = |i: usize| [pair[i].x, pair[i].z];
-        cam.floor_light = Some(kumite_render::FloorLight { mode, shade, fighters: [f(0), f(1)], table });
     }
     if let Some([tile, n]) = scene.floor_patch {
         let (cx, cz) = ((mid.x / tile).round() * tile, (mid.z / tile).round() * tile);
@@ -8069,6 +8085,21 @@ impl App {
         self.refit();
         // (applied: later refits keep what the player chooses)
         self.graphics_preset = None;
+    }
+
+    /// The Game data screen's window taken over (made at that screen's size, windowed): the settings' size, full
+    /// screen and rendering put on it, as a window of the game's own is made with them.
+    pub(crate) fn take_window(&mut self) {
+        if let Some(w) = &self.window {
+            self.graphics.apply(w);
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.fullscreen_pending = self.graphics.display != graphics::DisplayMode::Window;
+        }
+        if let Some(r) = self.renderer.as_mut() {
+            r.set_settings(self.graphics.render());
+        }
     }
 
     /// The display and the GPU as they are now (the window may have moved to another screen, the page resized).
@@ -9928,6 +9959,17 @@ fn run(root: std::path::PathBuf, args: Vec<String>) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    /// #352: Hong Kong's light 3 from green (cos 1, p 0) through yellow to red (p 0x800) and back, as 0x80082664
+    /// blends it (p 0x400: f 512, 255 - 127).
+    #[test]
+    fn hong_kong_light_pulses_red_and_green() {
+        let at = |frame| super::pulse_colour([255, 0, 0], [0, 255, 0], 0x11, frame);
+        // (17 x 241 = 4097: p 1 again)
+        assert_eq!([at(0), at(241)], [[1, 255, 0], [1, 255, 0]]);
+        assert_eq!(super::pulse_colour([255, 0, 0], [0, 255, 0], 0x400, 1), [128, 128, 0]);
+        assert_eq!(super::pulse_colour([255, 0, 0], [0, 255, 0], 0x400, 2), [255, 0, 0]);
+    }
+
     /// #353, Gun Jack's flight looking up: an extra stage's drum is moved down the screen by tan(pitch) as the
     /// original's screen-space rows (not turned with the camera, which bends and tilts them); an arcade sky goes down
     /// past its `max_y`.

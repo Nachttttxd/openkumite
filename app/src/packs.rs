@@ -456,6 +456,21 @@ mod tests {
             // (the carousel is set back every 136 frames; the rotors turn on)
             let periods: Vec<_> = stage.sky.iter().filter_map(|m| if let Some(kumite_assets::Motion::Spin { period, .. }) = &m.motion { Some(*period) } else { None }).collect();
             assert_eq!(periods, if n == 3 { vec![Some(136)] } else { vec![None; moving(true)] }, "stage {n}");
+            // the floor lit as the arcade game lights it, by its floor table's mode: 1 a spotlight on each fighter, 2
+            // one on their midpoint, 0 the far floor's fade (kumite_game::floor's tests have its spotlights' values)
+            let l = stage.floor_shading.as_ref().unwrap_or_else(|| panic!("stage {n}: the floor's light"));
+            assert_eq!((l.mode, l.tile), ([0, 0, 0, 2, 0, 0, 1, 0, 2, 2, 0, 0, 1][n], 2500), "stage {n}");
+            // stage 4's fade as MAME's tekken3 colours it (0x801A9B80): roots (-283, -831) and (745, 561), the eye 4283
+            // from their midpoint; (x, z, the vertex's SZ, colour)
+            if n == 4 {
+                let want = [(-12500, 2500, 14624, 78), (-5000, -7500, 12278, 92), (-5000, -2500, 10089, 106), (0, -7500, 7796, 118), (0, -2500, 5607, 126), (2500, 0, 2271, 128)];
+                let depth = |x, z| want.iter().find(|w| (w.0, w.1) == (x, z)).map_or(0, |w| w.2);
+                let (centre, s) = kumite_game::floor::shades(l, [[-283, -831], [745, 561]], [231, -135 - 4283], depth, false, false, None);
+                assert_eq!(centre, [0, 0]);
+                for (x, z, _, c) in want {
+                    assert_eq!(s[((z / 2500 + 5) * 11 + x / 2500 + 5) as usize], c, "stage 4 at {x}, {z}");
+                }
+            }
         }
         run(&root, &Job::Remove(Part::Arcade), &|_| {}, &AtomicBool::new(false)).unwrap();
         assert!(State::of(&root, Game::T3).get(Part::Arcade).is_none());

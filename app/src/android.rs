@@ -183,6 +183,7 @@ impl Root {
                     Ok(mut app) => {
                         if let (Some(w), Some(r)) = (d.window.take(), d.renderer.take()) {
                             app.start(event_loop, w, r);
+                            app.take_window();
                         }
                         self.now = Now::Game(app);
                     }

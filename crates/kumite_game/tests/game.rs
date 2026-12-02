@@ -772,6 +772,36 @@ fn start_ends_every_win_pose_at_once() {
     }
 }
 
+/// #307: Xiaoyu's school uniform (costume slot 0x26, model 223) never plays her handstand (0xD67) but 0xD68 + the frame
+/// counter % 3 (0x8002D524); her other costumes do.
+#[test]
+fn xiaoyus_uniform_never_does_the_handstand() {
+    let Some(a) = assets() else { return };
+    let ms = moveset(&a, "moveset_07.json");
+    let poses: Vec<_> = kumite_game::bout::WIN_POSES.iter().map(|&p| ms.aliases.as_ref().unwrap()[p]).collect();
+    let square = Pad { buttons: 1, ..Pad::default() };
+    let mut seen = std::collections::BTreeSet::new();
+    for (model, lead) in [(223, 0), (223, 1), (223, 2), (127, 0)] {
+        let mut b = Bout::new(Game::load(&a, [model, MODEL_71]).unwrap(), kumite_game::ai_data(&a).unwrap(), 1, false);
+        // (the frame counter moved on: each run another pick)
+        b.frames += lead;
+        for _ in 0..60 * 60 {
+            if b.phase == Phase::Fight {
+                b.game.fight.fighters[1].health = 0;
+            }
+            b.step([square, Pad::default()]);
+            if let Phase::Result { winner: Some(0) } = b.phase {
+                break;
+            }
+        }
+        let f = &b.game.fight.fighters[0];
+        let k = poses.iter().position(|r| r.bank == f.current.bank && r.index == Some(f.current.index));
+        assert_eq!(k == Some(0), model == 127, "model {model}: pose {k:?}");
+        seen.insert(k);
+    }
+    assert_eq!(seen.len(), 4, "the uniform's three other poses and the handstand: {seen:?}");
+}
+
 /// A CPU that knocks out the human for the match: the loser shot, but in Team Battle and Survival (ctx+0xA) the
 /// CPU's win pose (PS1, t3sim45: GON WINS! after Yoshimitsu's K.O. in Team Battle).
 #[test]
@@ -2227,14 +2257,21 @@ fn extra_fighters_run_into_the_tackle_backdash_and_face_as_they_walk() {
 }
 
 /// The Tekken 2 fighters' heavy hits (21 or more) show a character spark and light the fighters, as Tekken 3's do:
-/// their donor's (Kazuya's Jin's, Jun's Julia's). They had the red spark and the particles alone.
+/// their own (block +4's frames on a picture of their own, Tekken 2's light: Kazuya's and Jun's 0x80056A8C rows,
+/// cyan), not their donor's (Jin's, Julia's); the Jacks' are their donor's, as in Tekken Tag's arcade game.
 #[test]
 fn extra_fighters_heavy_hits_show_a_character_spark_and_its_light() {
     let Some(a) = assets() else { return };
     let index: MovesetIndex = kumite_sim::data::load(&a.root.join("gamedata/movesets/index.json")).unwrap();
     let data = Vfx::new(&a).data.expect("effects.json");
+    if index.models.iter().any(|m| m.model_record == 906) {
+        let jack = &data.characters[&906];
+        assert!(jack.sheet == 0 && data.characters.values().any(|c| !std::ptr::eq(c, jack) && c.sheet == 0 && *c.strip.cells == *jack.strip.cells), "Jack-2: its donor's spark");
+    }
     for m in index.models.iter().filter(|m| [900, 938].contains(&m.model_record)) {
         let spark = data.characters.get(&m.model_record).unwrap_or_else(|| panic!("model {}: no character spark", m.model_record));
+        let sheet = data.sheets.get(spark.sheet.wrapping_sub(1)).map(|s| s.0.as_str());
+        assert_eq!((sheet, spark.light), (Some(format!("t2_spark_{}.png", m.model_record).as_str()), [0.0, 1.0, 1.0]), "model {}: its own spark and light", m.model_record);
         let ms = moveset(&a, &m.moveset_file);
         let heavy: Vec<usize> = (0..ms.moves.len()).filter(|&i| ms.moves[i].damage >= 21 && ms.moves[i].damage_type != 1 && ms.moves[i].anim.starts_with("t2m_")).collect();
         let mut lit = None;
@@ -2250,7 +2287,7 @@ fn extra_fighters_heavy_hits_show_a_character_spark_and_its_light() {
                     g.step([Pad::default(); 2]);
                     v.step(&g);
                     if g.fight.hits.iter().any(|h| h.attacker == 0 && !h.blocked && h.damage.max(h.base_damage) >= 21) {
-                        lit = v.hit_light().map(|l| (l, v.slots.iter().flatten().any(|s| *s.strip.cells == *spark.strip.cells)));
+                        lit = v.hit_light().map(|l| (l, v.slots.iter().flatten().any(|s| s.sheet == spark.sheet && *s.strip.cells == *spark.strip.cells)));
                         break 'out;
                     }
                 }
@@ -2301,6 +2338,40 @@ fn the_tekken_2_hong_kong_floor_lights_animate() {
     let Some(a) = assets() else { return };
     let Ok(stage) = a.stage(65) else { return eprintln!("skipping: no Tekken 2 pack") };
     assert_eq!(stage.channels.len(), 3);
+    // (#352) and they light the fighters: light 3 from above goes red to green and back with the neon (0x80070F74),
+    // over the stage's light 1 (0x800709A4: 200 grey towards angles 0xB00, 0xB00)
+    let stages: serde_json::Value = serde_json::from_slice(&std::fs::read(a.root.join("gamedata/stages.json")).unwrap()).unwrap();
+    let hk = stages["stages"].as_array().unwrap().iter().find(|s| s["id"] == 65).unwrap();
+    let l = &hk["light"];
+    assert_eq!(
+        (&l["fill_pulse"], &l["key_color_rgb"], &l["fill_rgb"]),
+        (&serde_json::json!({"from": [255, 0, 0], "to": [0, 255, 0], "step": 17}), &serde_json::json!([200, 200, 200]), &serde_json::json!([100, 100, 100]))
+    );
+}
+
+/// Tekken 2's floors lit per vertex as its floor routines colour them (0x8008364C, 0x80082E60): Yoshimitsu's stage
+/// (67) a spotlight on the fighters' midpoint on 2000-unit tiles (min(0xC0, 0x7A120000 / d²)), Heihachi's (66) one
+/// on each fighter (0x8000000 / d²), Lei's (65) the far fade from the depth 10000, rounded toward 0.
+#[test]
+fn tekken_2_floors_lit_per_vertex_as_tekken_2() {
+    let Some(a) = assets() else { return };
+    let Ok(stage) = a.stage(67) else { return eprintln!("skipping: no Tekken 2 pack") };
+    let l = stage.floor_shading.expect("Yoshimitsu's floor light");
+    let roots = [[-1000, 300], [1000, -300]];
+    let (centre, s) = kumite_game::floor::shades(&l, roots, [0, -5000], |_, _| 0, false, false, None);
+    assert_eq!((l.mode, l.tile, centre), (2, 2000, [0, 0]));
+    // (x, z, colour): the midpoint (0, 0); 2000² → 512 → 192; (4000, 2000): 0x7A120000 / 2e7 = 102
+    for (x, z, c) in [(0, 0, 192), (4000, 2000, 102), (-6000, 0, 56), (10000, 10000, 10)] {
+        assert_eq!(s[((z / 2000 + 5) * 11 + x / 2000 + 5) as usize], c, "at {x}, {z}");
+    }
+    let l = a.stage(66).unwrap().floor_shading.expect("Heihachi's floor light");
+    let (_, s) = kumite_game::floor::shades(&l, roots, [0, -5000], |_, _| 0, false, false, None);
+    // (2000, 0): 0x8000000 / (1000² + 300²) + 0x8000000 / (3000² + 300²) = 123 + 14
+    assert_eq!((l.mode, s[5 * 11 + 6]), (1, 137));
+    let l = a.stage(65).unwrap().floor_shading.expect("Lei's floor light");
+    let (_, s) = kumite_game::floor::shades(&l, roots, [0, -5000], |_, _| 0xFFFF, false, false, None);
+    // (the far fade's last entry 127 x -64 / 128 = -63.5: -63)
+    assert_eq!((l.mode, l.shade, l.fade_near, s[0]), (0, -64, Some(10000), 65));
 }
 
 /// Every Tekken 2 fighter's every throw (the 1+3 / 2+4 attempts and the command throws, each link of their lists:
