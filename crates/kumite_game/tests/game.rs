@@ -2338,6 +2338,15 @@ fn the_tekken_2_hong_kong_floor_lights_animate() {
     let Some(a) = assets() else { return };
     let Ok(stage) = a.stage(65) else { return eprintln!("skipping: no Tekken 2 pack") };
     assert_eq!(stage.channels.len(), 3);
+    // (#352) and they light the fighters: light 3 from above goes red to green and back with the neon (0x80070F74),
+    // over the stage's light 1 (0x800709A4: 200 grey towards angles 0xB00, 0xB00)
+    let stages: serde_json::Value = serde_json::from_slice(&std::fs::read(a.root.join("gamedata/stages.json")).unwrap()).unwrap();
+    let hk = stages["stages"].as_array().unwrap().iter().find(|s| s["id"] == 65).unwrap();
+    let l = &hk["light"];
+    assert_eq!(
+        (&l["fill_pulse"], &l["key_color_rgb"], &l["fill_rgb"]),
+        (&serde_json::json!({"from": [255, 0, 0], "to": [0, 255, 0], "step": 17}), &serde_json::json!([200, 200, 200]), &serde_json::json!([100, 100, 100]))
+    );
 }
 
 /// Tekken 2's floors lit per vertex as its floor routines colour them (0x8008364C, 0x80082E60): Yoshimitsu's stage

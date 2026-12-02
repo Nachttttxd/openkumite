@@ -101,14 +101,18 @@ pub struct Shadow {
 }
 
 /// A stage's light for the fighters (the original's per-stage table 0x80096C78, NCCS): the ambient, the key light's
-/// colour and the direction towards it (metres' axes), the material colour (128 = 1); a fill straight from above at
-/// half the key colour.
+/// colour and the direction towards it (metres' axes), the material colour (128 = 1); a fill straight from above in
+/// `fill` (Tekken 3's: half the key colour).
 #[derive(Clone, Copy, Debug)]
 pub struct StageLight {
     pub ambient: Vec3,
     pub key: Vec3,
     pub toward: Vec3,
     pub material: Vec3,
+    pub fill: Vec3,
+    /// Tekken 2's Hong Kong: the fill's colour goes from the first to the second and back, its phase on a 4096 turn
+    /// stepped by the third a frame (0x80070F74).
+    pub pulse: Option<([u8; 3], [u8; 3], u32)>,
     /// Tekken Tag's: its two other lights (colour, towards each), and no fill from above.
     pub more: Option<[(Vec3, Vec3); 2]>,
 }
@@ -284,6 +288,7 @@ struct Globals {
     key_color: [f32; 4], // the stage light's key colour, w = 1 when there is one
     ambient: [f32; 4],
     material: [f32; 4],
+    fill: [f32; 4],
     shadow: [f32; 4], // the light's x / y and z / y, the floor's height, 1 = on
     shadow_colour: [f32; 4],
     // Tekken Tag's shadow picture: its centre's x, z (metres), 1 / its half size, the darkening (0: none)
@@ -1628,6 +1633,7 @@ impl Renderer {
             key_color: cam.light.map_or([0.0; 4], |l| [l.key.x, l.key.y, l.key.z, if l.more.is_some() { 2.0 } else { 1.0 }]),
             ambient: cam.light.map_or([0.0; 4], |l| l.ambient.extend(0.0).to_array()),
             material: cam.light.map_or([0.0; 4], |l| l.material.extend(0.0).to_array()),
+            fill: cam.light.map_or([0.0; 4], |l| l.fill.extend(0.0).to_array()),
             shadow: cam.shadow.filter(|s| s.toward.y > 0.05).map_or([0.0; 4], |s| [s.toward.x / s.toward.y, s.toward.z / s.toward.y, s.floor, 1.0]),
             shadow_map: map_shadow.map_or([0.0; 4], |a| [cam.target.x, cam.target.z, 1.0 / SHADOW_HALF, a]),
             floor_levels: cam.floor_levels.map_or([0.0; 4], |l| l.limits),

@@ -18,10 +18,12 @@ struct Globals {
     // a level laid along a route (Force's extra stages): above the floor, nothing beyond z = x (the camera's
     // side) is drawn (y = 1: on); z: Tekken Tag's scenery not drawn nearer (Camera::scenery_cut)
     near_cut: vec4<f32>,
-    // the stage's light for the fighters (w = 1 when there is one): key colour, ambient, material (128 = 1)
+    // the stage's light for the fighters (w = 1 when there is one): key colour, ambient, material (128 = 1), the fill
+    // from above
     key_color: vec4<f32>,
     ambient: vec4<f32>,
     material: vec4<f32>,
+    fill: vec4<f32>,
     // the fighters' shadows: the light's x / y and z / y, the floor's height, w = 1 when on; their colour (a: alpha)
     shadow: vec4<f32>,
     shadow_colour: vec4<f32>,
@@ -570,7 +572,7 @@ fn lit(i: VsOut, t: vec3<f32>) -> vec3<f32> {
     // the hit light: a second light at the hit, in the attacker's colour, fading over 48 frames
     let to_hit = normalize(g.hit_pos.xyz - i.world + vec3(0.0, 0.0001, 0.0));
     if (g.key_color.w > 0.5) {
-        // the stage's light (NCCS): ambient + key × max(0, n·L) + a fill from above at half the key; times the
+        // the stage's light (NCCS): ambient + key × max(0, n·L) + a fill from above; times the
         // material (128 = 1) and the texture
         var n = flat;
         if (dot(i.normal, i.normal) > 1e-8) {
@@ -582,7 +584,7 @@ fn lit(i: VsOut, t: vec3<f32>) -> vec3<f32> {
             // modulation saturating at 255
             return min(t * i.color.rgb, vec3(1.0));
         }
-        let lum = g.ambient.rgb + g.key_color.rgb * max(0.0, dot(n, g.light_dir.xyz)) + 0.5 * g.key_color.rgb * max(0.0, n.y);
+        let lum = g.ambient.rgb + g.key_color.rgb * max(0.0, dot(n, g.light_dir.xyz)) + g.fill.rgb * max(0.0, n.y);
         return min(t * (g.material.rgb * lum + hit), vec3(1.0));
     }
     let l = abs(dot(flat, g.light_dir.xyz));
