@@ -772,6 +772,36 @@ fn start_ends_every_win_pose_at_once() {
     }
 }
 
+/// #307: Xiaoyu's school uniform (costume slot 0x26, model 223) never plays her handstand (0xD67) but 0xD68 + the frame
+/// counter % 3 (0x8002D524); her other costumes do.
+#[test]
+fn xiaoyus_uniform_never_does_the_handstand() {
+    let Some(a) = assets() else { return };
+    let ms = moveset(&a, "moveset_07.json");
+    let poses: Vec<_> = kumite_game::bout::WIN_POSES.iter().map(|&p| ms.aliases.as_ref().unwrap()[p]).collect();
+    let square = Pad { buttons: 1, ..Pad::default() };
+    let mut seen = std::collections::BTreeSet::new();
+    for (model, lead) in [(223, 0), (223, 1), (223, 2), (127, 0)] {
+        let mut b = Bout::new(Game::load(&a, [model, MODEL_71]).unwrap(), kumite_game::ai_data(&a).unwrap(), 1, false);
+        // (the frame counter moved on: each run another pick)
+        b.frames += lead;
+        for _ in 0..60 * 60 {
+            if b.phase == Phase::Fight {
+                b.game.fight.fighters[1].health = 0;
+            }
+            b.step([square, Pad::default()]);
+            if let Phase::Result { winner: Some(0) } = b.phase {
+                break;
+            }
+        }
+        let f = &b.game.fight.fighters[0];
+        let k = poses.iter().position(|r| r.bank == f.current.bank && r.index == Some(f.current.index));
+        assert_eq!(k == Some(0), model == 127, "model {model}: pose {k:?}");
+        seen.insert(k);
+    }
+    assert_eq!(seen.len(), 4, "the uniform's three other poses and the handstand: {seen:?}");
+}
+
 /// A CPU that knocks out the human for the match: the loser shot, but in Team Battle and Survival (ctx+0xA) the
 /// CPU's win pose (PS1, t3sim45: GON WINS! after Yoshimitsu's K.O. in Team Battle).
 #[test]

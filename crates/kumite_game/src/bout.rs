@@ -1004,6 +1004,9 @@ impl Bout {
                         self.game.pose_places(w, false, aliases);
                     }
                     None => {
+                        // Xiaoyu's school uniform (costume slot 0x26, model 223) never does 0xD67, her handstand:
+                        // 0xD68 + the frame counter % 3 instead (0x8002D524)
+                        let pick = if pick == 0 && self.game.bodies[w].model_record == 71 + 4 * 0x26 { 1 + (self.frames % 3) as usize } else { pick };
                         let (win, f) = (motions.win, &mut self.game.fight.fighters[w]);
                         if !f.play_alias(win.get(pick).copied().unwrap_or(WIN_POSES[0])) {
                             f.play_alias(win.first().copied().unwrap_or(WIN_POSES[0]));
