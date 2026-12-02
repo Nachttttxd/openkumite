@@ -742,7 +742,9 @@ impl Roster {
             }),
             ttt: crate::ttt::Data::load(
                 &roster,
-                &read("../stages/index.json"),
+                // (beside gamedata/, not through "..": a browser's conversion keeps its files by plain paths, and found
+                // no arenas, every fight on arena 0)
+                &gamedata.parent().and_then(|root| kumite_fs::read(&root.join("stages/index.json")).ok()).and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default(),
                 &read("rounds.json"),
                 kumite_fs::exists(&gamedata.join("endings.json")).then(|| kumite_game::ending::EndingData::load(gamedata).map_err(|e| log::warn!("endings.json: {e:#}")).ok()).flatten(),
                 match gamedata.parent() {
