@@ -1643,6 +1643,9 @@ impl Renderer {
         }
         // Tekken Tag's shadows: their darkening, when there are some to draw
         let map_shadow = cam.shadow.filter(|s| s.toward.y > 0.05).and_then(|s| s.alpha);
+        // TEST (shadows-off branch): every shadow pass below is disabled, to measure
+        // the upper bound for any shadow lever. Revert this before merging.
+        let shadows_off = true;
         // (Tekken Tag's: in the frame's sRGB bytes, where it has a plain view)
         let gamma = cam.gamma && !self.overlay_format().is_srgb();
         let g = Globals {
@@ -1993,7 +1996,7 @@ impl Renderer {
                 pass.draw(0..3, 0..1);
             }
         }
-        if map_shadow.is_some() {
+        if map_shadow.is_some() && !shadows_off {
             let view = self.shadow_map.create_view(&Default::default());
             let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("shadow picture"),
@@ -2025,7 +2028,7 @@ impl Renderer {
             let mut pass = begin(&mut enc, pass_desc("characters", false));
             pass.set_bind_group(0, &self.globals_group, &[]);
             // the shadows first, on the floor under the fighters
-            if map_shadow.is_some() {
+            if map_shadow.is_some() && !shadows_off {
                 // Tekken Tag's: the floor darkened under the shadow picture
                 pass.set_pipeline(&pipes.floor_shadow_pipeline);
                 pass.set_bind_group(1, &self.shadow_map_group, &[]);
@@ -2035,7 +2038,7 @@ impl Renderer {
                     pass.draw_indexed(0..m.count, 0, 0..1);
                     stats.draw_calls += 1;
                 }
-            } else if cam.shadow.is_some_and(|s| s.toward.y > 0.05) {
+            } else if !shadows_off && cam.shadow.is_some_and(|s| s.toward.y > 0.05) {
                 pass.set_pipeline(&pipes.shadow_pipeline);
                 for m in models {
                     let Some((vbuf, ibuf, count)) = &m.shadow else { continue };
