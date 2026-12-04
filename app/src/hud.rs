@@ -32,9 +32,8 @@ pub struct HudInfo {
     pub time_base: Option<u32>,
     /// Team Battle / Survival: the text shown for the whole intro instead of the round.
     pub intro: Option<(String, usize, u32, f32, f32)>,
-    /// Team Battle: per side the team's size, the members defeated, and whether the last one lost just now (its
-    /// icon blinks).
-    pub team: Option<[(usize, usize, bool); 2]>,
+    /// Team Battle: per side the team's size and the members defeated.
+    pub team: Option<[(usize, usize); 2]>,
     /// Force: no result text after the K.O. (STAGE CLEAR!! and the tally instead).
     pub no_result: bool,
     /// Ball 2 ON 2: each side's partner's model record and costume (its bar and name under its side's).
@@ -647,18 +646,18 @@ impl Hud {
             }
             timer(d, &painter, &v, art, bout.game.fight.clock);
             // Team Battle: a person icon per member instead of the gems (record 5 0x800B1764): green still to
-            // fight, purple with a red slash defeated, the one who just lost blinking
+            // fight, purple with a red slash defeated, the one losing the match slashed and blinking
             if let Some(team) = &info.team {
                 let tm = &d.team;
                 let ([w, h], [sw, sh]) = (tm.size, tm.slash_size);
-                for (i, &(size, down, just)) in team.iter().enumerate() {
+                for (i, &(size, down)) in team.iter().enumerate() {
+                    let out = bout.wins[1 - i] >= bout.rounds_to_win;
                     for k in 0..size {
                         let [x, qw] = tm.icon_x(i, k);
-                        let lost = k < down;
-                        let blink = just && k + 1 == down && self.state.frame & 0x10 == 0;
-                        let t = Tex { clut: Some(tm.cluts[usize::from(lost && !blink)]), ..tm.icon };
+                        let (slashed, grey) = team_icon(k, down, out, self.state.frame);
+                        let t = Tex { clut: Some(tm.cluts[usize::from(grey)]), ..tm.icon };
                         art.quad(&painter, &v, src, &t, w, h, [x, tm.y, qw, h as f32], [Color32::WHITE; 4]);
-                        if lost && !blink {
+                        if slashed {
                             art.sprite(&painter, &v, src, &tm.slash, sw, sh, x, tm.slash_y, Color32::WHITE);
                         }
                     }
@@ -913,6 +912,17 @@ fn bar_step(shown: i32, trail: i32, target: i32) -> (i32, i32) {
     (next, trail.max(next))
 }
 
+/// Team Battle's member icon `k`, `down` members of the side defeated, `out` once the other side has the match:
+/// (slashed, in the defeated colours). The member losing the match is slashed and blinks from the K.O. on (0x800B1C2C
+/// reads the match's outcome, 0x800AFF71); in the next fight it is one of the defeated, still.
+fn team_icon(k: usize, down: usize, out: bool, frame: u32) -> (bool, bool) {
+    let slashed = k < down || (out && k == down);
+    (slashed, k < down || (slashed && frame & 0x10 == 0))
+}
+
+/// The widest of Tekken 3's name pictures (YOSHIMITSU's, 76 pixels).
+const NAME_W: f32 = 76.0;
+
 /// A name plate (0x8004E8B4 / Force 0x800B32AC): the model's name picture on a shaded plate in the costume's
 /// colours, its left edge at `x` (or its right edge, when `right`), at `y`. A sheet of names (Force's
 /// soldiers, one 16-row name per costume) shows its costume's row. Returns the name's width (None: nothing drawn).
@@ -925,12 +935,14 @@ pub fn name_plate(d: &HudData, painter: &egui::Painter, v: &View, art: &Art, mod
     let [ph, pdy, pad] = d.plate;
     let Some([w, h]) = art.indexed_size(&file) else {
         // an extra fighter has no name picture: its name in the HUD font in the name pictures' colours (their
-        // CLUT shades its glyphs alike: 1 the light face .. 0xA / 0xB the outline), on the plate strip
+        // CLUT shades its glyphs alike: 1 the light face .. 0xA / 0xB the outline), on the plate strip, narrowed to
+        // the widest name picture's width (Team Battle's eight icons come up to that plate)
         let name = d.extra_names.get(&model)?;
-        let w = art.text_w(0, name);
+        let full = art.text_w(0, name);
+        let w = full.min(NAME_W);
         let x = if right { x - w } else { x };
         art.quad(painter, v, &["exe"], &strip, 1, ph as u32, [x - pad, y + pdy, w + 2.0 * pad, ph], [Color32::WHITE; 4]);
-        art.text_clut(painter, v, 0, clut, x, y, name, Color32::WHITE);
+        art.text_clut(painter, v, 0, clut, x, y, w / full.max(1.0), name, Color32::WHITE);
         return Some(w);
     };
     let (w, sheet) = (w as f32, h > 16);
@@ -995,6 +1007,30 @@ mod tests {
                 assert_eq!((a.min(b), a.max(b)), (x, x + 10.0), "side {i}, member {k}");
             }
         }
+    }
+
+    /// Team Battle: the member who lost blinks only once the match is decided, not through the next fight (#414).
+    #[test]
+    fn the_losing_member_blinks_only_until_the_next_fight() {
+        let frames = |k, down, out| [0, 0x10].map(|f| team_icon(k, down, out, f));
+        assert_eq!(frames(1, 1, false), [(false, false); 2], "the next fight: the new member green and still");
+        assert_eq!(frames(0, 1, false), [(true, true); 2], "the one defeated before: slashed and still");
+        assert_eq!(frames(1, 1, true), [(true, true), (true, false)], "the match lost: slashed and blinking");
+        assert_eq!(frames(2, 1, true), [(false, false); 2], "the members after it: green");
+    }
+
+    /// #423: a name plate as wide as the widest name picture stays clear of Team Battle's eighth member icon on
+    /// either side (an extra fighter's name is narrowed to it).
+    #[test]
+    fn the_widest_name_plate_clears_eight_team_icons() {
+        let p = crate::test_assets().join("gamedata/screens.json");
+        let Ok(b) = kumite_fs::read(&p) else { return };
+        let d = HudData::load(&serde_json::from_slice(&b).unwrap(), &Value::Null);
+        let pad = d.plate[2];
+        let (a, b) = crate::art::span(d.team.icon_x(0, 7)[0], d.team.icon_x(0, 7)[1]);
+        assert!(d.name_x[0] + NAME_W + pad <= a.min(b) + 1.0, "P1's plate reaches the eighth icon at {}", a.min(b));
+        let (a, b) = crate::art::span(d.team.icon_x(1, 7)[0], d.team.icon_x(1, 7)[1]);
+        assert!(d.name_x[1] - NAME_W - pad >= a.max(b) - 1.0, "P2's plate reaches the eighth icon at {}", a.max(b));
     }
 
     /// The blink over a bar (0x8004EEE8): PUSH Pn START while frame & 0x30, FREE PLAY in the frames of 0x40, as the

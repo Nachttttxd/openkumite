@@ -168,14 +168,17 @@ fn shadow_vertex(pos: vec3<f32>, uv: vec2<f32>, joints: vec4<u32>, weights: vec4
     var o: VsOut;
     o.clip = g.view_proj * vec4(p, 1.0);
     o.uv = uv;
-    o.color = vec4(1.0);
+    // (its height over the floor's plane, for the shadow picture)
+    o.color = vec4(h);
     o.world = p;
     o.normal = vec3(0.0);
     return o;
 }
 
 // Tekken Tag's shadow picture (0x342390): a fighter's silhouette moved along the light onto the floor's plane,
-// seen along the light.
+// seen along the light; each texel the fighter's highest point on that line (`shadow_height`), so a floor lower
+// than it takes the shadow (steps, a lower level) and a face higher (a wall above it, a raised floor nearer the
+// light) does not.
 @vertex
 fn vs_shadow_map(@location(0) pos: vec3<f32>, @location(1) uv: vec2<f32>,
                  @location(2) joints: vec4<u32>, @location(3) weights: vec4<f32>, @location(4) normal: vec3<f32>) -> VsOut {
@@ -200,7 +203,12 @@ fn shadow_picture_at(p: vec3<f32>) -> vec2<f32> {
 
 @fragment
 fn fs_shadow_map(i: VsOut) -> @location(0) vec4<f32> {
-    return vec4(1.0);
+    return vec4((clamp(i.color.x, -0.9, 4.0) + 1.0) / 5.0);
+}
+
+// A shadow picture texel's height (m over the floor's plane; below -1: no fighter there).
+fn shadow_height(v: f32) -> f32 {
+    return select(-1000.0, v * 5.0 - 1.0, v > 0.0);
 }
 
 // The floor drawn again over itself (0x342128: the game draws it with the shadow picture projected along the light),
@@ -208,8 +216,11 @@ fn fs_shadow_map(i: VsOut) -> @location(0) vec4<f32> {
 @vertex
 fn vs_floor_shadow(@location(0) pos: vec3<f32>, @location(1) uv: vec2<f32>, @location(2) color: vec4<f32>,
                    @location(3) cell: vec4<f32>, @location(4) normal: vec4<f32>) -> VsOut {
-    var o = static_vertex(pos, uv, color, cell, normal);
+    var o = static_vertex(pos, uv, color, cell, normal, g.floor);
     o.clip.z = o.clip.z - 0.00002 * o.clip.w;
+    // (not Eddy's grass, its levels past the ground: 0x3415D4 lays its cells without 0x341218's shadow flags,
+    // +0x148, read by 0x340E28's shadow pass; the ground under it takes the shadows)
+    if (g.grass_info.w > 0.5 && cell.w > 0.5 && cell.z > 0.5) { o.dropped = 1.0; }
     return o;
 }
 
@@ -217,19 +228,34 @@ fn vs_floor_shadow(@location(0) pos: vec3<f32>, @location(1) uv: vec2<f32>, @loc
 // darkening) under each (ALPHA 0x46: Cd - Cd x As, As the arena's TA1), in the displayed colours.
 @fragment
 fn fs_floor_shadow(i: VsOut) -> @location(0) vec4<f32> {
-    if (i.dropped > 0.0) { discard; }
+    // (a face standing up (a wall) above a step's half metre takes none)
+    let n = cross(dpdx(i.world), dpdy(i.world));
+    let h = i.world.y - g.shadow.z;
+    if (i.dropped > 0.0 || (n.y * n.y < 0.25 * dot(n, n) && h > 0.5)) { discard; }
     let uv = 0.5 + 0.5 * shadow_picture_at(i.world);
-    var f = shadow_at(uv);
+    var f = shadow_at(uv, h);
     if (g.enhance.x > 0.5) {
         // (OpenKumite's soft shadows: the factor averaged over four filtered taps 3 cm apart)
         let d = 0.5 * 0.015 * g.shadow_map.z;
-        f = 0.25 * (shadow_at(uv + vec2(-d, -d)) + shadow_at(uv + vec2(d, -d)) + shadow_at(uv + vec2(-d, d)) + shadow_at(uv + vec2(d, d)));
+        f = 0.25 * (shadow_at(uv + vec2(-d, -d), h) + shadow_at(uv + vec2(d, -d), h) + shadow_at(uv + vec2(-d, d), h) + shadow_at(uv + vec2(d, d), h));
     }
     return vec4(select(srgb_to_linear(vec3(f)), vec3(f), g.gamma.x > 0.5), 1.0);
 }
 
-fn shadow_at(uv: vec2<f32>) -> f32 {
-    let c = textureSample(tex, samp, clamp(uv, vec2(0.0), vec2(1.0)));
+// The darkening at `uv` of a point `h` over the floor's plane: each fighter's where it rises above the point along
+// the light (a picture step, 2 cm, over it), its four texels about `uv` blended as a linear filter blends them.
+fn shadow_at(uv: vec2<f32>, h: f32) -> f32 {
+    let size = vec2<f32>(textureDimensions(tex));
+    let t = clamp(uv, vec2(0.0), vec2(1.0)) * size - 0.5;
+    let w = t - floor(t);
+    var c = vec4(0.0);
+    for (var k = 0; k < 4; k++) {
+        let o = vec2(f32(k & 1), f32(k >> 1u));
+        let at = clamp(vec2<i32>(floor(t) + o), vec2(0), vec2<i32>(size) - 1);
+        let s = textureLoad(tex, at, 0);
+        let above = vec4<f32>(vec4(shadow_height(s.r), shadow_height(s.g), shadow_height(s.b), shadow_height(s.a)) > vec4(h + 0.02));
+        c += mix(1.0 - w.x, w.x, o.x) * mix(1.0 - w.y, w.y, o.y) * above;
+    }
     let a = g.shadow_map.w * f32(all(uv >= vec2(0.0)) && all(uv <= vec2(1.0)));
     return (1.0 - a * c.r) * (1.0 - a * c.g) * (1.0 - a * c.b) * (1.0 - a * c.a);
 }
@@ -292,7 +318,14 @@ fn fs_blob(i: VsOut) -> @location(0) vec4<f32> {
 @vertex
 fn vs_static(@location(0) pos: vec3<f32>, @location(1) uv: vec2<f32>, @location(2) color: vec4<f32>,
              @location(3) cell: vec4<f32>, @location(4) normal: vec4<f32>) -> VsOut {
-    return static_vertex(pos, uv, color, cell, normal);
+    return static_vertex(pos, uv, color, cell, normal, g.floor);
+}
+
+// The effects' quads: at their world places, not moved with the floor's whole map periods (#426)
+@vertex
+fn vs_particle(@location(0) pos: vec3<f32>, @location(1) uv: vec2<f32>, @location(2) color: vec4<f32>,
+               @location(3) cell: vec4<f32>, @location(4) normal: vec4<f32>) -> VsOut {
+    return static_vertex(pos, uv, color, cell, normal, mat4x4<f32>(vec4(1.0, 0.0, 0.0, 0.0), vec4(0.0, 1.0, 0.0, 0.0), vec4(0.0, 0.0, 1.0, 0.0), vec4(0.0, 0.0, 0.0, 1.0)));
 }
 
 // Tekken Tag's arena: the texture coordinates its VU1 microcode makes (n.w, the batch's flags): 1 (0x16E) and 2
@@ -386,11 +419,11 @@ fn cut_near(depth: f32, cell: vec4<f32>) -> bool {
 
 // A stage mesh's vertex, moved with the floor; a floor cell's vertex of another level than its cell's, or of a cell
 // beyond the reach, goes off the picture (its triangle with it).
-fn static_vertex(pos: vec3<f32>, uv: vec2<f32>, color: vec4<f32>, cell: vec4<f32>, normal: vec4<f32>) -> VsOut {
+fn static_vertex(pos: vec3<f32>, uv: vec2<f32>, color: vec4<f32>, cell: vec4<f32>, normal: vec4<f32>, place: mat4x4<f32>) -> VsOut {
     var o: VsOut;
     let on = g.floor_cell.z > 0.5 && cell.w > 0.5;
     let shift = select(vec2(0.0), cell_shift(cell), on);
-    var p = (g.floor * vec4(pos.x + shift.x, pos.y, pos.z + shift.y, 1.0)).xyz;
+    var p = (place * vec4(pos.x + shift.x, pos.y, pos.z + shift.y, 1.0)).xyz;
     let d = distance(cell.xy + shift, g.floor_centre.xy);
     if (on) { p += grass_move(p, pos.y, d); }
     o.clip = g.view_proj * vec4(p, 1.0);
@@ -438,6 +471,13 @@ fn vs_sky(@location(0) pos: vec3<f32>, @location(1) uv: vec2<f32>, @location(2) 
     o.clip = g.sky_view_proj * vec4(pos, 1.0);
     // (a unit drum around the eye: w is the depth, its height not changing it; y times it keeps a row at one height)
     if (g.sky_eye.w > 0.5) { o.clip = g.sky_view_proj * vec4(pos.x, pos.y * o.clip.w, pos.z, 1.0); }
+    // (an arcade scene's ground, 5 cm under the floor, drawn over it: its depth where the eye's ray to it crosses a
+    // centimetre over the floor)
+    let e = g.sky_eye.xyz;
+    if (g.gamma.y > 0.5 && pos.y < 0.0 && pos.y > -0.06 && e.y > 0.01) {
+        let r = g.sky_view_proj * vec4(e + (pos - e) * (e.y - 0.01) / (e.y - pos.y), 1.0);
+        o.clip.z = r.z / r.w * o.clip.w;
+    }
     o.dropped = select(0.0, 1.0, cut_near(o.clip.w, cell));
     o.uv = env_uv(uv, normal, pos, g.sky_eye.xyz);
     o.fog = fog_of(normal, o.clip.w);
@@ -452,7 +492,8 @@ fn fs_unlit(i: VsOut) -> @location(0) vec4<f32> {
     if (i.dropped > 0.0) { discard; }
     let t = texel(i.uv);
     let a = cut(t.a);
-    return vec4(mix(t.rgb * i.color.rgb, g.fog_colour.rgb, i.fog), a);
+    let rgb = select(t.rgb * i.color.rgb, srgb_to_linear(linear_to_srgb(t.rgb) * i.color.rgb), g.gamma.y > 0.5);
+    return vec4(mix(rgb, g.fog_colour.rgb, i.fog), a);
 }
 
 // Stage meshes: unlit, cut to the floor patch when one is set.

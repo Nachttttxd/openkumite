@@ -244,6 +244,8 @@ impl TagMember {
 pub struct TagTeam {
     pub members: [TagMember; 2],
     pub active: usize,
+    /// The arcade's final Unknown, alone (+0x402, 0x3AE210): she never tags, and recovers health herself.
+    pub solo: bool,
 }
 
 impl TagTeam {
@@ -753,6 +755,9 @@ pub struct Fighter {
     /// a tag-in left out of the juggle count (the count goes to -1 then, 0x3D3288).
     pub tag_swap: bool,
     pub tag_partner: Option<(Option<i64>, Option<i64>)>,
+    /// Tekken Tag's Unknown: her CPU asked to take another's moves (+0x12B), and the movesets she can take, by body (none: she is not Unknown).
+    pub morph: bool,
+    pub mimic: Option<Arc<Vec<Option<Arc<Moveset>>>>>,
     /// Tekken Tag: the screen x of its head and both feet (+0x628-0x62C, 0x34FD90: 256 + x * H / z on the 512 pixels,
     /// z at least 1000) under the last view, set by the game layer.
     pub screen_points: [i32; 3],
@@ -772,6 +777,9 @@ pub struct Fighter {
     /// (+0xB390, +0xB5D2); struck, until a move starts on a frame it is not (+0xF3: 0x371F58, 0x36A8F8).
     ease: Ease,
     ease_last: Option<Current>,
+    /// Tekken 3's ease skip count (0x800A8D6C) held at 2: round state 6 sets it each step (0x8003D290), so the win pose
+    /// plays with no ease at all (PCSX-Redux: +0x181C stays 0 through it). Set by the bout for the steps it holds.
+    pub ease_off: bool,
     /// Tekken 3's +0xDA: a new motion started (0x8002F900), kept until a step does not start with the queued move
     /// (0x8002F4A8); Tekken Tag's +0x134 as a reaction's commit sets it, kept through its hold (0x36A500); the last
     /// commit was the END look-ahead's (+0x8B 3, 0x8002DCD4).
@@ -893,6 +901,8 @@ impl Fighter {
             last_bones: Vec::new(),
             tag_swap: false,
             tag_partner: None,
+            morph: false,
+            mimic: None,
             screen_points: [0; 3],
             screen_right: 0.0,
             juggle_bias: 0,
@@ -901,6 +911,7 @@ impl Fighter {
             jump_window: false,
             ease: Ease::default(),
             ease_last: None,
+            ease_off: false,
             new_motion: false,
             again: false,
             exec_mark: 0,
@@ -1098,7 +1109,9 @@ impl Fighter {
     /// Commit a cancel or END link with its transition type (0x8002F3AC, handlers 0x80019D40): where the new move
     /// starts (frame 1, the next frame, or backwards), the root kept in place, and its facing: the yaws at the
     /// commit, an auto-turn and the per-frame tracking mode (facing_re §2.2). `end`: an END link.
-    fn commit(&mut self, gd: &GameData, to: Current, alias: usize, transition: u32, end: bool, anims: &dyn Animations) {
+    fn commit(&mut self, gd: &GameData, to: Current, alias: usize, transition: u32, end: bool, anims: &dyn Animations, objects: &mut objects::Objects) {
+        // Unknown takes another's moves first, the move then her new moveset's alias (0x36A70C)
+        let to = if transition & dialect::TRANSITION_MORPH != 0 { self.take_moves(objects).and_then(|_| self.resolve(alias)).unwrap_or(to) } else { to };
         let buffered = std::mem::take(&mut self.queued_buffered);
         self.reacting &= self.struck;
         let t = transition & 0x3F;
@@ -1866,6 +1879,37 @@ impl Fighter {
         cancels.get(mv.cancel_start..)?.iter().find(|c| c.kind == CancelKind::End).map(|c| c.dest)
     }
 
+    /// Tekken Tag's Unknown takes another fighter's moves (0x36A70C): her player's among the bodies but the one
+    /// numbered as her moveset (0x36C278), her CPU's drawn until one is not left out (0x36C318 with the entries'
+    /// parameter 0x23; its other cases, Mokujin's pool and a moveset by number, no entry has).
+    fn take_moves(&mut self, objects: &mut objects::Objects) -> Option<()> {
+        // (0x4FFC60 / 0x4FFCC0: never Jack's, Ogre's, Mokujin's, Roger's, Ganryu's, Devil's nor her own)
+        const NEVER: [i64; 11] = [11, 14, 15, 16, 17, 20, 21, 22, 27, 29, 33];
+        // 0x3800D8's 0..n: rand() (0x40FBD0) plus the CPUs' generator, which then steps
+        let mut random = |n: i64| {
+            objects.seed = objects.seed.wrapping_mul(0x41C6_4E6D).wrapping_add(0x3039);
+            let r = objects.seed.wrapping_add(objects.lcg) & 0x7FFF;
+            objects.lcg = objects.lcg.wrapping_mul(5).wrapping_add(3);
+            (n * i64::from(r)) >> 15
+        };
+        // (her CPU's ask spent. shortcut: 0x36CCA8 spends it when the entry is tested, here when it is taken)
+        self.morph = false;
+        let forms = self.mimic.clone()?;
+        let body = if self.guard_input {
+            let pool: Vec<i64> = (0..34).filter(|b| !NEVER.contains(b) && Some(*b) != self.moveset.moveset_id).collect();
+            *pool.get(random(pool.len() as i64) as usize)?
+        } else {
+            loop {
+                let b = random(34);
+                if !NEVER.contains(&b) {
+                    break b;
+                }
+            }
+        };
+        self.moveset = forms.get(body as usize)?.clone()?;
+        Some(())
+    }
+
     /// Walk the current move's command list (EXE 0x8002DE24), queueing the first entry whose input,
     /// frame window and condition match. Returns the END link when the list reaches it.
     fn walk_cancels(&mut self, gd: &GameData) -> Option<usize> {
@@ -2044,8 +2088,11 @@ impl Fighter {
         if !self.condition(gd, c.cond, c.param) || (c.cond_tag && !self.tag_test(c.param)) {
             return None;
         }
+        // (Unknown's player: the tag button takes another's moves, never tags: 0x36C75C)
+        let morphs = self.mimic.is_some() && self.guard_input;
         let ok = match c.kind {
-            CancelKind::Command => self.input.matches_command(c.cmd),
+            CancelKind::Command => !(morphs && c.cmd & input::TAG_COMMAND != 0) && self.input.matches_command(c.cmd),
+            CancelKind::Morph => self.morph || morphs && self.input.tag,
             CancelKind::Sequence => {
                 gd.shared.sequences.entries.iter().find(|s| s.cmd == c.cmd).is_some_and(|s| if self.tag_rules(gd) { self.input.matches_tag_sequence(s) } else { self.input.matches_sequence(s) })
             }
@@ -2335,7 +2382,7 @@ impl Fighter {
     }
 
     /// Advance one frame of move logic.
-    fn step(&mut self, gd: &GameData, pad: Pad, facing_right: bool, anims: &dyn Animations) {
+    fn step(&mut self, gd: &GameData, pad: Pad, facing_right: bool, anims: &dyn Animations, objects: &mut objects::Objects) {
         self.before_reaction = None;
         self.strike_from = None;
         self.started_with = None;
@@ -2440,7 +2487,7 @@ impl Fighter {
         if let Some((to, exec, transition)) = self.queued {
             let reached = if self.frame_step > 0 { exec != 255 && self.frame >= exec } else { self.frame as i64 <= exec as i64 };
             if reached {
-                self.commit(gd, to, self.queued_alias, transition, false, anims);
+                self.commit(gd, to, self.queued_alias, transition, false, anims, objects);
                 // the new move's root on the frame it starts (Tekken Tag's 0x34E748 runs after the move logic; Tekken 3's
                 // root 0x8003AAF4 and ease 0x8003C270 too; its pushback, the facing pass's 0x8003F798, as on any step)
                 if !self.tag_rules(gd) {
@@ -2463,11 +2510,11 @@ impl Fighter {
         if self.frame > mv_frames || self.frame == 0 {
             let queued = self.queued;
             match queued {
-                Some((to, _, transition)) => self.commit(gd, to, self.queued_alias, transition, false, anims),
+                Some((to, _, transition)) => self.commit(gd, to, self.queued_alias, transition, false, anims, objects),
                 None => match self.resolve(end_alias.unwrap_or(next_alias)) {
                     Some(to) => {
                         let t = end_transition(self.moves(gd, self.current.bank), self.current_move(gd));
-                        self.commit(gd, to, end_alias.unwrap_or(next_alias), t, true, anims);
+                        self.commit(gd, to, end_alias.unwrap_or(next_alias), t, true, anims, objects);
                     }
                     None => self.frame = 1,
                 },
@@ -2626,7 +2673,10 @@ impl Fighter {
         // 0x4000, Unknown's only) is left out
         // (+0x135 && +0xF3: juggled or in the move's jump window, struck in it)
         let airborne = self.juggle != 0 || self.air.is_some() || j0 != 0 && (j0..=j1).contains(&frame);
-        let (cut, hold) = if tag {
+        // (the skip count ends any ease and starts none, 0x8003C2AC)
+        let (cut, hold) = if self.ease_off {
+            (true, true)
+        } else if tag {
             (fl & 0x181 != 0 || self.reacting || last_fl & fl & 0x40 != 0 || ko, fl & 2 != 0 || (active[0] != 0 && frame <= active[1]) || self.juggle != 0 || airborne && self.struck_in_move || ko)
         } else {
             // Tekken 3 (0x8003C87C, 0x8003C9B4): the move's +0x24 bits 0x100 / 0x200 (a commit on the frame of a hit or
@@ -2766,7 +2816,7 @@ impl Fighter {
     /// The joint turns and the root height eased, while an ease is on (for the pose drawn).
     pub fn eased(&self) -> Option<(Turns, f32)> {
         // (none without the turns: Tekken 3's root carries the height)
-        (self.ease.mode != 0 && self.shown_turns[0] != [0; 9]).then_some((self.shown_turns, self.shown_height as f32 - self.anim_root_y))
+        (self.ease.mode != 0 && !self.ease_off && self.shown_turns[0] != [0; 9]).then_some((self.shown_turns, self.shown_height as f32 - self.anim_root_y))
     }
 
     /// Juggle flight (0x8003F238): the physics height replaces the animation's root height until landing, with
@@ -2881,7 +2931,7 @@ impl Fighter {
 pub fn laser_line(kind: u32, head: Vec3, yaw: f32, k: i32) -> Option<(Vec3, Vec3)> {
     let cut = |v: i32, t: i32| v * t / 0x8000;
     if kind == 3 {
-        return Some(laser_sweep(head, yaw, k));
+        return Some(laser_sweep(head, yaw, k, 160, 800));
     }
     let [up15, out15] = tag_sin_cos(-0xAAA as f32 * ANGLE);
     // (step along the facing and up; the place back along the facing and up)
@@ -2898,19 +2948,20 @@ pub fn laser_line(kind: u32, head: Vec3, yaw: f32, k: i32) -> Option<(Vec3, Vec3
     Some((start, end))
 }
 
-/// Devil's sweep (0x378C48), `k` frames on: from 140 back and 160 over the head, 800 a frame straight up to 6400
-/// (k 1-9), then on from k 10 its top turns 0x200 a frame about the facing, back at ±0x3000 (gp-0x7194, -0x7192), and
-/// leans along that way by rand() & 0x3FF over 4096 of the sine.
+/// Devil's sweep (0x378C48), `k` frames on: from 140 back and `high` (160) over the head, `step` (800) a frame
+/// straight up to 6400 (k 1-9), then on from k 10 its top turns 0x200 a frame about the facing, back at ±0x3000
+/// (gp-0x7194, -0x7192), and leans along that way by rand() & 0x3FF over 4096 of the sine. Tekken 2's (0x80076598,
+/// his win pose's) is the same from 100 over the head, 200 a frame.
 /// shortcut: the lean's rand() is a fixed stream from `k`, not the game's libc stream (0x40FBD0); share that stream
 /// to match its sway
-fn laser_sweep(head: Vec3, yaw: f32, k: i32) -> (Vec3, Vec3) {
+pub fn laser_sweep(head: Vec3, yaw: f32, k: i32, high: i32, step: i32) -> (Vec3, Vec3) {
     let cut = |v: i32, t: i32| v * t / 0x8000;
     let [s, c] = tag_sin_cos(yaw);
-    let start = head + Vec3::new(-cut(140, s) as f32, 160.0, -cut(140, c) as f32);
+    let start = head + Vec3::new(-cut(140, s) as f32, high as f32, -cut(140, c) as f32);
     if k <= 0 {
         return (start, start);
     }
-    let up = (800 * k).min(6400) as f32;
+    let up = (step * k.min(9)).min(6400) as f32;
     let (mut angle, mut back) = (0i32, false);
     for _ in 10..=k {
         angle += if back { -0x200 } else { 0x200 };
@@ -3385,7 +3436,7 @@ impl Fight {
             let f = &self.fighters[i];
             let mut lead = TagMember::new(f.moveset.clone(), f.character, f.max_health, r);
             lead.health = f.health;
-            TagTeam { members: [lead, p], active: 0 }
+            TagTeam { members: [lead, p], active: 0, solo: false }
         });
         for (f, t) in self.fighters.iter_mut().zip(&teams) {
             f.tag_partner = Some((t.partner().moveset.moveset_id, t.partner().character));
@@ -3398,7 +3449,7 @@ impl Fight {
     /// at the leaving fighter's root, facing the opponent. An opponent in the air: the next hit counts as a first
     /// air hit (the juggle count goes to -1).
     fn tag_swap(&mut self, i: usize) {
-        let Some(t) = self.teams.as_deref_mut().map(|t| &mut t[i]) else { return };
+        let Some(t) = self.teams.as_deref_mut().map(|t| &mut t[i]).filter(|t| !t.solo) else { return };
         let out = &self.fighters[i];
         t.members[t.active].health = out.health;
         t.active = 1 - t.active;
@@ -3442,8 +3493,13 @@ impl Fight {
         let fighting = self.state == RoundState::Fighting;
         let r = &self.data.tag;
         let Some(teams) = self.teams.as_deref_mut() else { return };
-        for (t, f) in teams.iter_mut().zip(&self.fighters) {
+        for (t, f) in teams.iter_mut().zip(self.fighters.iter_mut()) {
             let (a, b) = (t.active, 1 - t.active);
+            // a solo Unknown recovers as a benched partner does while not attacking (+0xD2: posture 0x18)
+            // shortcut: +0xD2 is 0 too while airborne (+0x135) or at +0x40 >= 0x4000, which is not kept
+            if t.solo && fighting && f.health < t.members[a].cap && f.posture(&self.data) & 0x18 == 0 {
+                f.health = (f.health + (((f.max_health >> 4) / r.regen_divisor) << 4)).min(t.members[a].cap);
+            }
             t.members[a].health = f.health;
             let p = &mut t.members[b];
             // (max / 6000 in the game's 20.12)
@@ -3758,11 +3814,14 @@ impl Fight {
                 RoundState::TimeUp { winner } => winner == Some(i),
             };
             let mut pad = if controls { pads[i] } else { Pad::default() };
-            // (the tag button only with a partner to tag)
-            if self.teams.is_none() {
+            // (the tag button only with a partner to tag, or Unknown's player's; her CPU's ask)
+            let f = &mut self.fighters[i];
+            if self.teams.as_ref().is_none_or(|t| t[i].solo) && !(f.mimic.is_some() && f.guard_input) {
                 pad.buttons &= !input::TAG;
             }
-            self.fighters[i].step(&gd, pad, facing_right, anims[i]);
+            f.morph |= pads[i].buttons & input::MORPH != 0;
+            pad.buttons &= !input::MORPH;
+            self.fighters[i].step(&gd, pad, facing_right, anims[i], &mut self.objects);
         }
         let screen_right = self.screen_right;
         let player_root = self.fighters[0].root();
@@ -3771,7 +3830,7 @@ impl Fight {
                 // like fighter 1: facing right when the player is to its right
                 let facing_right = (e.root() - player_root).dot(screen_right) < 0.0;
                 let pad = if self.state == RoundState::Fighting { pad } else { Pad::default() };
-                e.step(&gd, pad, facing_right, anim);
+                e.step(&gd, pad, facing_right, anim, &mut self.objects);
             }
         }
         // a soldier that starts a throw on the player becomes the pair
@@ -3953,7 +4012,7 @@ impl Fight {
                 Some((to, exec, t)) if t == TRANSITION_LINK && f.frame >= exec => {
                     let alias = f.queued_alias;
                     let roots = self.fighters.each_ref().map(|f| f.root());
-                    self.fighters[a].commit(&gd, to, alias, t, false, anims[a]);
+                    self.fighters[a].commit(&gd, to, alias, t, false, anims[a], &mut self.objects);
                     self.link(&gd, a, None);
                     for (f, r) in self.fighters.iter_mut().zip(roots) {
                         f.frame = 0;
@@ -4987,7 +5046,8 @@ pub(crate) fn step_objects(objects: &mut objects::Objects, gd: &GameData, fighte
         // (Tekken 3's burns and glows on the fighter: where its joints are this frame)
         if t3 && (mask != 0 || objects.list.iter().any(|o| matches!(o.kind, objects::Kind::Burn { victim, .. } if victim == i))) {
             objects.joints.resize(fighters.len(), Vec::new());
-            objects.joints[i] = anims.get(i).and_then(|a| a.volumes(f, gd)).map(|v| v.joints).unwrap_or_default();
+            // (a body without the PS1's joint slots, a Tekken 2 fighter's: its drawn joints, the pose shown last frame)
+            objects.joints[i] = anims.get(i).and_then(|a| a.volumes(f, gd)).map_or_else(|| bodies.get(i).map(|b| b.joints.clone()).unwrap_or_default(), |v| v.joints);
         }
         let (Some(byte), Some(&body), Some(anim)) = (byte.filter(|_| !f.inactive), bodies.get(i), anims.get(i)) else { continue };
         let key = (mv.active[0]..=mv.active[1]).contains(&f.frame).then_some((f.current.index, f.frame));
@@ -5052,14 +5112,14 @@ mod tests {
     #[test]
     fn devils_sweep_rises_then_sways() {
         let head = Vec3::new(0.0, 1900.0, 0.0);
-        let (start, end) = laser_sweep(head, 0.0, 0);
+        let (start, end) = laser_sweep(head, 0.0, 0, 160, 800);
         // (sines of 4095 x 8: 140 is 139 along)
         assert_eq!((start, end), (head + Vec3::new(0.0, 160.0, -139.0), start));
-        let up: Vec<f32> = (1..=10).map(|k| (laser_sweep(head, 0.0, k).1 - start).y).collect();
+        let up: Vec<f32> = (1..=10).map(|k| (laser_sweep(head, 0.0, k, 160, 800).1 - start).y).collect();
         assert_eq!(up, [800.0, 1600.0, 2400.0, 3200.0, 4000.0, 4800.0, 5600.0, 6400.0, 6400.0, 6400.0]);
-        assert_eq!(laser_sweep(head, 0.0, 9).1.x, start.x);
+        assert_eq!(laser_sweep(head, 0.0, 9, 160, 800).1.x, start.x);
         for k in 10..120 {
-            let d = laser_sweep(head, 0.0, k).1 - start;
+            let d = laser_sweep(head, 0.0, k, 160, 800).1 - start;
             assert!(d.x.abs() < 1024.0 && d.z.abs() < 1024.0 && d.y == 6400.0, "{k} {d}");
         }
     }
