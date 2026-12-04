@@ -249,6 +249,100 @@ mod gpu_tests {
         drop(renderer);
     }
 
+    /// The batching pixel A/B (round 18): one quad rendered per-mesh and as a batch
+    /// captures to the same pixels — the offscreen capture the A/B relies on works,
+    /// and batching does not change the picture. (Skips with no adapter.)
+    #[test]
+    fn batched_and_per_mesh_renders_match() {
+        let Some((mut renderer, log)) = pollster::block_on(capture_validation()) else {
+            eprintln!("no adapter: skipping the batch A/B test");
+            return;
+        };
+        let tex = renderer.texture(2, 2, &[255, 0, 0, 255, 0, 255, 0, 255, 255, 0, 0, 255, 0, 0, 255, 255]);
+        let quad = [
+            crate::StaticVertex { pos: [-1.0, 0.0, 0.0], uv: [0.0, 0.0], color: [1.0; 4], cell: [0.0; 4], normal: [0.0, 0.0, 1.0, 0.0] },
+            crate::StaticVertex { pos: [1.0, 0.0, 0.0], uv: [1.0, 0.0], color: [1.0; 4], cell: [0.0; 4], normal: [0.0, 0.0, 1.0, 0.0] },
+            crate::StaticVertex { pos: [1.0, 2.0, 0.0], uv: [1.0, 1.0], color: [1.0; 4], cell: [0.0; 4], normal: [0.0, 0.0, 1.0, 0.0] },
+            crate::StaticVertex { pos: [-1.0, 2.0, 0.0], uv: [0.0, 1.0], color: [1.0; 4], cell: [0.0; 4], normal: [0.0, 0.0, 1.0, 0.0] },
+        ];
+        let indices = [0u32, 1, 2, 0, 2, 3];
+        let mut mesh = renderer.static_mesh(&quad, &indices, tex.clone());
+        let sky_mesh = renderer.sorted_mesh(&quad, &indices, tex.clone());
+        let cfg = crate::static_batch::BatchConfig::default();
+        let bounds = [glam::Vec3::new(-1.0, 0.0, 0.0), glam::Vec3::new(1.0, 2.0, 0.0)];
+        let batched = renderer
+            .build_batches(
+                &[crate::batched_statics::BatchInput { texture: &tex, blend: 0, flags: 0, bounds, vertices: &quad, indices: Some(&indices) }],
+                cfg.limits(crate::static_batch::auto_cell_size(&[bounds], cfg.tiles)),
+                cfg.hazards,
+            )
+            .expect("the quad builds into a batch");
+        let mut cam = crate::Camera::new(glam::Vec3::new(0.0, 1.0, 5.0), glam::Vec3::new(0.0, 1.0, 0.0), 0.8);
+        cam.sky_first = false;
+        let sky = [&sky_mesh];
+        // (the same two renders the A/B does: per-mesh, then batched)
+        let per_mesh = [&mesh];
+        let rendered = renderer.render_with(&cam, &sky, &per_mesh, None, &[], None, &[], None);
+        assert!(rendered.is_ok(), "the per-mesh frame renders");
+        let a = renderer.capture().expect("the per-mesh frame reads back");
+        mesh.set_batched(true);
+        let batched_statics = [&mesh];
+        let rendered = renderer.render_with(&cam, &sky, &batched_statics, Some(&batched), &[], None, &[], None);
+        assert!(rendered.is_ok(), "the batched frame renders");
+        let b = renderer.capture().expect("the batched frame reads back");
+        assert!(a.width > 0 && a.height > 0 && b.width == a.width && b.height == a.height, "both captures are the headless frame size");
+        let d = crate::diag::diff_rgba(&a.rgba, &b.rgba, a.width, 0).expect("the two captures diff");
+        assert_eq!(d.differing, 0, "batched and per-mesh renders differ: {}", d.summary());
+        let device = renderer.device();
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        let errors = log.take();
+        assert!(errors.is_empty(), "validation errors on the headless device: {errors:?}");
+        drop(renderer);
+    }
+
+    /// Regression (round 19): the scratch pool's buffers are rewritten in place via
+    /// `queue.write_buffer` when a slot is reused, so they need COPY_DST. Before the fix the
+    /// second frame's backdrop rewrite raised "Usage flags BufferUsages(VERTEX) ... do not
+    /// contain required usage flags BufferUsages(COPY_DST)" — on the device wgpu's default
+    /// uncaptured-error handler panics on it, which is the Bowl / Force / Tag Brawl /
+    /// arcade-loading error (back to the main menu, or a force close). Two frames with the
+    /// same backdrop, then a smaller one: the equal-length reuse and the shrink both rewrite
+    /// in place. (Skips with no adapter.)
+    #[test]
+    fn scratch_buffers_rewrite_in_place_across_frames() {
+        let Some((mut renderer, log)) = pollster::block_on(capture_validation()) else {
+            eprintln!("no adapter: skipping the scratch buffer test");
+            return;
+        };
+        let tex = renderer.texture(2, 2, &[255, 0, 0, 255, 0, 255, 0, 255, 255, 0, 0, 255, 0, 0, 255, 255]);
+        let tri = |y0: f32, y1: f32| {
+            [
+                crate::StaticVertex { pos: [-1.0, y0, 0.0], uv: [0.0, 0.0], color: [1.0; 4], cell: [0.0; 4], normal: [0.0, 0.0, 1.0, 0.0] },
+                crate::StaticVertex { pos: [1.0, y0, 0.0], uv: [1.0, 0.0], color: [1.0; 4], cell: [0.0; 4], normal: [0.0, 0.0, 1.0, 0.0] },
+                crate::StaticVertex { pos: [1.0, y1, 0.0], uv: [1.0, 1.0], color: [1.0; 4], cell: [0.0; 4], normal: [0.0, 0.0, 1.0, 0.0] },
+                crate::StaticVertex { pos: [1.0, y1, 0.0], uv: [1.0, 1.0], color: [1.0; 4], cell: [0.0; 4], normal: [0.0, 0.0, 1.0, 0.0] },
+                crate::StaticVertex { pos: [-1.0, y1, 0.0], uv: [0.0, 1.0], color: [1.0; 4], cell: [0.0; 4], normal: [0.0, 0.0, 1.0, 0.0] },
+                crate::StaticVertex { pos: [-1.0, y0, 0.0], uv: [0.0, 0.0], color: [1.0; 4], cell: [0.0; 4], normal: [0.0, 0.0, 1.0, 0.0] },
+            ]
+        };
+        let cam = crate::Camera::new(glam::Vec3::new(0.0, 1.0, 5.0), glam::Vec3::new(0.0, 1.0, 0.0), 0.8);
+        // two backdrop pictures, then one: the second frame reuses both slots at the same
+        // length, the third reuses the first slot with a smaller list
+        renderer.backdrop = vec![(tex.clone(), tri(0.0, 1.0).to_vec()), (tex.clone(), tri(1.0, 2.0).to_vec())];
+        let first = renderer.render_with(&cam, &[], &[], None, &[], None, &[], None);
+        assert!(first.is_ok(), "the first frame with a backdrop renders");
+        let second = renderer.render_with(&cam, &[], &[], None, &[], None, &[], None);
+        assert!(second.is_ok(), "the second frame with the same backdrop renders");
+        renderer.backdrop = vec![(tex.clone(), tri(0.0, 1.0).to_vec())];
+        let third = renderer.render_with(&cam, &[], &[], None, &[], None, &[], None);
+        assert!(third.is_ok(), "a frame with a smaller backdrop renders");
+        let device = renderer.device();
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        let errors = log.take();
+        assert!(errors.is_empty(), "validation errors on the headless device: {errors:?}");
+        drop(renderer);
+    }
+
     /// The spin layout the shader declares (group 2, binding 1, a 4x4 matrix) is the layout the
     /// renderer binds: the shared entries and the shader's table agree.
     #[test]

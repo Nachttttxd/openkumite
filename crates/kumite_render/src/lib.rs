@@ -671,6 +671,14 @@ impl StaticMesh {
 /// the last one is the model's light 2; 10 KB of uniforms, within WebGL2's 16 KB. The shader's `bones` array is as long.
 pub const MAX_BONES: usize = 161;
 
+/// The scratch pool's buffers are rewritten in place via `queue.write_buffer` when a slot is
+/// reused (round 19): without COPY_DST wgpu validation fails — "Usage flags
+/// BufferUsages(VERTEX) of Buffer with '' label do not contain required usage flags
+/// BufferUsages(COPY_DST)" — and the default uncaptured-error handler panics on it, which is
+/// the device's Bowl / Force / Tag Brawl / arcade-loading error (back to the main menu, or a
+/// force close when the panic lands outside the guarded step/draw).
+const SCRATCH_USAGE: wgpu::BufferUsages = wgpu::BufferUsages::VERTEX.union(wgpu::BufferUsages::COPY_DST);
+
 /// The final pass: the scene's target stretched over the window (a full-screen triangle).
 const BLIT_WGSL: &str = "
 @group(0) @binding(0) var tex: texture_2d<f32>;
@@ -745,7 +753,9 @@ pub struct Renderer {
     instance: wgpu::Instance,
     /// Window surface, or `None` when rendering offscreen (tests, screenshots).
     surface: Option<wgpu::Surface<'static>>,
-    /// Offscreen colour target (headless mode).
+    /// Offscreen colour target, always kept at the window size (headless mode renders into it;
+    /// a windowed renderer keeps it too, so an offscreen render — the batch A/B — can be read
+    /// back with [`Renderer::capture`]).
     offscreen: Option<wgpu::Texture>,
     device: wgpu::Device,
     queue: wgpu::Queue,
@@ -953,7 +963,9 @@ impl Renderer {
                 view_formats: vec![wgpu::TextureFormat::Rgba8Unorm],
             },
         };
-        let offscreen = surface.is_none().then(|| make_offscreen(&device, &config));
+        // (round 18: always kept, not only headless — the batch A/B renders offscreen on a
+        // windowed renderer and reads the frame back; one window-size texture, ~3 MB at 720p)
+        let offscreen = Some(make_offscreen(&device, &config));
         let srgb = config.format.add_srgb_suffix();
         let frame_format = if config.view_formats.contains(&srgb) { srgb } else { config.format };
         let depth = make_depth(&device, &config);
@@ -1537,10 +1549,11 @@ impl Renderer {
         let (width, height) = (width.min(self.max_texture()), height.min(self.max_texture()));
         self.config.width = width;
         self.config.height = height;
-        match &self.surface {
-            Some(s) => s.configure(&self.device, &self.config),
-            None => self.offscreen = Some(make_offscreen(&self.device, &self.config)),
+        if let Some(s) = &self.surface {
+            s.configure(&self.device, &self.config);
         }
+        // (round 18: kept at the window size even with a surface — see the field's doc)
+        self.offscreen = Some(make_offscreen(&self.device, &self.config));
         self.depth = make_depth(&self.device, &self.config);
     }
 
@@ -1960,20 +1973,22 @@ impl Renderer {
     }
 
     /// A vertex buffer holding `data`, reused across frames: the next slot's buffer, grown when the data
-    /// outgrows it, else rewritten in place. Callers get a cloned handle, so no borrow of the renderer
-    /// is held across the passes. (A poisoned lock falls back to a fresh buffer: the old behaviour.)
+    /// outgrows it, else rewritten in place via `queue.write_buffer` — so the buffers carry
+    /// COPY_DST (round 19: VERTEX-only failed validation on the reuse path). Callers get a cloned
+    /// handle, so no borrow of the renderer is held across the passes. (A poisoned lock falls back
+    /// to a fresh buffer: the old behaviour.)
     fn stage(&self, data: &[u8]) -> wgpu::Buffer {
         let Ok(mut scratch) = self.scratch.lock() else { return self.buffer(data, wgpu::BufferUsages::VERTEX) };
         let (bufs, next) = &mut *scratch;
         let slot = *next;
         *next += 1;
         if slot >= bufs.len() {
-            bufs.push((self.buffer(data, wgpu::BufferUsages::VERTEX), data.len() as u64));
+            bufs.push((self.buffer(data, SCRATCH_USAGE), data.len() as u64));
             return bufs[slot].0.clone();
         }
         let (buf, cap) = &mut bufs[slot];
         if data.len() as u64 > *cap {
-            *buf = self.buffer(data, wgpu::BufferUsages::VERTEX);
+            *buf = self.buffer(data, SCRATCH_USAGE);
             *cap = data.len() as u64;
         } else {
             self.queue.write_buffer(buf, 0, data);
@@ -2837,7 +2852,10 @@ impl Renderer {
         Ok(Image { width: w, height: h, rgba })
     }
 
-    /// Read back the last offscreen frame as tightly packed RGBA8 (headless mode only).
+    /// Read back the last offscreen frame as tightly packed RGBA8 (headless mode, or after an
+    /// offscreen render on a windowed renderer — the batch A/B's capture. A window frame is
+    /// never read back this way: after a normal window frame, this still holds the last
+    /// offscreen render, not the window's frame).
     pub fn capture(&self) -> Result<Image> {
         let tex = self.offscreen.as_ref().context("capture needs a headless renderer")?;
         let mut enc = self.device.create_command_encoder(&Default::default());
@@ -2970,6 +2988,17 @@ mod tests {
         let floor = Mat4::from_translation(Vec3::new(11.0, 0.0, 0.0));
         assert!(super::off_screen([Vec3::new(-1.0, 0.0, -1.0), Vec3::new(1.0, 2.0, 1.0)], floor, view_proj), "shifted past the right edge");
         assert!(!super::off_screen([Vec3::new(-11.0, 0.0, -1.0), Vec3::new(-9.0, 2.0, 1.0)], floor, view_proj), "shifted into the picture");
+    }
+
+    /// Regression (round 19): the scratch pool's buffers are rewritten in place via
+    /// `queue.write_buffer` when a slot is reused, so they need COPY_DST as well as VERTEX.
+    /// Without it the device raised "Usage flags BufferUsages(VERTEX) ... do not contain
+    /// required usage flags BufferUsages(COPY_DST)" and panicked in wgpu's default
+    /// uncaptured-error handler (Bowl / Force / Tag Brawl / arcade loading + START).
+    #[test]
+    fn the_scratch_buffers_allow_queue_writes() {
+        assert!(super::SCRATCH_USAGE.contains(wgpu::BufferUsages::COPY_DST), "the scratch pool is rewritten via queue.write_buffer");
+        assert!(super::SCRATCH_USAGE.contains(wgpu::BufferUsages::VERTEX), "the scratch pool holds vertex data");
     }
 
     /// The cull's cases in a fixed camera (round 11, from Claude's code reply, adapted: the z

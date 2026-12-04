@@ -1824,23 +1824,26 @@ impl App {
                 // inputs borrow them, and the batches copy them into GPU buffers)
                 let convs: Vec<Vec<StaticVertex>> = st.meshes.iter().map(conv).collect();
                 scene.statics = st.meshes.iter().zip(&convs).map(|(m, v)| r.static_mesh(v, &m.indices, tex[m.texture].clone()).blended(m.blend)).collect();
-                // (round 13: gated static batching — off by default; KUMITE_BATCH or a
-                // kumite_batch.txt in the save dir enables it. The batches replace the
-                // per-mesh draw for blend 0/4 statics in the main, floor-shadow and
-                // glow-depth passes; the glow colour pass and the strips still draw each
-                // mesh individually from its own buffers)
+                // (round 13: gated static batching. The batches replace the per-mesh draw
+                // for blend 0/4 statics in the main, floor-shadow and glow-depth passes;
+                // the glow colour pass and the strips still draw each mesh individually
+                // from its own buffers)
                 // (Android cannot set environment variables: a kumite_batch.txt in the save
-                // dir enables it there. Wasm has no save dir: env only. Round 14: the
+                // dir configures it there. Wasm has no save dir: env only. Round 14: the
                 // flag's VALUE is the config — `tiles=256 maxverts=30000 nohazards`, or
                 // `on`/empty for the defaults; an invalid value warns and leaves batching
-                // off, so a typo cannot silently enable the defaults.)
+                // off, so a typo cannot silently enable the defaults. Round 18: batching
+                // is ON by default — the device verdict (beach 7320 calls, harbor 3883)
+                // is call-bound and the user cannot set the flag on Android — so no flag
+                // means the empty config, which parses to the defaults with batching on;
+                // `off` in the flag is the escape hatch back to per-mesh drawing.)
                 #[cfg(not(target_arch = "wasm32"))]
                 let batch_text = std::env::var("KUMITE_BATCH").ok().or_else(|| std::fs::read_to_string(save::save_dir().join("kumite_batch.txt")).ok());
                 #[cfg(target_arch = "wasm32")]
                 let batch_text = std::env::var("KUMITE_BATCH").ok();
-                if let Some(text) = batch_text {
+                if let Some(text) = batch_text.or_else(|| Some(String::new())) {
                     match kumite_render::static_batch::BatchConfig::parse(&text) {
-                        Ok(cfg) => {
+                        Ok(cfg) if cfg.enabled => {
                             let mut inputs = Vec::new();
                             let mut input_statics: Vec<usize> = Vec::new();
                             for (i, ((m, v), s)) in st.meshes.iter().zip(&convs).zip(&scene.statics).enumerate() {
@@ -1887,17 +1890,22 @@ impl App {
                             #[cfg(not(target_arch = "wasm32"))]
                             log::info!("static batching: built in {:.1} ms (tiles {}, maxverts {}, hazards {})", t0.elapsed().as_secs_f64() * 1e3, cfg.tiles, cfg.max_vertices, cfg.hazards);
                         }
+                        // (off in the flag: per-mesh drawing, nothing to build)
+                        Ok(_) => {}
                         Err(e) => log::warn!("kumite_batch: {e}; batching stays off"),
                     }
                 }
                 // (round 14: the batching pixel A/B — kumite_batch_ab.txt in the save dir
                 // renders one frame twice (per-mesh, then batched) and logs the pixel diff;
-                // it needs batching on, or there is nothing to compare)
+                // it needs batching on, or there is nothing to compare. Round 18: the A/B
+                // now runs automatically whenever batching is on — the user cannot create
+                // the flag file on Android, and the diff is the check that batching did
+                // not change the picture; the file stays as an extra trigger.)
                 #[cfg(not(target_arch = "wasm32"))]
                 let ab_file = save::save_dir().join("kumite_batch_ab.txt").exists();
                 #[cfg(target_arch = "wasm32")]
                 let ab_file = false;
-                scene.batch_ab = ab_file;
+                scene.batch_ab = ab_file || scene.batched.is_some();
                 if ab_file && scene.batched.is_none() {
                     log::warn!("kumite_batch_ab.txt exists but batching is off; the pixel A/B needs kumite_batch.txt too");
                 }
@@ -2478,7 +2486,16 @@ impl App {
             match (&*screen, self.roster.ttt.as_deref()) {
                 (Screen::Ttt(f), Some(d)) if matches!(f.page, ttt::Page::Select(_)) => {
                     if let ttt::Page::Select(s) = &f.page {
+                        // (the profiler's "select-load" phase: the select
+                        // characters' synchronous load — model + motion GLB
+                        // parses, lift sweep, room — no-op unless profiling)
+                        if let Some(r) = self.renderer.as_mut() {
+                            r.mark_phase("select-load");
+                        }
                         self.posers.step(&self.assets, d, &self.roster, s);
+                        if let Some(r) = self.renderer.as_mut() {
+                            r.mark_phase("step");
+                        }
                     }
                 }
                 _ if !self.posers.shown.is_empty() => {
@@ -6491,8 +6508,14 @@ impl App {
             }
         }
         // Tekken Tag's select: a GPU model for each 3D character, made when it comes
-        for p in &self.posers.shown {
-            self.poser_models.entry(p.record).or_insert_with(|| skinned_character(r, &p.character, p.record, false));
+        // (the profiler's "select-gpu" phase: the first draw's vertex/index buffer
+        // + texture upload for a new character — no-op unless profiling)
+        if !self.posers.shown.is_empty() {
+            r.mark_phase("select-gpu");
+            for p in &self.posers.shown {
+                self.poser_models.entry(p.record).or_insert_with(|| skinned_character(r, &p.character, p.record, false));
+            }
+            r.mark_phase("draw");
         }
         // (the depth nearer than which the arena's people are hidden, in a fight)
         let mut people_cut = None;
@@ -7008,13 +7031,18 @@ impl App {
         let (mut top, mut panel, mut chosen_size) = (None, None, None);
         // (round 14: the batching pixel A/B — when the stage asked for it and it has not
         // run yet, render this frame twice (per-mesh, then batched) and log the pixel
-        // diff, before the normal frame below. One shot per stage: the two extra
-        // presents flicker once, and the profiler's frame holds three renders instead
-        // of one — both acceptable for a debug run, and the file stays the gate.)
+        // diff, before the normal frame below. Round 18: one attempt per stage, whatever
+        // the outcome — a failed capture used to leave it armed and re-render twice every
+        // frame — and the result is shown on screen, so the user can report it. The
+        // profiler's frame holds three renders instead of one, acceptable for a debug
+        // run; batching on is now what arms it, the file is only an extra trigger.)
         let mut ab_ran = false;
+        let mut ab_msg: Option<String> = None;
         if ab_armed && !ab_done {
+            // (one attempt: marked done below even when there is nothing to compare)
+            ab_ran = true;
             if let Some(bs) = batched {
-                ab_ran = batch_ab_once(r, &cam, &sky, &statics, bs, &models, particles.as_ref(), &lines);
+                ab_msg = Some(batch_ab_once(r, &cam, &sky, &statics, bs, &models, particles.as_ref(), &lines));
             }
         }
         let result = match self.egui.as_mut() {
@@ -7379,6 +7407,9 @@ impl App {
             if let Some(s) = self.scene.as_mut() {
                 s.batch_ab_done = true;
             }
+            if let Some(m) = ab_msg {
+                self.debug.say(m);
+            }
         }
         match result {
             Ok(stats) => {
@@ -7687,11 +7718,14 @@ fn project_point(cam: &Camera, size: [u32; 2], window: egui::Rect, view: &art::S
 /// batched — read both back and log the pixel diff. The two renders use the
 /// same camera, scene and models (computed once by the caller), so draw order
 /// is the only difference between them; zero differing pixels on a stage proves
-/// default-on batching is safe for that frame. Returns true when both images
-/// were captured (the caller marks the run done); false leaves it to retry next
-/// frame (a skipped surface, or a window whose frames cannot be read back —
-/// `request_capture`/`take_capture` carry that failure as an error, not a crash).
-/// The debug renders present twice with no overlay, so the frame flickers once.
+/// default-on batching is safe for that frame. Returns the message to show on
+/// screen (the caller marks the run done after one attempt, whatever the
+/// outcome — a failed capture must not re-render twice every frame).
+/// (Round 18: the renders go to the offscreen target (`frame: None`), so the
+/// capture reads them back with [`Renderer::capture`] — the round-14 code used
+/// `request_capture`/`take_capture`, which only work on a presented window
+/// frame and so could never capture here; every A/B silently reported "no
+/// capture". The offscreen renders present nothing, so there is no flicker.)
 fn batch_ab_once(
     r: &mut kumite_render::Renderer,
     cam: &kumite_render::Camera,
@@ -7701,28 +7735,37 @@ fn batch_ab_once(
     models: &[&kumite_render::SkinnedModel],
     particles: Option<&kumite_render::Particles>,
     lines: &[kumite_render::LineVertex],
-) -> bool {
-    r.request_capture();
+) -> String {
     let _ = r.render_with(cam, sky, statics, None, models, particles, lines, None);
-    let a = r.take_capture();
-    r.request_capture();
+    let a = r.capture();
     let _ = r.render_with(cam, sky, statics, Some(batched), models, particles, lines, None);
-    let b = r.take_capture();
+    let b = r.capture();
     match (a, b) {
-        (Some(Ok(a)), Some(Ok(b))) if a.width == b.width && a.height == b.height => {
-            match kumite_render::diag::diff_rgba(&a.rgba, &b.rgba, a.width, 0) {
-                Ok(d) => log::info!("batch A/B: {}", d.summary()),
-                Err(e) => log::warn!("batch A/B: diff failed: {e}"),
+        (Ok(a), Ok(b)) if a.width == b.width && a.height == b.height => match kumite_render::diag::diff_rgba(&a.rgba, &b.rgba, a.width, 0) {
+            Ok(d) => {
+                let m = format!("batch A/B: {}", d.summary());
+                if d.differing == 0 {
+                    log::info!("{m}");
+                } else {
+                    log::warn!("{m}");
+                }
+                m
             }
-            true
+            Err(e) => {
+                let m = format!("batch A/B: diff failed: {e}");
+                log::warn!("{m}");
+                m
+            }
+        },
+        (Ok(a), Ok(b)) => {
+            let m = format!("batch A/B: size mismatch {}x{} vs {}x{}", a.width, a.height, b.width, b.height);
+            log::warn!("{m}");
+            m
         }
-        (Some(Err(e)), _) | (_, Some(Err(e))) => {
-            log::warn!("batch A/B: capture failed: {e:#}");
-            false
-        }
-        _ => {
-            log::warn!("batch A/B: no capture (no window frame?)");
-            false
+        (Err(e), _) | (_, Err(e)) => {
+            let m = format!("batch A/B: capture failed: {e:#}");
+            log::warn!("{m}");
+            m
         }
     }
 }

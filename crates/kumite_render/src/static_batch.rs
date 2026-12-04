@@ -324,16 +324,19 @@ pub fn material_key(parts: &[usize]) -> u64 {
 /// Runtime tuning for the batching experiment, read from KUMITE_BATCH or kumite_batch.txt:
 /// words such as `tiles=256 maxverts=30000 nohazards`. Empty text means every default.
 /// (Round 14, from Claude's code reply #4: one device build becomes a tile sweep —
-/// `tiles=64/128/256/512` in four runs.)
+/// `tiles=64/128/256/512` in four runs. Round 18: batching is ON by default — the device
+/// verdict (beach 7320 calls, harbor 3883) is call-bound and the user cannot set the flag
+/// on Android — so `enabled` defaults to true and `off` is the escape hatch.)
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BatchConfig {
+    pub enabled: bool,
     pub tiles: f32,
     pub max_vertices: u32,
     pub hazards: bool,
 }
 impl Default for BatchConfig {
     fn default() -> Self {
-        Self { tiles: 128.0, max_vertices: 65_535, hazards: true }
+        Self { enabled: true, tiles: 128.0, max_vertices: 65_535, hazards: true }
     }
 }
 impl BatchConfig {
@@ -351,7 +354,8 @@ impl BatchConfig {
                 c.max_vertices = n.clamp(3, 65_535);
             } else {
                 match word.to_ascii_lowercase().as_str() {
-                    "on" => {}
+                    "on" => c.enabled = true,
+                    "off" => c.enabled = false,
                     "hazards" => c.hazards = true,
                     "nohazards" => c.hazards = false,
                     _ => return Err(format!("unknown batching option {word:?}")),
@@ -523,5 +527,10 @@ mod tests {
         assert!(BatchConfig::parse("tiles=abc").is_err());
         assert!(BatchConfig::parse("bogus").is_err());
         assert_eq!(BatchConfig::default().limits(8.0).max_indices, 655_350);
+        // (round 18: batching is on by default; "off" is the escape hatch, "on" re-enables it)
+        assert!(BatchConfig::default().enabled);
+        assert_eq!(BatchConfig::parse("off").map(|c| c.enabled), Ok(false));
+        assert_eq!(BatchConfig::parse("off tiles=256").map(|c| (c.enabled, c.tiles)), Ok((false, 256.0)));
+        assert_eq!(BatchConfig::parse("off on").map(|c| c.enabled), Ok(true));
     }
 }
