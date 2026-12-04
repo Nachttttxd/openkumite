@@ -201,6 +201,7 @@ pub struct ClothNode {
     pub flags: u8,
 }
 
+#[derive(Clone)]
 pub struct Character {
     pub name: String,
     pub nodes: Vec<Node>,
@@ -619,7 +620,9 @@ pub struct Mesh {
     pub motion: Option<Motion>,
     /// 1 added to what is behind it, 2 multiplying it (its material named `additive` or `shade`: Tekken Tag's
     /// lights and gloss, its painted shadows), 3 blended over it by the texel's and the vertex's alpha; 0 drawn over
-    /// it; 4 its texels of full alpha drawn over it, the others blended (Tekken Tag's floor cells).
+    /// it; 4 its texels of full alpha drawn over it, the others blended (Tekken Tag's floor cells); 5 the frame before
+    /// in place of its texture, its texture coordinates across that frame's 4:3 picture (its material named
+    /// `previous_frame`: Tekken 2's Devil stage's window).
     pub blend: u8,
 }
 
@@ -767,7 +770,7 @@ pub struct Stage {
     /// An extra stage: its sky is a unit drum centred on the camera (the panorama and its fills),
     /// drawn first without depth.
     pub camera_drum: bool,
-    /// The extra stages' floor patch: tile size (m) and tiles a side, laid around the fighters' midpoint snapped to
+    /// The extra stages' and the arcade's floor patch: tile size (m) and tiles a side, laid around the fighters' midpoint snapped to
     /// whole tiles (the engine clips the floor copies to it).
     pub floor_patch: Option<[f32; 2]>,
     /// Tekken 3's, the arcade game's and Tekken 2's floor colours per vertex (scene extras `floor_shading`;
@@ -910,6 +913,7 @@ impl Stage {
                 let blend = match prim.material().name() {
                     Some("additive") => 1,
                     Some("shade") => 2,
+                    Some("previous_frame") => 5,
                     // Tekken Tag's ordinary blend (ALPHA 0x44, unnamed) faded by its vertices' alpha: the hall's
                     // floor's dark edge, a mist
                     None if prim.material().alpha_mode() == gltf::material::AlphaMode::Blend && col.iter().any(|c| c[3] < 1.0) => 3,
@@ -1043,6 +1047,11 @@ impl Stage {
             st.camera_walls = grid(&v["camera_walls"]).or_else(|| st.walls.clone());
             st.floor_shading =
                 serde_json::from_value::<FloorShading>(v["floor_shading"].clone()).ok().filter(|l| l.fade.len() == 1024 && (1..=0xFFFF).contains(&l.tile) && l.fade_depth.iter().all(|d| *d > 0));
+            // an arcade stage: the game draws only the 10 x 10 floor tiles round the fighters' midpoint snapped to
+            // whole tiles (0x801AA9C0), the model's ring and sky beyond them, not a floor for ever
+            if st.sky_model && st.floor_patch.is_none() {
+                st.floor_patch = st.floor_shading.as_ref().map(|l| [l.tile as f32 / 1000.0, 10.0]);
+            }
         }
         // the objects' animations: each node's keys
         let mut keys: HashMap<usize, (Vec<Vec3>, Vec<Quat>)> = HashMap::new();

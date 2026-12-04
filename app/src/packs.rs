@@ -439,23 +439,40 @@ mod tests {
         assert_eq!(ttt_layers(&root, &State::of(&root, Game::Ttt)), vec![dir(Part::Arcade, &root).join(kumite_packs::ASSETS)]);
         let hidden = kumite_assets::Stage::load(&dir(Part::Arcade, &root).join("assets/arcade/hidden.glb")).unwrap();
         assert!(hidden.sky_model && !hidden.meshes.is_empty() && hidden.sky_picture.is_none(), "the hidden arena");
+        assert_eq!(hidden.floor_patch, Some([2.5, 10.0]), "the hidden arena's floor");
         for n in 0..13 {
             let stage = kumite_assets::Stage::load(&dir(Part::Arcade, &root).join(format!("assets/arcade/stage_{n:02}.glb"))).unwrap();
             assert!(stage.sky_model && stage.sky_cull && !stage.sky.is_empty() && !stage.meshes.is_empty() && stage.floor_period == Some([25.0, 25.0]), "stage {n}");
+            // the floor only on the 10 x 10 tiles round the fighters' midpoint, as the game draws it (0x801AA9C0): King's
+            // ring ends at its ropes, not a floor on for ever beyond them
+            assert_eq!(stage.floor_patch, Some([2.5, 10.0]), "stage {n}: the floor's extent");
             // (its sky's panorama: the seventh stage has none)
             assert_eq!(stage.sky_picture.is_some(), n != 6, "stage {n}");
-            // what moves: the carousel, the helicopter's rotors, the torches' flame (16 pictures)
-            let moving = |spin: bool| stage.sky.iter().filter(|m| m.motion.as_ref().is_some_and(|k| matches!(k, kumite_assets::Motion::Spin { .. }) == spin)).count();
+            // what moves: the carousel, the torches' flame (16 pictures)
+            let moving = |spin: bool| {
+                stage
+                    .sky
+                    .iter()
+                    .filter(|m| {
+                        matches!(m.motion, Some(kumite_assets::Motion::Spin { .. })) == spin && matches!(m.motion, Some(kumite_assets::Motion::Spin { .. } | kumite_assets::Motion::Frames { .. }))
+                    })
+                    .count()
+            };
             let expected = match n {
                 3 => (1, 0),
-                11 => (2, 0),
                 6 | 12 => (0, 1),
                 _ => (0, 0),
             };
             assert_eq!((moving(true), moving(false)), expected, "stage {n}");
-            // (the carousel is set back every 136 frames; the rotors turn on)
+            // (the carousel is set back every 136 frames)
             let periods: Vec<_> = stage.sky.iter().filter_map(|m| if let Some(kumite_assets::Motion::Spin { period, .. }) = &m.motion { Some(*period) } else { None }).collect();
-            assert_eq!(periods, if n == 3 { vec![Some(136)] } else { vec![None; moving(true)] }, "stage {n}");
+            assert_eq!(periods, if n == 3 { vec![Some(136)] } else { vec![] }, "stage {n}");
+            // the helicopter, after a K.O. alone (the app's `ko`): the game's four ways a minute long each, its body
+            // and its rotor on it
+            let flights: std::collections::BTreeSet<_> =
+                (stage.sky.iter()).filter_map(|m| if let Some(kumite_assets::Motion::Track(c)) = &m.motion { Some((c[0].name.clone(), c.len(), c[0].translations.len())) } else { None }).collect();
+            let ways = (0..4).flat_map(|k| [(format!("ko_flight_{k}"), 1, 3600), (format!("ko_flight_{k}"), 2, 3600)]);
+            assert_eq!(flights, if n == 11 { ways.collect() } else { Default::default() }, "stage {n}");
             // the floor lit as the arcade game lights it, by its floor table's mode: 1 a spotlight on each fighter, 2
             // one on their midpoint, 0 the far floor's fade (kumite_game::floor's tests have its spotlights' values)
             let l = stage.floor_shading.as_ref().unwrap_or_else(|| panic!("stage {n}: the floor's light"));

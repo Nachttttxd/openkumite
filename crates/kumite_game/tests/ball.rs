@@ -257,11 +257,56 @@ fn a_partner_losing_a_point_is_juggled() {
     panic!("no partner lost a point");
 }
 
-/// Ball 2 ON 2's rules (OpenKumite's own; [`ball_doubles::rules`]) in Tekken 3: Gon and model 95 against Jin and model 71.
+/// An Attack Ball strikes with the reaction of the move its last hitter hit it with (the third player struct's frozen
+/// copy), not the move the hitter plays then (#403: back in its stance, whose reaction 0 is alias 0, the struck
+/// fighter played its intro pose). Xiaoyu against Jin, both CPUs: nobody enters an intro (aliases 0..2) but the two at
+/// a round's start.
+#[test]
+fn a_struck_fighter_takes_the_hitters_reaction_not_an_intro_pose() {
+    let Some(a) = assets() else { return };
+    let mut g = Game::load(&a, [127, JIN]).unwrap();
+    let data = std::sync::Arc::new(kumite_sim::data::load(&a.root.join("gamedata/ball.json")).unwrap());
+    g.ball = Some(kumite_game::BallSetup { data, kind: 0, server: 0, rounds: 0 });
+    let mut b = Bout::new(g, kumite_game::ai_data(&a).unwrap(), 2, false);
+    b.set_cpu(0, Some((2, 9)));
+    b.set_cpu(1, Some((2, 9)));
+    let mut was = [0; 2];
+    for k in 0..20000 {
+        b.step([Pad::default(); 2]);
+        let now = b.game.fight.fighters.each_ref().map(|f| f.alias);
+        let intro = |i: usize| now[i] <= 2 && was[i] > 2;
+        assert!(intro(0) == intro(1), "step {k}: an intro pose alone: aliases {was:?} -> {now:?}");
+        was = now;
+    }
+}
+
+/// The Tekken 2 fighters' backdash leaps back in Ball as Tekken 3's does (#401): Ball's back-step push (0x800B068C)
+/// goes by the backdash's alias, which the Tekken 2 install had given a new number (Jun went 638 back in 10 frames,
+/// Tekken 3's fighters about 1280).
+#[test]
+fn tekken_2_fighters_backdash_in_ball_as_tekken_3s() {
+    let Some(a) = assets() else { return };
+    if !a.root.join("gamedata/movesets/moveset_t2_jun.json").exists() {
+        return eprintln!("the Tekken 2 pack is not there: skipped");
+    }
+    // walked up to the middle, then b, n, b: how far back in its first 10 frames
+    let back = |model: usize| {
+        let mut x = Vec::new();
+        ball_match(&a, [model, JIN], 1, "n*120,f*80,b,n,b*20", "", 210, |_, b| x.push(b.game.fight.fighters[0].root().x));
+        x[199] - x[209]
+    };
+    let t3 = back(71);
+    for model in [938, 922] {
+        let d = back(model);
+        assert!(d > 0.9 * t3, "model {model}: {d} back, Tekken 3's {t3}");
+    }
+}
+
+/// Ball 2 ON 2's rules (OpenKumite's own; [`ball_doubles::rules`]) in Tekken 3: Gon and model 83 against Jin and model 71.
 #[test]
 fn ball_2_on_2_only_the_ball_hurts_and_a_side_falls_together() {
     let Some(a) = assets() else { return };
-    ball_doubles::rules(&a, [GON, JIN], [95, 71], None);
+    ball_doubles::rules(&a, [GON, JIN], [83, 71], None);
 }
 
 /// Doctor B.'s hit on the ball makes the ball's actor slot, put on his own root, his target that step: the target

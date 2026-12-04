@@ -85,6 +85,9 @@ pub struct SkinVertex {
     pub look: [f32; 4],
 }
 
+/// Towards the fighters' light where the stage has none (metres' axes, y up; not normalised).
+pub const DEFAULT_LIGHT: Vec3 = Vec3::new(0.35, 0.8, 0.5);
+
 /// The fighters' shadows (0x8003AFCC): each fighter's shadow mesh moved along the light onto the floor, drawn in
 /// one opaque colour after the stage, before the fighters; or (Tekken Tag's, 0x340E28) the floor under it darkened.
 #[derive(Clone, Copy, Debug)]
@@ -98,6 +101,9 @@ pub struct Shadow {
     /// Tekken Tag's: the floor darkened by this much (0-1, of its displayed colour) once under each fighter's
     /// shadow, however its triangles overlap (the game draws the silhouette into a picture first); None: opaque.
     pub alpha: Option<f32>,
+    /// The two fighters (metres) the shadow picture lies about (the PS2 draws one about each, 0x3424A8); None:
+    /// about what the camera looks at.
+    pub around: Option<[Vec3; 2]>,
 }
 
 /// A stage's light for the fighters (the original's per-stage table 0x80096C78, NCCS): the ambient, the key light's
@@ -159,6 +165,10 @@ pub struct Camera {
     /// the deck) and the model the fighters behind it. The arcade game sorts its faces instead, and so do the
     /// original's drums here; sorted by triangle, a model's large faces come out in the wrong order.
     pub sky_depth: bool,
+    /// The drum is an arcade stage's scene, which the arcade draws after its floor (OT 1010, the floor's tiles 1018 to
+    /// 1021, 0x801D8FD0 / 0x801A96DC): its faces on the floor's level (the ground, 5 cm under it) over the floor, and
+    /// its colours scaling its texels' bytes, 128 = 1, as the GPU does.
+    pub sky_scene: bool,
     /// The drum's rows kept straight across the screen, as a panorama drawn in screen space (Tekken 2's, 0x80084560):
     /// a vertex's height over its depth, not over its distance (a drum of unit radius around the eye).
     pub sky_rows: bool,
@@ -238,6 +248,7 @@ impl Camera {
             sky_first: false,
             sky_cull: true,
             sky_depth: false,
+            sky_scene: false,
             sky_rows: false,
             background: None,
             floor: Mat4::IDENTITY,
@@ -308,7 +319,7 @@ struct Globals {
     // Tekken Tag's arena fog: its colour (linear), the coefficient's line (w = 1 when on)
     fog_colour: [f32; 4],
     fog_line: [f32; 4],
-    // x 1: the 3D pass on the frame's sRGB bytes (Camera::gamma)
+    // x 1: the 3D pass on the frame's sRGB bytes (Camera::gamma); y 1: an arcade scene (Camera::sky_scene)
     gamma: [f32; 4],
     // Eddy's grass: the first corner (x, z), a cell (x, z); corners a row, rows, the lattice's height (m), 1 when on;
     // each corner's move (m)
@@ -487,14 +498,36 @@ pub struct StaticMesh {
     /// A sky mesh drawn after the stage's strips, as the PS2 draws an arena's objects after the arena (0x3D10D0
     /// after 0x3DE6C0): its painted shadows do not darken them.
     late: bool,
+    /// A sky mesh drawn before the floor and the stage, without depth: an arcade stage's helicopter, whose own
+    /// ordering table the game links behind the floor's (0x801E2B28: entry 1022).
+    first: bool,
     /// Level (its height under a hundredth of its width): an added one is light cast on a floor, not a lamp, and
     /// does not glow.
     flat: bool,
+    /// Its points' lowest and highest corners: the floor shadow skips a mesh wholly off the shadow picture.
+    bounds: [Vec3; 2],
+}
+
+/// The points' lowest and highest corners.
+fn bounds(vertices: &[StaticVertex]) -> [Vec3; 2] {
+    vertices.iter().fold([Vec3::splat(f32::MAX), Vec3::splat(f32::MIN)], |[lo, hi], v| [lo.min(Vec3::from(v.pos)), hi.max(Vec3::from(v.pos))])
+}
+
+/// Whether a mesh within `bounds` lies wholly off the shadow picture: the shader's `shadow_picture_at` of its corners
+/// (through the floor's transform) all past one edge, a little past for the soft shadows' taps.
+fn off_shadow_picture([lo, hi]: [Vec3; 2], floor: Mat4, shadow: [f32; 4], shadow_map: [f32; 4]) -> bool {
+    let l = Vec3::new(shadow[0], 1.0, shadow[1]).normalize();
+    let across = Vec3::new(l.z, 0.0, -l.x);
+    let a = if across.length_squared() > 1e-12 { across.normalize() } else { Vec3::X };
+    let (b, o) = (l.cross(a), Vec3::new(shadow_map[0], shadow[2], shadow_map[1]));
+    let at: Vec<[f32; 2]> =
+        (0..8).map(|i| floor.transform_point3(Vec3::select(glam::BVec3::new(i & 1 != 0, i & 2 != 0, i & 4 != 0), hi, lo)) - o).map(|d| [d.dot(a) * shadow_map[2], d.dot(b) * shadow_map[2]]).collect();
+    (0..2).any(|j| at.iter().all(|p| p[j] > 1.05) || at.iter().all(|p| p[j] < -1.05))
 }
 
 /// Whether the points lie level ([`StaticMesh::flat`]).
 fn level(vertices: &[StaticVertex]) -> bool {
-    let (lo, hi) = vertices.iter().fold((Vec3::splat(f32::MAX), Vec3::splat(f32::MIN)), |(lo, hi), v| (lo.min(Vec3::from(v.pos)), hi.max(Vec3::from(v.pos))));
+    let [lo, hi] = bounds(vertices);
     hi.y - lo.y <= 0.01 * (hi.x - lo.x).max(hi.z - lo.z)
 }
 
@@ -507,6 +540,11 @@ impl StaticMesh {
     /// The mesh drawn after the stage's strips (`late`).
     pub fn late(self) -> Self {
         Self { late: true, ..self }
+    }
+
+    /// The mesh drawn before the stage, or not (`first`).
+    pub fn first(self, first: bool) -> Self {
+        Self { first, ..self }
     }
 
     /// Another texture on the mesh (a stage's flame: its next picture).
@@ -639,6 +677,9 @@ pub struct Renderer {
     pub negative: Option<[f32; 3]>,
     /// A white texel for the untextured particles.
     white: Option<Arc<Texture>>,
+    /// The frame before: the 4:3 middle of what the 3D was drawn in, for a mesh that shows it (blend 5: Tekken 2's
+    /// Devil stage's window, which shows the other frame buffer), and its bind group.
+    previous: Option<(wgpu::Texture, wgpu::BindGroup)>,
     adapter_name: String,
     /// The GPU's kind (discrete, integrated, software; a browser does not tell).
     device_type: wgpu::DeviceType,
@@ -882,8 +923,10 @@ impl Renderer {
         let line_attrs = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x4];
         let line_layout = layout(&[Some(&globals_layout)]);
         let tri = wgpu::PrimitiveTopology::TriangleList;
-        // Tekken Tag's: a fighter a channel (its triangles cover it once, however they overlap), no depth
+        // Tekken Tag's: a fighter a channel (its triangles cover it once, however they overlap: the highest kept), no
+        // depth
         let (shadow_map, shadow_map_group) = shadow_picture(&device, &texture_layout, &sampler_smooth, shadow_side(info.device_type, false));
+        let highest = wgpu::BlendComponent { src_factor: wgpu::BlendFactor::One, dst_factor: wgpu::BlendFactor::One, operation: wgpu::BlendOperation::Max };
         let shadow_map_pipelines = [wgpu::ColorWrites::RED, wgpu::ColorWrites::GREEN, wgpu::ColorWrites::BLUE, wgpu::ColorWrites::ALPHA]
             .map(|write_mask| {
                 device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -897,7 +940,7 @@ impl Renderer {
                         module: &shader,
                         entry_point: Some("fs_shadow_map"),
                         compilation_options: Default::default(),
-                        targets: &[Some(wgpu::ColorTargetState { format: wgpu::TextureFormat::Rgba8Unorm, blend: None, write_mask })],
+                        targets: &[Some(wgpu::ColorTargetState { format: wgpu::TextureFormat::Rgba8Unorm, blend: Some(wgpu::BlendState { color: highest, alpha: highest }), write_mask })],
                     }),
                     multiview_mask: None,
                     cache: None,
@@ -977,11 +1020,11 @@ impl Renderer {
             let negative_pipeline = make("negative", &static_layout, "vs_backdrop", "fs_unlit", &static_vb, false, Always, tri, Some(wgpu::BlendState { color: sub, alpha: keep }));
             let line_pipeline = make("lines", &line_layout, "vs_line", "fs_line", &line_vb, false, Always, wgpu::PrimitiveTopology::LineList, None);
             // particles: depth-tested against the scene, never written
-            let particle_alpha = make("particles alpha", &static_layout, "vs_static", "fs_particle_alpha", &static_vb, false, Less, tri, Some(wgpu::BlendState::ALPHA_BLENDING));
+            let particle_alpha = make("particles alpha", &static_layout, "vs_particle", "fs_particle_alpha", &static_vb, false, Less, tri, Some(wgpu::BlendState::ALPHA_BLENDING));
             let add = wgpu::BlendComponent { src_factor: wgpu::BlendFactor::One, dst_factor: wgpu::BlendFactor::One, operation: wgpu::BlendOperation::Add };
-            let particle_add = make("particles add", &static_layout, "vs_static", "fs_particle_add", &static_vb, false, Less, tri, Some(wgpu::BlendState { color: add, alpha: keep }));
-            let soft_alpha = make("particles soft alpha", &static_layout, "vs_static", "fs_particle_soft_alpha", &static_vb, false, Less, tri, Some(wgpu::BlendState::ALPHA_BLENDING));
-            let soft_add = make("particles soft add", &static_layout, "vs_static", "fs_particle_soft_add", &static_vb, false, Less, tri, Some(wgpu::BlendState { color: add, alpha: keep }));
+            let particle_add = make("particles add", &static_layout, "vs_particle", "fs_particle_add", &static_vb, false, Less, tri, Some(wgpu::BlendState { color: add, alpha: keep }));
+            let soft_alpha = make("particles soft alpha", &static_layout, "vs_particle", "fs_particle_soft_alpha", &static_vb, false, Less, tri, Some(wgpu::BlendState::ALPHA_BLENDING));
+            let soft_add = make("particles soft add", &static_layout, "vs_particle", "fs_particle_soft_add", &static_vb, false, Less, tri, Some(wgpu::BlendState { color: add, alpha: keep }));
             // shadows: opaque, depth-tested against the stage (the original sorts them behind what stands nearer), never
             // written
             let shade = wgpu::BlendComponent { src_factor: wgpu::BlendFactor::Dst, dst_factor: wgpu::BlendFactor::SrcAlpha, operation: wgpu::BlendOperation::Add };
@@ -1097,6 +1140,7 @@ impl Renderer {
             blobs: Vec::new(),
             backdrop: Vec::new(),
             negative: None,
+            previous: None,
             white: None,
             adapter_name,
             device_type: info.device_type,
@@ -1160,7 +1204,7 @@ impl Renderer {
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
                 format: self.frame_format,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC,
                 view_formats: views,
             });
             let depth = self
@@ -1551,7 +1595,9 @@ impl Renderer {
             sorted: None,
             blend: 0,
             late: false,
+            first: false,
             flat: level(vertices),
+            bounds: bounds(vertices),
         }
     }
 
@@ -1568,7 +1614,9 @@ impl Renderer {
             sorted: Some((positions, tris)),
             blend: 0,
             late: false,
+            first: false,
             flat: level(vertices),
+            bounds: bounds(vertices),
         }
     }
 
@@ -1628,7 +1676,10 @@ impl Renderer {
             self.sort_mesh(m, sky_view_proj, cam.sky_cull);
         }
         // Tekken Tag's shadows: their darkening, when there are some to draw
-        let map_shadow = cam.shadow.filter(|s| s.toward.y > 0.05).and_then(|s| s.alpha);
+        let map_shadow = cam.shadow.filter(|s| s.toward.y > 0.01).and_then(|s| s.alpha);
+        // (its picture about the fighters, reaching its half size past each, as the PS2's one about each fighter)
+        let flat = |v: Vec3| Vec3::new(v.x, 0.0, v.z);
+        let (centre, half) = cam.shadow.and_then(|s| s.around).map_or((cam.target, SHADOW_HALF), |[a, b]| ((a + b) / 2.0, SHADOW_HALF + flat(a - b).length() / 2.0));
         // (Tekken Tag's: in the frame's sRGB bytes, where it has a plain view)
         let gamma = cam.gamma && !self.overlay_format().is_srgb();
         let g = Globals {
@@ -1637,7 +1688,7 @@ impl Renderer {
             floor: cam.floor.to_cols_array_2d(),
             hit_colour: cam.hit_light.map_or([0.0; 4], |(c, _)| [c[0], c[1], c[2], 0.0]),
             hit_pos: cam.hit_light.map_or([0.0; 4], |(_, p)| [p.x, p.y, p.z, 1.0]),
-            light_dir: cam.light.map_or(Vec3::new(0.35, 0.8, 0.5), |l| l.toward).normalize().extend(0.0).to_array(),
+            light_dir: cam.light.map_or(DEFAULT_LIGHT, |l| l.toward).normalize().extend(0.0).to_array(),
             floor_clip: cam.floor_clip.unwrap_or([0.0; 4]),
             eye: cam.eye.extend(1.0).to_array(),
             forward: (cam.target - cam.eye).normalize_or_zero().extend(0.0).to_array(),
@@ -1648,8 +1699,8 @@ impl Renderer {
             ambient: cam.light.map_or([0.0; 4], |l| l.ambient.extend(0.0).to_array()),
             material: cam.light.map_or([0.0; 4], |l| l.material.extend(0.0).to_array()),
             fill: cam.light.map_or([0.0; 4], |l| l.fill.extend(0.0).to_array()),
-            shadow: cam.shadow.filter(|s| s.toward.y > 0.05).map_or([0.0; 4], |s| [s.toward.x / s.toward.y, s.toward.z / s.toward.y, s.floor, 1.0]),
-            shadow_map: map_shadow.map_or([0.0; 4], |a| [cam.target.x, cam.target.z, 1.0 / SHADOW_HALF, a]),
+            shadow: cam.shadow.filter(|s| s.toward.y > 0.01).map_or([0.0; 4], |s| [s.toward.x / s.toward.y, s.toward.z / s.toward.y, s.floor, 1.0]),
+            shadow_map: map_shadow.map_or([0.0; 4], |a| [centre.x, centre.z, 1.0 / half, a]),
             floor_levels: cam.floor_levels.map_or([0.0; 4], |l| l.limits),
             floor_cell: cam.floor_levels.map_or([0.0; 4], |l| [l.half[0], l.half[1], 1.0, l.reach]),
             floor_window: cam.floor_levels.map_or([0.0; 4], |l| [l.window[0], l.window[1], l.cell[0], l.cell[1]]),
@@ -1687,7 +1738,7 @@ impl Renderer {
                 };
                 [lin(c[0]), lin(c[1]), lin(c[2]), 1.0]
             }),
-            gamma: [f32::from(u8::from(gamma)), 0.0, 0.0, 0.0],
+            gamma: [f32::from(u8::from(gamma)), f32::from(u8::from(cam.sky_scene)), 0.0, 0.0],
             grass_grid: cam.grass.map_or([0.0; 4], |l| [l.first[0], l.first[1], l.cell[0], l.cell[1]]),
             grass_info: cam.grass.map_or([0.0; 4], |l| [l.row as f32, l.rows as f32, l.size, 1.0]),
             grass: cam.grass.map_or([[0.0; 4]; GRASS], |l| l.moves),
@@ -1722,6 +1773,38 @@ impl Renderer {
             let ov = wgpu::TextureViewDescriptor { format: Some(overlay_format), ..Default::default() };
             (t.colour.create_view(&Default::default()), t.colour.create_view(&ov), t.depth.clone(), t.size)
         });
+        // the frame before, wanted by a mesh: what the 3D is drawn in, its 4:3 middle (the original's picture) copied
+        // after it
+        let source = match (&self.scene, &frame) {
+            (Some(t), _) if scene.is_some() => Some(t.colour.clone()),
+            (_, Some(f)) => self.config.usage.contains(wgpu::TextureUsages::COPY_SRC).then(|| f.texture.clone()),
+            (_, None) => self.offscreen.clone(),
+        }
+        .filter(|_| sky.iter().any(|m| m.blend == 5));
+        let rect = source.as_ref().map(|s| {
+            let (w, h) = (s.width(), s.height());
+            let (cw, ch) = if w * 3 > h * 4 { (h * 4 / 3, h) } else { (w, w * 3 / 4) };
+            (wgpu::Origin3d { x: (w - cw) / 2, y: (h - ch) / 2, z: 0 }, wgpu::Extent3d { width: cw.max(1), height: ch.max(1), depth_or_array_layers: 1 })
+        });
+        if let (Some(s), Some((_, size))) = (&source, rect) {
+            if self.previous.as_ref().is_none_or(|p| p.0.size() != size || p.0.format() != s.format()) {
+                let (format, srgb) = (s.format(), s.format().add_srgb_suffix());
+                let views = [srgb];
+                let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some("previous frame"),
+                    size,
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                    view_formats: if srgb != format { &views } else { &[] },
+                });
+                // (sampled through its sRGB view: its bytes are the frame's)
+                let group = self.bind(&texture.create_view(&wgpu::TextureViewDescriptor { format: Some(srgb), ..Default::default() }), &self.sampler);
+                self.previous = Some((texture, group));
+            }
+        }
         // anti-aliased: the passes draw into the samples, resolved into the scene's target
         let msaa = self.scene.as_ref().and_then(|t| t.msaa.as_ref().map(|m| (m.2.clone(), m.3.clone(), t.reload[usize::from(gamma)].clone())));
         // the glow's pipelines and targets, wanted with something added to glow
@@ -1861,6 +1944,15 @@ impl Renderer {
                 pass.draw(0..vertices.len() as u32, 0..1);
                 stats.draw_calls += 1;
             }
+            pass.set_pipeline(&pipes.sky_pipeline);
+            for m in sky.iter().filter(|m| m.first) {
+                pass.set_bind_group(1, m.texture.group(smooth), &[]);
+                pass.set_vertex_buffer(0, m.vbuf.slice(..));
+                pass.set_index_buffer(m.ibuf.slice(..), wgpu::IndexFormat::Uint32);
+                pass.draw_indexed(0..m.count, 0, 0..1);
+                stats.draw_calls += 1;
+                stats.triangles += m.count / 3;
+            }
             // the drum goes after the floor without depth (the game's OT 1010 vs 1021), or first on the stage
             // stages.json names; a model with depth after the floor, against its depth
             let drum = if sky_depth { &pipes.sky_depth_pipeline } else { &pipes.sky_pipeline };
@@ -1868,10 +1960,15 @@ impl Renderer {
             for (pipeline, meshes) in order {
                 // (the grass's full texels: a sky mesh's cut as the drum's)
                 let full = if std::ptr::eq(pipeline, &pipes.static_pipeline) { &pipes.static_z_pipeline } else { pipeline };
-                for (blend, pipeline) in [(0, pipeline), (4, full)] {
+                for (blend, pipeline) in [(0, pipeline), (5, pipeline), (4, full)] {
                     pass.set_pipeline(pipeline);
-                    for m in meshes.iter().filter(|m| m.blend == blend && !m.late) {
-                        pass.set_bind_group(1, m.texture.group(smooth), &[]);
+                    for m in meshes.iter().filter(|m| m.blend == blend && !m.late && !m.first) {
+                        let group = match (m.blend, &self.previous) {
+                            (5, Some(p)) => &p.1,
+                            (5, None) => continue,
+                            _ => m.texture.group(smooth),
+                        };
+                        pass.set_bind_group(1, group, &[]);
                         pass.set_vertex_buffer(0, m.vbuf.slice(..));
                         pass.set_index_buffer(m.ibuf.slice(..), wgpu::IndexFormat::Uint32);
                         pass.draw_indexed(0..m.count, 0, 0..1);
@@ -1885,7 +1982,7 @@ impl Renderer {
         // (the grass's blended texels after the floor's strips: the PS2 draws every cell's ground, its overlay and its
         // painted shadow (ALPHA 0x89) before any cell's grass)
         let statics_in_order = statics.iter().filter(|m| m.blend != 4).chain(statics.iter().filter(|m| m.blend == 4));
-        let strips: Vec<(usize, &StaticMesh)> = statics_in_order.map(|m| (0, *m)).chain(sky.iter().map(|m| (3, *m))).filter(|(_, m)| m.blend > 0 && !m.late).collect();
+        let strips: Vec<(usize, &StaticMesh)> = statics_in_order.map(|m| (0, *m)).chain(sky.iter().map(|m| (3, *m))).filter(|(_, m)| matches!(m.blend, 1..=4) && !m.late).collect();
         // (then the late meshes: opaque with the stage's depth, then their own strips)
         let late = sky.iter().filter(|m| m.late);
         let late = late.clone().filter(|m| matches!(m.blend, 0 | 4)).map(|m| (usize::MAX, *m)).chain(late.filter(|m| matches!(m.blend, 1..=3)).map(|m| (3, *m)));
@@ -1993,18 +2090,8 @@ impl Renderer {
         {
             let mut pass = begin(&mut enc, pass_desc("characters", false));
             pass.set_bind_group(0, &self.globals_group, &[]);
-            // the shadows first, on the floor under the fighters
-            if map_shadow.is_some() {
-                // Tekken Tag's: the floor darkened under the shadow picture
-                pass.set_pipeline(&pipes.floor_shadow_pipeline);
-                pass.set_bind_group(1, &self.shadow_map_group, &[]);
-                for m in statics {
-                    pass.set_vertex_buffer(0, m.vbuf.slice(..));
-                    pass.set_index_buffer(m.ibuf.slice(..), wgpu::IndexFormat::Uint32);
-                    pass.draw_indexed(0..m.count, 0, 0..1);
-                    stats.draw_calls += 1;
-                }
-            } else if cam.shadow.is_some_and(|s| s.toward.y > 0.05) {
+            // the shadows first, on the floor under the fighters (Tekken Tag's after them, below)
+            if map_shadow.is_none() && cam.shadow.is_some_and(|s| s.toward.y > 0.01) {
                 pass.set_pipeline(&pipes.shadow_pipeline);
                 for m in models {
                     let Some((vbuf, ibuf, count)) = &m.shadow else { continue };
@@ -2024,6 +2111,19 @@ impl Renderer {
                 stats.draw_calls += 1;
             }
             draw_skinned(&mut pass, &front, &mut stats);
+            // Tekken Tag's: the floor darkened under the shadow picture, after the fighters: its depth, a hair nearer
+            // than the floor's, would hide their feet where they meet it
+            if map_shadow.is_some() {
+                pass.set_pipeline(&pipes.floor_shadow_pipeline);
+                pass.set_bind_group(1, &self.shadow_map_group, &[]);
+                // (a mesh wholly off the picture would only be multiplied by 1: #418, 5616 meshes on stage 0)
+                for m in statics.iter().filter(|m| !off_shadow_picture(m.bounds, cam.floor, g.shadow, g.shadow_map)) {
+                    pass.set_vertex_buffer(0, m.vbuf.slice(..));
+                    pass.set_index_buffer(m.ibuf.slice(..), wgpu::IndexFormat::Uint32);
+                    pass.draw_indexed(0..m.count, 0, 0..1);
+                    stats.draw_calls += 1;
+                }
+            }
             if let (false, Some(white)) = (flat_bufs.is_empty(), self.white.as_ref()) {
                 pass.set_bind_group(1, &white.bind_group, &[]);
                 for (pipe, buf, n) in &flat_bufs {
@@ -2142,6 +2242,13 @@ impl Renderer {
             pass.set_pipeline(&self.glow_add[usize::from(gamma)]);
             pass.set_bind_group(0, &gl.groups[0], &[]);
             pass.draw(0..3, 0..1);
+        }
+        if let (Some(s), Some((at, size)), Some(p)) = (&source, rect, &self.previous) {
+            enc.copy_texture_to_texture(
+                wgpu::TexelCopyTextureInfo { texture: s, mip_level: 0, origin: at, aspect: Default::default() },
+                wgpu::TexelCopyTextureInfo { texture: &p.0, mip_level: 0, origin: Default::default(), aspect: Default::default() },
+                size,
+            );
         }
         // the scene to the window
         if let (Some(t), Some(_)) = (self.scene.as_ref(), &scene) {
@@ -2312,6 +2419,19 @@ mod tests {
     use super::*;
 
     /// Law-A's floor light (an added plane 360 m wide) is level, its lanterns' glow (51 m high) not: only those glow.
+    #[test]
+    fn the_floor_shadow_skips_only_meshes_off_its_picture() {
+        // (light straight down, the picture 2.9 m about the origin: its half size's inverse)
+        let (shadow, map) = ([0.0, 0.0, 0.0, 1.0], [0.0, 0.0, 1.0 / 2.9, 0.5]);
+        let off = |lo: [f32; 3], hi: [f32; 3]| super::off_shadow_picture([Vec3::from(lo), Vec3::from(hi)], Mat4::IDENTITY, shadow, map);
+        assert!(!off([-10.0, 0.0, -10.0], [10.0, 0.0, 10.0]), "the floor under the fighters");
+        assert!(!off([2.5, 0.0, 2.5], [4.0, 3.0, 4.0]), "across the picture's corner");
+        assert!(off([4.0, 0.0, -1.0], [6.0, 5.0, 1.0]), "a wall past its edge");
+        assert!(off([-1.0, 0.0, -9.0], [1.0, 0.0, -4.0]), "the floor behind");
+        // (the picture moved with the fighters)
+        assert!(!super::off_shadow_picture([Vec3::new(4.0, 0.0, -1.0), Vec3::new(6.0, 5.0, 1.0)], Mat4::IDENTITY, shadow, [5.0, 0.0, 1.0 / 2.9, 0.5]));
+    }
+
     #[test]
     fn a_floors_added_light_is_level() {
         let v = |pos: [f32; 3]| StaticVertex { pos, uv: [0.0; 2], color: [1.0; 4], cell: [0.0; 4], normal: [0.0; 4] };

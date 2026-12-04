@@ -690,7 +690,8 @@ fn the_cpu_beats_an_idle_player_and_poses() {
 /// and the result ends there, as the PS1's 0x8003D30C (+0x58 >= the motion's length - 1; PCSX-Redux, Heihachi's
 /// motion_137 and motion_136); the Tekken 2 fighters too. The loser never holds it, even with a round won before
 /// (+0x48 is the win pose's variant, 0 for the loser; the remake's round_flow `_win_wait`, PCSX-Redux): rounds 0-1, 1-1
-/// and 1-2, the last two on time, so the winner of rounds 2 and 3 poses beside a standing loser with a round.
+/// and 1-2, the last two on time, so the winner of rounds 2 and 3 poses beside a standing loser with a round. Shown
+/// as it is: no ease into it or toward the stance in its last 16 frames (round state 6, 0x8003D290; #347's slip).
 #[test]
 fn every_win_pose_holds_to_its_last_frame_and_ends_the_result() {
     let Some(a) = assets() else { return };
@@ -721,6 +722,8 @@ fn every_win_pose_holds_to_its_last_frame_and_ends_the_result() {
                 let Phase::Result { winner: Some(w) } = before else { continue };
                 let f = &b.game.fight.fighters[w];
                 let what = format!("model {} pick {pick} wins {:?}: {:?} at {:?}", m.model_record, b.wins, f.animation(&b.game.fight.data), b.phase);
+                // (no ease: round state 6 holds the skip count, PCSX-Redux: +0x181C 0 through Law's pose)
+                assert!(f.eased().is_none(), "{what}: eased toward its stance");
                 if let Phase::Result { .. } = b.phase {
                     assert_eq!(*pose.get_or_insert(f.current), f.current, "{what}: left the pose");
                     left = f.current_move(&b.game.fight.data).frames - f.frame - 1;
@@ -1555,6 +1558,36 @@ fn gun_jacks_intro_hum_loops_until_keyed_off() {
     let off = heard.iter().find(|(_, s)| s.file.as_os_str().is_empty() && s.voice == Some(0)).map(|h| h.0);
     assert_eq!(off.map(|f| f - hum[0].0), Some(80), "keyed off 80 frames on: {heard:?}");
     assert!(heard.iter().filter(|(_, s)| s.file.ends_with("sys/05.wav")).all(|(_, s)| s.voice == Some(8)), "{heard:?}");
+}
+
+/// Gun Jack struck rings as metal whoever strikes him (0x80041B70 keys on the victim's row): a Tekken 2 fighter's hit
+/// too, as Paul's (sound.json `impact_rules.metal`), not that fighter's own flesh impact (#412; Tekken 2 rings its own
+/// Jacks the same way, 0x80073430).
+#[test]
+fn gun_jack_rings_as_metal_under_a_tekken_2_fighters_hit() {
+    let Some(a) = assets() else { return };
+    if a.character(900).is_err() {
+        return eprintln!("the Tekken 2 pack is not there: skipped");
+    }
+    let sound = kumite_game::sound::SoundData::load(&a).unwrap();
+    // (the system sounds the hit plays: the impact)
+    let impact = |attacker: usize, bank: &str, row: usize| {
+        let mut b = bout(&a, [attacker, 207], [None, None], false);
+        b.game.fight.fighters[1].guard_input = false;
+        let mut last = kumite_game::sound::SoundState::default();
+        let mut heard = Vec::new();
+        for pad in parse_script("n*300,f*25,d/f+2,n*60").unwrap() {
+            b.step([pad, Pad::default()]);
+            let s = sound.step(&b, &mut last, [bank, "m207"], [row, 17]);
+            if b.game.fight.hits.iter().any(|h| h.victim == 1 && !h.blocked) {
+                heard.extend(s.into_iter().map(|s| s.file).filter(|f| f.parent().is_some_and(|p| p.ends_with("sys") || p.ends_with(bank))));
+            }
+        }
+        heard
+    };
+    let (paul, kazuya) = (impact(MODEL_71, "m071", 0), impact(900, "m900", 23));
+    let ring = |h: &[std::path::PathBuf]| h.iter().filter(|f| f.parent().is_some_and(|p| p.ends_with("sys"))).cloned().collect::<Vec<_>>();
+    assert!(!ring(&paul).is_empty() && ring(&kazuya) == ring(&paul), "Paul's hit: {paul:?}, Kazuya's: {kazuya:?}");
 }
 
 /// No hit leaves the victim stuck: every damaging move of two characters lands on a walking opponent, who must
@@ -2857,6 +2890,86 @@ fn a_tekken_2_tail_stays_on_the_hips_over_a_clip_change() {
     }
 }
 
+/// Tekken 2's Roger (model 944): through the K.O. replay his tail swings with the replay's clips, not held where the
+/// fight left it (#437: the app's go-over between clips ran on the fight's frame, which stands from the K.O. on, so
+/// one started by the K.O. never ended). The go-over runs on the bout's frames, the clock the swaying nodes take.
+#[test]
+fn a_tekken_2_tail_swings_through_the_ko_replay() {
+    let Some(a) = assets() else { return };
+    let Ok(g) = Game::load(&a, [944, MODEL_71]) else { return eprintln!("the Tekken 2 pack is not there: skipped") };
+    let tail = g.bodies[0].character.nodes.iter().position(|n| n.name == "chain0_0").unwrap();
+    let mut b = bout(&a, [944, MODEL_71], [Some((2, 9)), Some((2, 9))], false);
+    // (each clock's blend: the bout's frames, the fight's; the frames past a go-over the tail is held off its clip)
+    let mut blends = [kumite_game::SecondaryBlend::default(), kumite_game::SecondaryBlend::default()];
+    let (mut held, mut replayed, mut since) = ([0; 2], 0, 0);
+    let mut clip = None;
+    for _ in 0..60 * 60 * 20 {
+        b.step([Pad::default(); 2]);
+        let shown = b.game.shown_clip(0);
+        since = if shown == clip { since + 1 } else { 0 };
+        clip = shown;
+        let (raw, _) = b.game.pose(0);
+        for (k, clock) in [b.frames, b.game.fight.frame].into_iter().enumerate() {
+            let mut p = raw.clone();
+            blends[k].apply(&b.game.bodies[0].character, shown, clock, &mut p);
+            if matches!(b.phase, Phase::Replay { .. }) && since > kumite_game::SECONDARY_BLEND {
+                held[k] += usize::from(p[tail].w_axis.distance(raw[tail].w_axis) > 0.01);
+            }
+        }
+        replayed += usize::from(matches!(b.phase, Phase::Replay { .. }));
+        if replayed > 0 && matches!(b.phase, Phase::Result { .. }) {
+            break;
+        }
+    }
+    eprintln!("replay frames {replayed}, held off its clip: bout's clock {}, fight's {}", held[0], held[1]);
+    assert!(replayed > 100 && held[0] == 0, "the tail held off its clip in the replay ({held:?} of {replayed})");
+}
+
+/// Tekken 2's P.Jack (model 922): his flight win pose (slot 0x19B, Tekken 3's 0xD67) raises the dust at his feet as he
+/// takes off, Tekken 2's timed property op 5 at bones 14 and 17 every 10 frames from frame 155 (#413: the win poses
+/// kept none of their properties; ok_tekken2_converter INSTALL 15).
+#[test]
+fn p_jacks_flight_win_pose_raises_dust_at_his_feet() {
+    let Some(a) = assets() else { return };
+    let Ok(mut g) = Game::load(&a, [922, MODEL_71]) else { return eprintln!("the Tekken 2 pack is not there: skipped") };
+    let data = Vfx::new(&a).data.expect("effects.json");
+    let mut v = Vfx::new(&a);
+    assert!(g.fight.fighters[0].play_alias(kumite_game::bout::WIN_POSES[0]));
+    let mut puffs = Vec::new();
+    for f in 1..=240 {
+        g.step([Pad::default(); 2]);
+        v.step(&g);
+        if v.slots.iter().flatten().any(|s| s.age == 1 && *s.strip.cells == *data.dust.cells) {
+            puffs.push(f);
+        }
+    }
+    assert!(puffs.len() >= 8 && puffs.iter().all(|&f| f >= 150), "the dust's frames: {puffs:?}");
+}
+
+/// Tekken 2's Devil (model 934): his first win pose (slot 0x19B, Tekken 3's 0xD67) fires the beam from his head, its
+/// active frames 118-250 after the first (0x8007570C): 200 a frame straight up for 9 frames, then swaying, fading as
+/// it goes (#411: no beam; ok_tekken2_converter INSTALL 17).
+#[test]
+fn devils_win_pose_fires_the_beam_from_his_head() {
+    let Some(a) = assets() else { return };
+    let Ok(mut g) = Game::load(&a, [934, MODEL_71]) else { return eprintln!("the Tekken 2 pack is not there: skipped") };
+    let mut v = Vfx::new(&a);
+    assert!(g.fight.fighters[0].play_alias(kumite_game::bout::WIN_POSES[0]));
+    let mut beams = Vec::new();
+    for _ in 0..260 {
+        g.step([Pad::default(); 2]);
+        v.step(&g);
+        let f = &g.fight.fighters[0];
+        beams.extend(v.ribbons.iter().map(|r| (f.frame, (r.to - r.from) * 1000.0, r.level)));
+    }
+    let frames: Vec<u32> = beams.iter().map(|b| b.0).collect();
+    assert_eq!(frames, (119..=250).collect::<Vec<_>>(), "the beam's frames");
+    assert_eq!(beams[0].1.y.round(), 200.0, "its first frame");
+    assert!(beams[8..].iter().all(|b| b.1.y.round() == 1800.0), "9 frames up, then as long");
+    assert!(beams[20].1.x != 0.0 || beams[20].1.z != 0.0, "swaying from its 10th frame");
+    assert!(beams[0].2 > 0.99 && beams[131].2 < 0.2, "fading: {} .. {}", beams[0].2, beams[131].2);
+}
+
 /// Nina's f+1+2 knocks Paul back into common_189, an airborne state with a jump window (1..33) and no ground impact of
 /// its own: its last frame lands with the juggle landing's dust (0x8004033C -> 0x80040880), as the PS1 does
 /// (PCSX-Redux: 0x8004AC84 on P2's reaction frame 33).
@@ -2880,6 +2993,93 @@ fn a_knockback_raises_dust_where_it_lands() {
         }
     }
     assert_eq!(dust, Some(("common_189".to_string(), 33, 1)), "the knockback lands with dust and the landing sound");
+}
+
+/// The Tekken 2 fighters' b / n / f+3+4 (#424): Tekken 2's shared list has them under cond 0x35 (+0xBC == 0, a
+/// timer that is 0 but after a few moves), which the install had left out, so they played other moves. Jun's three
+/// are one Tekken 2 move (they were her 4); P.Jack's n+3+4 is the Giant Foot Stomp, unblockable, its 3+4, 3+4
+/// going on into the next two (60 each).
+#[test]
+fn extra_fighters_3_4_plays_their_tekken_2_move() {
+    let Some(a) = assets() else { return };
+    if !a.root.join("gamedata/movesets/moveset_t2_pjack.json").exists() {
+        return eprintln!("the Tekken 2 pack is not there: skipped");
+    }
+    // the moves the script went through: (anim, damage, attack level)
+    let play = |model: usize, script: &str| {
+        let mut g = load_vs_dummy(&a, [model, MODEL_71]);
+        let mut seen: Vec<(String, i32, u32)> = Vec::new();
+        for pad in parse_script(script).unwrap() {
+            g.step([pad, Pad::default()]);
+            let m = g.fight.fighters[0].current_move(&g.fight.data);
+            if seen.last().is_none_or(|s| s.0 != m.anim) {
+                seen.push((m.anim.clone(), m.damage, m.attack_mask.level));
+            }
+        }
+        seen.into_iter().skip(1).collect::<Vec<_>>()
+    };
+    let jun: Vec<_> = ["b", "n", "f"].map(|d| play(938, &format!("n*20,{d}+3+4,n*20")).first().cloned()).into();
+    // (Tekken 2's move 208; it had been her 4, t2m_118)
+    assert!(jun.iter().all(|m| m.as_ref().is_some_and(|m| m.0 == "t2m_126")), "Jun's b / n / f+3+4: {jun:?}");
+    let stomps = play(922, "n*20,3+4,n*70,3+4,n*28,3+4,n*90");
+    let anims: std::collections::BTreeSet<_> = stomps.iter().take(3).map(|m| m.0.as_str()).collect();
+    assert!(anims.len() == 3 && anims.iter().all(|a| a.starts_with("t2m_")), "P.Jack's three stomps: {stomps:?}");
+    assert!(stomps.iter().take(3).all(|m| (m.1, m.2) == (60, 6)), "P.Jack's stomps: 60, unblockable: {stomps:?}");
+}
+
+/// Tekken 2 Lei looks back (#402): his 3,3 and 3,4 end turned away, and Tekken 2 goes on at their END to the moves
+/// that turn him round (slots 1692 / 1686: own moves 256 / 244), not straight to the stance.
+#[test]
+fn extra_fighters_lei_turns_round_after_3_3_and_3_4() {
+    let Some(a) = assets() else { return };
+    if !a.root.join("gamedata/movesets/moveset_t2_lei.json").exists() {
+        return eprintln!("the Tekken 2 pack is not there: skipped");
+    }
+    for (script, kick, turn) in [("n*20,3,n*6,3,n*90", "t2m_148", "t2m_149"), ("n*20,3,n*2,4,n*90", "t2m_138", "t2m_139")] {
+        let mut g = load_vs_dummy(&a, [936, MODEL_71]);
+        let mut seen: Vec<String> = Vec::new();
+        for pad in parse_script(script).unwrap() {
+            g.step([pad, Pad::default()]);
+            let m = &g.fight.fighters[0].current_move(&g.fight.data).anim;
+            if seen.last() != Some(m) {
+                seen.push(m.clone());
+            }
+        }
+        let k = seen.iter().position(|m| m == kick).unwrap_or_else(|| panic!("{script}: no {kick}: {seen:?}"));
+        assert_eq!(seen.get(k + 1).map(String::as_str), Some(turn), "{script}: {seen:?}");
+    }
+}
+
+/// P.Jack's Giant Foot Stomp comes down as Tekken 3's Gun Jack's (#424): the same move (133 frames, active 94-100, air
+/// 40-100), entered in Tekken 2 by links 0x12 / 0x13, which only track (0x80069BCC / 0x80069C50; the jump toward the
+/// opponent, 0x80064180, is links 0x15..0x18's), so it goes as far as its motion. From the round's start (2000 apart)
+/// it flies over the opponent and strikes him from behind, as Gun Jack does on the PS1 (PCSX-Redux: 254 past him at
+/// the hit); 400 nearer it misses behind him, 400 farther it strikes in front.
+#[test]
+fn extra_fighters_stomp_lands_as_gun_jacks() {
+    let Some(a) = assets() else { return };
+    if !a.root.join("gamedata/movesets/moveset_t2_pjack.json").exists() {
+        return eprintln!("the Tekken 2 pack is not there: skipped");
+    }
+    // (how far past the opponent the stomp came down on him, the step before the hit: positive behind him)
+    let past = |model: usize, gap: f32| {
+        let mut g = load_vs_dummy(&a, [model, MODEL_71]);
+        g.fight.fighters[1].position.x += gap;
+        let hp = g.fight.fighters[1].health;
+        for pad in parse_script("n*20,3+4,n*130").unwrap() {
+            let d = g.fight.fighters[0].root().x - g.fight.fighters[1].root().x;
+            g.step([pad, Pad::default()]);
+            if g.fight.fighters[1].health < hp {
+                return Some(d);
+            }
+        }
+        None
+    };
+    for (gap, behind) in [(-400.0, None), (0.0, Some(true)), (400.0, Some(false))] {
+        let (p, j) = (past(922, gap), past(207, gap));
+        let side = |x: Option<f32>| x.map(|x| x > 0.0);
+        assert!(side(p) == behind && side(j) == behind, "{gap}: P.Jack {p:?}, Gun Jack {j:?}");
+    }
 }
 
 /// Angel and Alex play Devil's and Roger's Tekken 2 moves (#378: one set on the disc, its character gates testing the

@@ -662,10 +662,17 @@ impl Run {
         self.mode == TIME_ATTACK
     }
 
-    /// The tag partners of this fight (None: one on one).
+    /// The tag partners of this fight (None: one on one); a solo side's ([`Run::solo`]) its own fighter.
     pub fn bench(&self) -> Option<[(usize, usize); 2]> {
         let team = |k: usize| self.ladder.get(self.fight).filter(|_| !self.humans[k]).map_or(&self.teams[k], |c| &c.0);
-        tag(self.mode).then_some([*team(0).get(1)?, *team(1).get(1)?])
+        let partner = |k: usize| team(k).get(1).or(team(k).first().filter(|_| self.solo()[k]));
+        tag(self.mode).then_some([*partner(0)?, *partner(1)?])
+    }
+
+    /// The tag arcade's final (0x3AE210, settings +0x1A 1, fight 8): the CPU's Unknown fights the tag battle alone.
+    pub fn solo(&self) -> [bool; 2] {
+        let last = matches!(self.mode, ARCADE | TIME_ATTACK) && self.fight + 1 == self.ladder.len();
+        std::array::from_fn(|k| last && !self.humans[k])
     }
 
     /// A NEW CHALLENGER (0x3B1200): both sides pick again on the select (as the PS2 shows), the challenger on side
@@ -2849,6 +2856,7 @@ fn font(painter: &egui::Painter, v: &View, art: &Art, d: &Data, text: &str, x: f
 /// A text in the chrome font in text colour `colour` (the printf's `%c`: `fonts.big.colours`), else its own.
 #[allow(clippy::too_many_arguments)]
 fn font_in(painter: &egui::Painter, v: &View, art: &Art, d: &Data, colour: Option<usize>, text: &str, x: f32, y: f32, [sx, sy]: [f32; 2], tint: Color32) {
+    let v = &v.side(sv([x, 0.0, 0.0, 0.0])[0]);
     let f = &d.raw["fonts"]["big"];
     let rows: Vec<&str> = f["rows"].as_array().into_iter().flatten().filter_map(|r| r.as_str()).collect();
     let picture = colour.and_then(|c| f["colours"][c].as_str()).or(f["picture"].as_str()).unwrap_or_default();
@@ -3579,10 +3587,12 @@ pub struct TagHud {
 }
 
 impl TagHud {
-    /// Per side its members' health, full health (16.16) and anger; the active one's health is its fighter's.
+    /// Per side its members' health, full health (16.16) and anger; the active one's health is its fighter's (the
+    /// final's solo Unknown's bar alone, as PCSX2 shows it).
     fn members(bout: &Bout, i: usize) -> Vec<(i32, i32, i32, i32)> {
         let f = &bout.game.fight.fighters[i];
         match bout.game.fight.teams.as_deref().and_then(|t| t.get(i)) {
+            Some(t) if t.solo => vec![(f.health, t.members[t.active].cap, f.max_health, t.members[t.active].anger)],
             Some(t) => (0..2)
                 .map(|k| {
                     let m = &t.members[k];
@@ -3733,6 +3743,13 @@ pub fn chicken_marks(painter: &egui::Painter, v: &View, art: &Art, d: &Data, c: 
 #[allow(clippy::too_many_arguments)]
 /// Returns the x it ends at.
 fn chrome(painter: &egui::Painter, v: &View, art: &Art, d: &Data, text: &str, x: f32, y: f32, colour: Option<usize>, size: f32) -> f32 {
+    if v.wide > 0.0 {
+        // the wide HUD keeps a text across the middle (the round's) where it is, else moves it whole to its side: its
+        // letters as close as on the 4:3 screen
+        let end = chrome(&painter.with_clip_rect(Rect::NOTHING), &v.side(x), art, d, text, x, y, colour, size);
+        let mid = if x < W / 2.0 && end > W / 2.0 { W / 2.0 } else { (x + end) / 2.0 };
+        return chrome(painter, &v.side(sv([mid, 0.0, 0.0, 0.0])[0]), art, d, text, x, y, colour, size);
+    }
     let f = &d.raw["fonts"]["big"];
     let rows: Vec<&str> = f["rows"].as_array().into_iter().flatten().filter_map(|r| r.as_str()).collect();
     let Some((tex, [tw, th])) = art.pic(colour.and_then(|c| f["colours"][c].as_str()).or(f["picture"].as_str()).unwrap_or_default()) else { return x };
@@ -6069,7 +6086,8 @@ mod tests {
         let mut rival = run.clone();
         rival.fight = 6;
         assert_eq!(rival.bench().map(|b| (b[0], r.characters[b[1].0].id)), Some(((1, 0), 3)));
-        assert_eq!(last.bench(), None);
+        // (the boss alone: her own partner, PCSX2's team 0x440940 Unknown twice, +0x402 on her)
+        assert_eq!((last.bench().map(|b| b[1]), last.solo(), run.solo()), (Some(last.ladder[7].0[0]), [false, true], [false; 2]));
         // a lost fight: CONTINUE?; a won one: the next fight; the eighth won: the clear, the unlock
         let mut p = Progress::default();
         assert!(matches!(run.clone().after(&d, &r, &mut p, Some(1), [0; 2], [1; 2], None, 0, &mut seed), Next::Screen(Page::Continue { .. })));
@@ -6725,6 +6743,38 @@ mod tests {
             .collect();
         assert_eq!(scrolls, [22, 18, 14, 10, 6, 2, 0, 0]);
         assert!(matches!(f.page, Page::Menu { cursor: 1, .. }));
+    }
+
+    /// The wide HUD draws a round's text (ROUND, READY!, K.O., YOU WIN!) as the 4:3 screen does, letter for letter, only
+    /// moved: centred, it stays where it is; WINNERS on the left moves left whole (the user's "RE   AD   Y!"). Needs
+    /// `OK_TTT_ASSETS`.
+    #[test]
+    fn wide_hud_keeps_a_texts_letters_together() {
+        let Some(root) = std::env::var_os("OK_TTT_ASSETS").map(std::path::PathBuf::from) else { return };
+        let Some(d) = crate::menu::Roster::load(&root.join("gamedata")).ttt else { return };
+        let ctx = egui::Context::default();
+        let art = Art::load(&ctx, &root);
+        let window = Rect::from_min_size(Pos2::ZERO, egui::vec2(1920.0, 1080.0));
+        // (the glyphs' rectangles in the window; a measuring pass draws clipped to nothing)
+        let glyphs = |v: &View, draw: &dyn Fn(&egui::Painter, &View)| -> Vec<Rect> {
+            let out = ctx.run_ui(egui::RawInput::default(), |ui| draw(&ui.ctx().layer_painter(egui::LayerId::background()), v));
+            out.shapes.iter().filter(|c| c.clip_rect.is_positive()).map(|c| c.shape.visual_bounding_rect()).collect()
+        };
+        let (narrow, wide) = (View::fit(window), View::fit_wide(window));
+        for key in ["round", "ready", "ko", "time_up", "perfect", "double_ko", "draw", "you_win"] {
+            let draw = |p: &egui::Painter, v: &View| banner(p, v, &art, &d, key, 1);
+            let (a, b) = (glyphs(&narrow, &draw), glyphs(&wide, &draw));
+            assert!(!a.is_empty(), "{key}: drawn");
+            assert_eq!(a, b, "{key}: as on the 4:3 screen");
+        }
+        let draw = |p: &egui::Painter, v: &View| font(p, v, &art, &d, "FIGHT!", W / 2.0, 190.0, 0.9, Color32::WHITE);
+        assert_eq!(glyphs(&narrow, &draw), glyphs(&wide, &draw));
+        let draw = |p: &egui::Painter, v: &View| {
+            chrome(p, v, &art, &d, "WINNERS", 40.0, 300.0, Some(2), 8.0);
+        };
+        let (a, b) = (glyphs(&narrow, &draw), glyphs(&wide, &draw));
+        assert!(!a.is_empty() && a.len() == b.len(), "WINNERS: drawn");
+        assert!(a.iter().zip(&b).all(|(a, b)| (b.min - a.min - egui::vec2(-wide.wide, 0.0)).length() < 0.01 && (a.size() - b.size()).length() < 0.01), "WINNERS: moved left whole");
     }
 
     /// A costume that is another fighter goes by its own name and body (PCSX2: Kuma's and Roger's costume 1 are PANDA
