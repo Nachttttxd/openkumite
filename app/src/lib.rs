@@ -112,7 +112,7 @@ use hud::{Hud, HudInfo};
 use kumite_assets::Assets;
 use kumite_game::bout::{Bout, Phase};
 use kumite_game::Game;
-use kumite_render::{Camera, Renderer, SkinVertex, SkinnedModel, StaticMesh, StaticVertex};
+use kumite_render::{off_screen, Camera, Renderer, SkinVertex, SkinnedModel, StaticMesh, StaticVertex};
 use kumite_sim::input::Pad;
 use menu::{FightSetup, Key, Mode, Outcome, Roster, Screen};
 use std::collections::{HashMap, HashSet};
@@ -243,8 +243,10 @@ fn tag_vfx(v: &mut kumite_game::vfx::Vfx, g: &kumite_game::tag::TagGame) {
     let (eye, _, _) = kumite_game::view_camera(&g.camera.view);
     let models: Vec<usize> = g.bodies.iter().map(|b| b.model_record).collect();
     let actors: Vec<(&kumite_sim::Fighter, usize, usize)> = (0..4).map(|i| (&g.melee.actors[i], i, g.melee.facing(i))).collect();
+    // (each actor's pose once a step, as the arcade path's: the node lookups showed it once per node)
+    let poses: Vec<(Vec<glam::Mat4>, glam::Mat4)> = (0..4).map(|i| g.pose(i)).collect();
     let at = |i: usize, node: usize| {
-        let (pose, place) = g.pose(i);
+        let (pose, place) = poses.get(i)?;
         Some(place.transform_point3(pose.get(node)?.w_axis.truncate()))
     };
     let node = |i: usize, name: &str| g.bodies[i].character.nodes.iter().position(|n| n.name == name);
@@ -841,12 +843,22 @@ struct Moving {
 }
 
 enum MovingKind {
-    /// Turned about `pivot` along `axis`, `rate` radians a frame, from the vertices as they were made.
-    Spin { vertices: Vec<StaticVertex>, pivot: glam::Vec3, axis: glam::Vec3, rate: f32, period: Option<u32> },
+    /// Turned about `pivot` along `axis`, `rate` radians a frame, from the vertices as they were made — the
+    /// turn now lives in the shader ([`Renderer::spin_mesh`]), so no vertex list is kept here.
+    Spin { pivot: glam::Vec3, axis: glam::Vec3, rate: f32, period: Option<u32> },
     /// Its pictures, each shown for `step` frames.
     Frames { textures: Vec<Arc<kumite_render::Texture>>, step: u32 },
     /// Placed by its chain of joints (from its own axes, `vertices`), then by `place` (the stage's placement).
     Track { vertices: Vec<StaticVertex>, chain: Vec<kumite_assets::Joint>, place: glam::Mat4 },
+}
+
+/// A Spin mesh's turn as one matrix: the rotation about `pivot` along `axis` by `rate` radians a frame, at
+/// `frame` (modulo `period`), as the shader turns its vertices by — the same turn the CPU used to bake into
+/// the vertices (a turn's remainder, so the angle stays small).
+fn spin_matrix(pivot: glam::Vec3, axis: glam::Vec3, rate: f32, frame: u64, period: Option<u32>) -> glam::Mat4 {
+    let frame = period.map_or(frame, |p| frame % u64::from(p));
+    let turn = glam::Quat::from_axis_angle(axis, (f64::from(rate) * frame as f64).rem_euclid(std::f64::consts::TAU) as f32);
+    glam::Mat4::from_translation(pivot) * glam::Mat4::from_quat(turn) * glam::Mat4::from_translation(-pivot)
 }
 
 impl Scene {
@@ -855,13 +867,22 @@ impl Scene {
     /// do not follow a replay's seeking; upgrade: the fight's frame counter.
     fn animate(&mut self, r: &Renderer) {
         let frame = self.frame;
-        // (the camera's turn about y: what King's clouds turn from)
-        let inv = self.view_proj.inverse();
-        let to = inv.project_point3(glam::Vec3::Z) - inv.project_point3(glam::Vec3::ZERO);
-        let places = self.objects.as_ref().map(|m| m.places(to.x.atan2(to.z))).unwrap_or_default();
-        let fades: HashMap<String, f32> = places.iter().map(|(n, _, f)| (n.clone(), *f)).collect();
-        let over: HashMap<String, glam::Mat4> = places.into_iter().map(|(n, m, _)| (n, m)).collect();
-        let shears: HashMap<String, glam::Vec3> = self.objects.as_ref().map(|m| m.shears().into_iter().collect()).unwrap_or_default();
+        // (only the Track meshes read these: the places from the arena's objects, their fades and
+        // shears — three HashMaps built every frame before, even on stages with no Track mesh)
+        let has_track = self.moving.iter().any(|m| matches!(m.kind, MovingKind::Track { .. }));
+        let (fades, over, shears): (HashMap<String, f32>, HashMap<String, glam::Mat4>, HashMap<String, glam::Vec3>) = if has_track {
+            // (the camera's turn about y: what King's clouds turn from)
+            let inv = self.view_proj.inverse();
+            let to = inv.project_point3(glam::Vec3::Z) - inv.project_point3(glam::Vec3::ZERO);
+            let places = self.objects.as_ref().map(|m| m.places(to.x.atan2(to.z))).unwrap_or_default();
+            (
+                places.iter().map(|(n, _, f)| (n.clone(), *f)).collect(),
+                places.into_iter().map(|(n, m, _)| (n, m)).collect(),
+                self.objects.as_ref().map(|m| m.shears().into_iter().collect()).unwrap_or_default(),
+            )
+        } else {
+            (HashMap::new(), HashMap::new(), HashMap::new())
+        };
         // (Tekken Tag's texture channels: the frame's texels into their texture's rectangle when it changes)
         for (c, texture, frames, shown) in &mut self.channels {
             let k = match c.channel {
@@ -874,15 +895,16 @@ impl Scene {
                 *shown = Some(k);
             }
         }
+        // (one scratch for the moved vertices, reused for every moving mesh: a fresh Vec per mesh per
+        // frame before, plus move_mesh's own fresh positions Vec)
+        let mut moved: Vec<StaticVertex> = Vec::new();
         for m in &self.moving {
             let Some(mesh) = self.sky.get_mut(m.mesh) else { continue };
             match &m.kind {
-                MovingKind::Spin { vertices, pivot, axis, rate, period } => {
-                    let frame = period.map_or(frame, |p| frame % u64::from(p));
-                    // (the angle kept small: a turn's remainder)
-                    let turn = glam::Quat::from_axis_angle(*axis, (f64::from(*rate) * frame as f64).rem_euclid(std::f64::consts::TAU) as f32);
-                    let moved: Vec<StaticVertex> = vertices.iter().map(|v| StaticVertex { pos: (*pivot + turn * (glam::Vec3::from(v.pos) - *pivot)).to_array(), ..*v }).collect();
-                    r.move_mesh(mesh, &moved);
+                MovingKind::Spin { pivot, axis, rate, period } => {
+                    // (the turn as one matrix: the shader turns the mesh's vertices by it, and the sort turns
+                    // its positions by it — the vertices themselves are never rewritten now)
+                    r.spin_mesh(mesh, spin_matrix(*pivot, *axis, *rate, frame, *period));
                 }
                 MovingKind::Frames { textures, step } => {
                     if let Some(t) = textures.get((frame / u64::from(*step)) as usize % textures.len().max(1)) {
@@ -897,7 +919,9 @@ impl Scene {
                         (None, _) => frame,
                         (Some(k), Some(ko)) if Some(k) == self.way => (frame - ko).min(chain[0].translations.len().saturating_sub(2) as u64),
                         _ => {
-                            r.move_mesh(mesh, &vertices.iter().map(|v| StaticVertex { pos: [0.0; 3], ..*v }).collect::<Vec<_>>());
+                            moved.clear();
+                            moved.extend(vertices.iter().map(|v| StaticVertex { pos: [0.0; 3], ..*v }));
+                            r.move_mesh(mesh, &moved);
                             continue;
                         }
                     };
@@ -906,12 +930,11 @@ impl Scene {
                     let k = chain.last().and_then(|j| fades.get(&j.name)).copied().unwrap_or(1.0);
                     // (a swaying lantern: sheared in its own axes by its height)
                     let shear = chain.last().and_then(|j| shears.get(&j.name)).copied().unwrap_or(glam::Vec3::ZERO);
-                    let moved: Vec<StaticVertex> = (vertices.iter())
-                        .map(|v| {
-                            let p = glam::Vec3::from(v.pos);
-                            StaticVertex { pos: m.transform_point3(p + shear * p.y).to_array(), color: v.color.map(|c| c * k), ..*v }
-                        })
-                        .collect();
+                    moved.clear();
+                    moved.extend(vertices.iter().map(|v| {
+                        let p = glam::Vec3::from(v.pos);
+                        StaticVertex { pos: m.transform_point3(p + shear * p.y).to_array(), color: v.color.map(|c| c * k), ..*v }
+                    }));
                     r.move_mesh(mesh, &moved);
                 }
             }
@@ -932,7 +955,18 @@ impl Scene {
             let Some(&clip) = clips.get(&motion) else { continue };
             let place = glam::Mat4::from_rotation_translation(glam::Quat::from_rotation_y(heading.to_radians()), at + arena);
             let corners = (0..8).map(|k| glam::Vec3::select(glam::BVec3::new(k & 1 != 0, k & 2 != 0, k & 4 != 0), *hi, *lo));
-            p.hidden.set(cut.is_some_and(|(eye, forward, d)| corners.map(|c| place.transform_point3(c)).all(|c| (c - eye).dot(forward) < d)));
+            // (and one the camera cannot see is not posed, skinned or drawn: its bind-pose box dilated by half a
+            // metre, a limb's swing past it, through the arena's view — the view here is the frame's, set just
+            // before this call; the smooth camera lags it by at most a frame's move, inside the half metre)
+            let seen = {
+                let m = glam::Vec3::splat(0.5);
+                let arena_place = glam::Mat4::from_rotation_translation(glam::Quat::from_rotation_y(heading.to_radians()), at);
+                !off_screen([*lo - m, *hi + m], arena_place, self.view_proj)
+            };
+            p.hidden.set(!seen || cut.is_some_and(|(eye, forward, d)| corners.map(|c| place.transform_point3(c)).all(|c| (c - eye).dot(forward) < d)));
+            if p.hidden.get() {
+                continue;
+            }
             // (0x3D9AA8: the root's motion times the model's scale)
             let mut pose = ch.pose(clip, f, false);
             let root = ch.nodes.iter().position(|n| n.parent.is_none()).and_then(|k| pose.get(k)).map_or(glam::Vec3::ZERO, |m| m.w_axis.truncate());
@@ -1710,7 +1744,7 @@ impl App {
                 let moving = |(mesh, m): (usize, &kumite_assets::Mesh)| {
                     let kind = match m.motion.clone()? {
                         kumite_assets::Motion::Spin { pivot, axis, rate, period } => {
-                            MovingKind::Spin { vertices: conv(m), pivot: place(pivot), axis: (place(pivot + axis) - place(pivot)).normalize_or_zero(), rate, period }
+                            MovingKind::Spin { pivot: place(pivot), axis: (place(pivot + axis) - place(pivot)).normalize_or_zero(), rate, period }
                         }
                         kumite_assets::Motion::Frames { frames, step } => MovingKind::Frames { textures: tex.get(m.texture..m.texture + frames)?.to_vec(), step },
                         kumite_assets::Motion::Track(chain) => {
@@ -6302,10 +6336,11 @@ impl App {
             let placed = std::iter::once((b.scene.ball(), &b.ball)).chain(b.pins.iter().enumerate().map(|(k, m)| (pins.get(k).copied().flatten(), m)));
             for (at, meshes) in placed {
                 let (base, rot) = at.unwrap_or((glam::Vec3::new(0.0, -10.0, 0.0), glam::Mat3::ZERO));
-                for (i, v) in meshes {
-                    let moved: Vec<StaticVertex> = v.iter().map(|v| StaticVertex { pos: (base + rot * glam::Vec3::from(v.pos)).to_array(), ..*v }).collect();
+                // (one matrix, not a fresh vertex list per frame: the shader turns the mesh by it)
+                let matrix = glam::Mat4::from_translation(base) * glam::Mat4::from_mat3(rot);
+                for (i, _) in meshes {
                     if let Some(m) = s.sky.get_mut(*i) {
-                        r.move_mesh(m, &moved);
+                        r.spin_mesh(m, matrix);
                     }
                 }
             }
@@ -6316,10 +6351,10 @@ impl App {
             for (k, meshes) in &run.props {
                 let gone = glam::Mat4::from_cols(glam::Vec4::ZERO, glam::Vec4::ZERO, glam::Vec4::ZERO, glam::Vec4::new(0.0, -10.0, 0.0, 1.0));
                 let m = glam::Mat4::from_translation(glam::Vec3::new(0.0, s.sky_base_y, 0.0)) * held.iter().find(|h| h.0 == *k).map_or(gone, |h| h.1);
-                for (i, v) in meshes {
-                    let moved: Vec<StaticVertex> = v.iter().map(|v| StaticVertex { pos: m.transform_point3(glam::Vec3::from(v.pos)).to_array(), ..*v }).collect();
+                // (one matrix, not a fresh vertex list per frame: the shader turns the mesh by it)
+                for (i, _) in meshes {
                     if let Some(mesh) = s.sky.get_mut(*i) {
-                        r.move_mesh(mesh, &moved);
+                        r.spin_mesh(mesh, m);
                     }
                 }
             }
@@ -6330,6 +6365,14 @@ impl App {
         }
         // (the depth nearer than which the arena's people are hidden, in a fight)
         let mut people_cut = None;
+        // (the lens flare's blockers, from the poses this draw already computed: its root and head, before the
+        // sway — the flare reads the same two points from a fresh pose, so the stashed ones are identical;
+        // the fallback below still computes them when no pose was stashed for a fighter)
+        let points = |(pose, place): (&[glam::Mat4], glam::Mat4), ch: &kumite_assets::Character| -> Vec<glam::Vec3> {
+            let head = ch.nodes.iter().position(|n| n.name == "head").unwrap_or(0);
+            [0, head].iter().filter_map(|&k| pose.get(k)).map(|m| place.transform_point3(m.w_axis.truncate())).collect()
+        };
+        let mut flare_points: Vec<Vec<glam::Vec3>> = Vec::new();
         let (cam, lines) = match (self.fight.as_ref(), self.scene.as_ref()) {
             // Tekken Tag's select: its characters on its camera
             (None, None) if !self.posers.shown.is_empty() => {
@@ -6358,6 +6401,9 @@ impl App {
                 };
                 for (i, model) in gpu_models.iter().enumerate() {
                     let (mut pose, mut place) = game.pose(i);
+                    if cutscene.is_none() {
+                        flare_points.push(points((&pose, place), &game.bodies[i].character));
+                    }
                     fight.sway(i, &mut pose, place);
                     if !game.visible[i] || ranking.is_some() {
                         // not drawn (the win pose shows the winner only, the loser shot the loser)
@@ -6462,6 +6508,7 @@ impl App {
                 let game = &t.game;
                 for (i, model) in scene.models.iter().enumerate().take(4) {
                     let (mut pose, mut place) = game.pose(i);
+                    flare_points.push(points((&pose, place), &game.bodies[i].character));
                     t.sway(i, &mut pose, place);
                     if !game.visible[i] {
                         place = glam::Mat4::from_scale(glam::Vec3::ZERO);
@@ -6659,18 +6706,32 @@ impl App {
         // (player +0x590 and +0x11A0: the world places of its skeleton's nodes 0 and 5, the root and the head, measured
         // in PCSX2; node k's block is +0xDB0 + 0xC0 k, its place at +0x30)
         let flare = self.scene.as_ref().filter(|_| !statics.is_empty()).and_then(|s| s.flare.as_ref()).map_or_else(Vec::new, |f| {
-            let points = |(pose, place): (Vec<glam::Mat4>, glam::Mat4), ch: &kumite_assets::Character| -> Vec<glam::Vec3> {
-                let head = ch.nodes.iter().position(|n| n.name == "head").unwrap_or(0);
-                [0, head].iter().filter_map(|&k| pose.get(k)).map(|m| place.transform_point3(m.w_axis.truncate())).collect()
-            };
             let blockers: Vec<glam::Vec3> = match (self.fight.as_ref(), self.tag.as_ref()) {
                 (Some(fight), _) => {
                     let g = &fight.bout.game;
-                    (0..g.bodies.len().min(2)).filter(|&i| g.visible[i]).flat_map(|i| points(g.pose(i), &g.bodies[i].character)).collect()
+                    (0..g.bodies.len().min(2))
+                        .filter(|&i| g.visible[i])
+                        .flat_map(|i| match flare_points.get(i) {
+                            Some(p) => p.clone(),
+                            None => {
+                                let (pose, place) = g.pose(i);
+                                points((&pose, place), &g.bodies[i].character)
+                            }
+                        })
+                        .collect()
                 }
                 (None, Some(t)) => {
                     let g = &t.game;
-                    (0..g.bodies.len().min(4)).filter(|&i| g.visible[i]).flat_map(|i| points(g.pose(i), &g.bodies[i].character)).collect()
+                    (0..g.bodies.len().min(4))
+                        .filter(|&i| g.visible[i])
+                        .flat_map(|i| match flare_points.get(i) {
+                            Some(p) => p.clone(),
+                            None => {
+                                let (pose, place) = g.pose(i);
+                                points((&pose, place), &g.bodies[i].character)
+                            }
+                        })
+                        .collect()
                 }
                 _ => vec![],
             };
@@ -10328,6 +10389,29 @@ mod tests {
 
     /// The HUD a seek starts from is the copy's, not a new round's: the bars full, the K.O. text and the run's time
     /// kept.
+    /// A Spin mesh's turn as one matrix is the turn the CPU used to bake into its vertices: the rotation
+    /// about its pivot, by the frame's angle (modulo its period), for a vertical and a diagonal axis — so
+    /// the shader-side turn draws the same vertices, within float precision.
+    #[test]
+    fn a_spin_turns_about_its_pivot() {
+        let close = |a: glam::Vec3, b: glam::Vec3| (a - b).length() < 1e-4;
+        for (pivot, axis, rate, period) in [
+            (glam::Vec3::new(1.0, 2.0, 3.0), glam::Vec3::Y, 0.1, None),
+            (glam::Vec3::new(-2.0, 0.5, 1.0), glam::Vec3::new(1.0, 1.0, 0.0).normalize(), 0.03, Some(120)),
+            (glam::Vec3::ZERO, glam::Vec3::X, 0.5, Some(7)),
+        ] {
+            for frame in [0, 1, 7, 60, 121] {
+                let m = super::spin_matrix(pivot, axis, rate, frame, period);
+                let f = period.map_or(frame, |p| frame % u64::from(p));
+                let turn = glam::Quat::from_axis_angle(axis, (f64::from(rate) * f as f64).rem_euclid(std::f64::consts::TAU) as f32);
+                for v in [pivot, pivot + glam::Vec3::new(1.0, 0.0, 0.0), pivot + glam::Vec3::new(0.3, -0.7, 1.1), glam::Vec3::new(-4.0, 2.0, 0.0)] {
+                    let (a, b) = (m.transform_point3(v), pivot + turn * (v - pivot));
+                    assert!(close(a, b), "frame {frame} v {v:?}: matrix {a:?} != quat {b:?}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn a_seek_copy_keeps_the_bars_shown() {
         let Some((mut bout, mut hud)) = cpu_match() else { return };

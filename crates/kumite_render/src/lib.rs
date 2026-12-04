@@ -506,6 +506,21 @@ pub struct StaticMesh {
     flat: bool,
     /// Its points' lowest and highest corners: the floor shadow skips a mesh wholly off the shadow picture.
     bounds: [Vec3; 2],
+    /// A floor-cell mesh (a vertex's `cell.w`, the floor's count of levels, over a half): the shader moves its
+    /// vertices by whole windows into the window, so its bounds do not say where it is drawn — never culled.
+    cells: bool,
+    /// A sky mesh moved each frame by one rigid transform (a stage's turning part, the Bowl's ball and pins,
+    /// an ending's held props): the transform, and the uniform buffer + bind group carrying it to `vs_sky`.
+    /// None: the mesh never moves, and the shader turns its vertices by the identity.
+    spin: Option<Spin>,
+}
+
+/// A sky mesh's rigid transform for this frame: the matrix, and the uniform buffer + bind group carrying it
+/// to `vs_sky` (made on the first [`Renderer::spin_mesh`] call, so a mesh that never moves has none).
+struct Spin {
+    matrix: Mat4,
+    buffer: wgpu::Buffer,
+    group: wgpu::BindGroup,
 }
 
 /// The points' lowest and highest corners.
@@ -523,6 +538,21 @@ fn off_shadow_picture([lo, hi]: [Vec3; 2], floor: Mat4, shadow: [f32; 4], shadow
     let at: Vec<[f32; 2]> =
         (0..8).map(|i| floor.transform_point3(Vec3::select(glam::BVec3::new(i & 1 != 0, i & 2 != 0, i & 4 != 0), hi, lo)) - o).map(|d| [d.dot(a) * shadow_map[2], d.dot(b) * shadow_map[2]]).collect();
     (0..2).any(|j| at.iter().all(|p| p[j] > 1.05) || at.iter().all(|p| p[j] < -1.05))
+}
+
+/// Whether a mesh within `bounds` lies wholly off the screen: its corners (through `place`) all
+/// behind the camera, or all past one edge of the picture. The picture's clip space is the DirectX one (x and y in
+/// -w..w, z in 0..w), as `Camera::projection` makes it; a corner behind the camera flips its clip, so a mesh
+/// straddling the camera's plane is kept.
+pub fn off_screen([lo, hi]: [Vec3; 2], place: Mat4, view_proj: Mat4) -> bool {
+    let at: Vec<glam::Vec4> = (0..8).map(|i| view_proj * place.transform_point3(Vec3::select(glam::BVec3::new(i & 1 != 0, i & 2 != 0, i & 4 != 0), hi, lo)).extend(1.0)).collect();
+    if at.iter().all(|c| c.w <= 0.0) {
+        return true;
+    }
+    if at.iter().any(|c| c.w <= 0.0) {
+        return false;
+    }
+    (0..2).any(|j| at.iter().all(|c| c[j] < -c.w) || at.iter().all(|c| c[j] > c.w)) || at.iter().all(|c| c.z < 0.0) || at.iter().all(|c| c.z > c.w)
 }
 
 /// Whether the points lie level ([`StaticMesh::flat`]).
@@ -628,6 +658,10 @@ pub struct Renderer {
     globals_group: wgpu::BindGroup,
     texture_layout: wgpu::BindGroupLayout,
     bones_layout: wgpu::BindGroupLayout,
+    /// A sky mesh's rigid transform for this frame ([`StaticMesh::spin`], group 2 binding 1): its layout,
+    /// and the shared identity bind group bound for a mesh that never moves (its buffer lives in the group).
+    spin_layout: wgpu::BindGroupLayout,
+    spin_identity_group: wgpu::BindGroup,
     sampler: wgpu::Sampler,
     /// Linear, mipmapped, tiling both ways: textures that ask for it (the extra levels').
     sampler_filtered: wgpu::Sampler,
@@ -669,6 +703,22 @@ pub struct Renderer {
     shadow_map_pipelines: Vec<wgpu::RenderPipeline>,
     /// This frame's blob shadows ([`Renderer::set_blob_shadows`]).
     blobs: Vec<StaticVertex>,
+    /// Scratch for [`Renderer::sort_mesh`] (reused across frames, grown as needed): a sky mesh's clip
+    /// positions, its far-to-near triangle order, and the rebuilt indices.
+    sort_clip: Vec<glam::Vec4>,
+    sort_order: Vec<(f32, [u32; 3])>,
+    sort_indices: Vec<u32>,
+    /// Scratch for the stage strips list (reused across frames, grown as needed): the stage's added,
+    /// multiplying and blended strips, in draw order — (the pipeline's base, whether the mesh is one
+    /// of the sky's, its index in its list). Indices, not references: the lists are borrowed for the
+    /// frame, so they cannot live in the renderer.
+    strips: Vec<(usize, bool, usize)>,
+    /// The frame's transient vertices (lines, blob shadows, particles, backdrop, the negative triangle):
+    /// one buffer per list, reused across frames and grown as needed, instead of a fresh buffer each
+    /// frame. The slots are handed out in order within a frame (the second half, reset at the top of
+    /// `render_with`), so no two live lists share one; `queue.write_buffer` on the same queue runs
+    /// before the pass that reads it.
+    scratch: std::sync::Mutex<(Vec<(wgpu::Buffer, u64)>, usize)>,
     /// 2D pictures behind everything in the next frames, drawn first in this order (an arcade stage's sky): triangles
     /// in the original's 4:3 picture's own space (x and y -1..1 across it, y up; a wider window shows more of x),
     /// each with its texture.
@@ -811,6 +861,26 @@ impl Renderer {
                 count: None,
             }],
         });
+        // (group 2 binding 1 in the shader: the skinned meshes' bones are binding 0 of the same group, in
+        // their own layout — the two never share a pipeline, so the bindings do not collide)
+        let spin_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("spin"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 1,
+                visibility: wgpu::ShaderStages::VERTEX,
+                ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
+                count: None,
+            }],
+        });
+        let spin_identity_group = {
+            let spin_identity =
+                device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("spin identity"), contents: bytemuck::bytes_of(&Mat4::IDENTITY), usage: wgpu::BufferUsages::UNIFORM });
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("spin identity"),
+                layout: &spin_layout,
+                entries: &[wgpu::BindGroupEntry { binding: 1, resource: spin_identity.as_entire_binding() }],
+            })
+        };
         // original-hardware look: nearest filtering, clamped atlas.
         let sampler =
             device.create_sampler(&wgpu::SamplerDescriptor { label: Some("nearest"), address_mode_u: wgpu::AddressMode::Repeat, address_mode_v: wgpu::AddressMode::ClampToEdge, ..Default::default() });
@@ -914,7 +984,9 @@ impl Renderer {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("openkumite"), source: wgpu::ShaderSource::Wgsl(source) });
         let layout = |groups: &[Option<&wgpu::BindGroupLayout>]| device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: None, bind_group_layouts: groups, immediate_size: 0 });
         let skinned_layout = layout(&[Some(&globals_layout), Some(&texture_layout), Some(&bones_layout)]);
-        let static_layout = layout(&[Some(&globals_layout), Some(&texture_layout)]);
+        // (the spin group rides along: only `vs_sky` reads it — the other entry points never reference group
+        // 2, so their draws need no group-2 binding — and a sky draw binds its mesh's group, or the identity)
+        let static_layout = layout(&[Some(&globals_layout), Some(&texture_layout), Some(&spin_layout)]);
 
         let skin_attrs = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x2, 2 => Uint16x4, 3 => Float32x4, 4 => Float32x3, 5 => Float32x4];
         let static_attrs = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x2, 2 => Float32x4, 3 => Float32x4, 4 => Float32x4];
@@ -1114,6 +1186,8 @@ impl Renderer {
             globals_group,
             texture_layout,
             bones_layout,
+            spin_layout,
+            spin_identity_group,
             sampler,
             sampler_filtered,
             sampler_smooth,
@@ -1138,6 +1212,11 @@ impl Renderer {
             shadow_map_group,
             shadow_map_pipelines,
             blobs: Vec::new(),
+            sort_clip: Vec::new(),
+            sort_order: Vec::new(),
+            sort_indices: Vec::new(),
+            strips: Vec::new(),
+            scratch: Default::default(),
             backdrop: Vec::new(),
             negative: None,
             previous: None,
@@ -1598,6 +1677,8 @@ impl Renderer {
             first: false,
             flat: level(vertices),
             bounds: bounds(vertices),
+            cells: vertices.iter().any(|v| v.cell[3] > 0.5),
+            spin: None,
         }
     }
 
@@ -1617,20 +1698,59 @@ impl Renderer {
             first: false,
             flat: level(vertices),
             bounds: bounds(vertices),
+            cells: vertices.iter().any(|v| v.cell[3] > 0.5),
+            spin: None,
         }
     }
 
     /// A sorted mesh's vertices moved (as many as it was made with: a stage's turning part).
     pub fn move_mesh(&self, m: &mut StaticMesh, vertices: &[StaticVertex]) {
         let Some((positions, _)) = m.sorted.as_mut().filter(|s| s.0.len() == vertices.len()) else { return };
-        *positions = vertices.iter().map(|v| Vec3::from_array(v.pos)).collect();
+        // (the mesh's own positions, reused: a fresh Vec per moving mesh per frame before)
+        positions.clear();
+        positions.extend(vertices.iter().map(|v| Vec3::from_array(v.pos)));
         self.queue.write_buffer(&m.vbuf, 0, bytemuck::cast_slice(vertices));
     }
 
+    /// A sky mesh's rigid transform for this frame (a stage's turning part, the Bowl's ball and pins, an
+    /// ending's held props): the matrix `vs_sky` turns its vertices by, and `sort_mesh` turns its positions
+    /// by — so its vertex buffer is never rewritten, only the 64-byte matrix is uploaded. The uniform buffer
+    /// + bind group are made on the first call; the mesh's positions stay as made.
+    ///
+    /// A mesh whose vertices genuinely deform — a Track mesh, whose colours change too — still uses
+    /// [`Self::move_mesh`].
+    pub fn spin_mesh(&self, m: &mut StaticMesh, matrix: Mat4) {
+        let spin = m.spin.get_or_insert_with(|| {
+            let buffer =
+                self.device.create_buffer(&wgpu::BufferDescriptor { label: Some("spin"), size: 64, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+            let group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("spin"),
+                layout: &self.spin_layout,
+                entries: &[wgpu::BindGroupEntry { binding: 1, resource: buffer.as_entire_binding() }],
+            });
+            Spin { matrix: Mat4::IDENTITY, buffer, group }
+        });
+        spin.matrix = matrix;
+        self.queue.write_buffer(&spin.buffer, 0, bytemuck::bytes_of(&matrix));
+    }
+
+    /// A sky mesh's spin bind group (its own, or the shared identity one when it never moves): `vs_sky`
+    /// turns its vertices by it.
+    fn spin_group<'a>(&'a self, m: &'a StaticMesh) -> &'a wgpu::BindGroup {
+        m.spin.as_ref().map(|s| &s.group).unwrap_or(&self.spin_identity_group)
+    }
+
     /// A sorted mesh's triangles far to near under `view_proj` (stable: ties keep their order).
-    fn sort_mesh(&self, m: &StaticMesh, view_proj: Mat4, cull: bool) {
+    fn sort_mesh(&mut self, m: &StaticMesh, view_proj: Mat4, cull: bool) {
         let Some((pos, tris)) = &m.sorted else { return };
-        let clip: Vec<glam::Vec4> = pos.iter().map(|p| view_proj * p.extend(1.0)).collect();
+        // (a turning part's positions as made, turned by its frame's matrix here: the same transform the
+        // shader applies to its vertices, so the order is the turned mesh's — one matrix multiply, not one
+        // per vertex)
+        let view = m.spin.as_ref().map_or(view_proj, |s| view_proj * s.matrix);
+        // (the scratch is reused across frames: three fresh Vecs per sky mesh per frame before)
+        let clip = &mut self.sort_clip;
+        clip.clear();
+        clip.extend(pos.iter().map(|p| view * p.extend(1.0)));
         // the original hardware's NCLIP: a panel seen from behind (reversed on screen) is not drawn, so from outside
         // the drum its near side does not cover the far one
         let facing = |t: &[u32; 3]| {
@@ -1641,16 +1761,42 @@ impl Renderer {
             let (a, b, c) = (a.truncate().truncate() / a.w, b.truncate().truncate() / b.w, c.truncate().truncate() / c.w);
             (b - a).perp_dot(c - a) >= 0.0
         };
-        let mut order: Vec<(f32, [u32; 3])> = tris.iter().filter(|t| facing(t)).map(|t| (t.iter().map(|&i| clip[i as usize].w).sum::<f32>(), *t)).collect();
+        let order = &mut self.sort_order;
+        order.clear();
+        order.extend(tris.iter().filter(|t| facing(t)).map(|t| (t.iter().map(|&i| clip[i as usize].w).sum::<f32>(), *t)));
         order.sort_by(|a, b| b.0.total_cmp(&a.0));
-        let mut indices: Vec<u32> = order.into_iter().flat_map(|(_, t)| t).collect();
+        let indices = &mut self.sort_indices;
+        indices.clear();
+        indices.extend(order.iter().flat_map(|(_, t)| t));
         // (culled ones: degenerate triangles in their places)
         indices.resize(m.count as usize, 0);
-        self.queue.write_buffer(&m.ibuf, 0, bytemuck::cast_slice(&indices));
+        self.queue.write_buffer(&m.ibuf, 0, bytemuck::cast_slice(indices));
     }
 
     fn buffer(&self, data: &[u8], usage: wgpu::BufferUsages) -> wgpu::Buffer {
         self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: data, usage })
+    }
+
+    /// A vertex buffer holding `data`, reused across frames: the next slot's buffer, grown when the data
+    /// outgrows it, else rewritten in place. Callers get a cloned handle, so no borrow of the renderer
+    /// is held across the passes. (A poisoned lock falls back to a fresh buffer: the old behaviour.)
+    fn stage(&self, data: &[u8]) -> wgpu::Buffer {
+        let Ok(mut scratch) = self.scratch.lock() else { return self.buffer(data, wgpu::BufferUsages::VERTEX) };
+        let (bufs, next) = &mut *scratch;
+        let slot = *next;
+        *next += 1;
+        if slot >= bufs.len() {
+            bufs.push((self.buffer(data, wgpu::BufferUsages::VERTEX), data.len() as u64));
+            return bufs[slot].0.clone();
+        }
+        let (buf, cap) = &mut bufs[slot];
+        if data.len() as u64 > *cap {
+            *buf = self.buffer(data, wgpu::BufferUsages::VERTEX);
+            *cap = data.len() as u64;
+        } else {
+            self.queue.write_buffer(buf, 0, data);
+        }
+        buf.clone()
     }
 
     /// Draw one frame: sky meshes first (camera-centred, no depth), then static meshes, the overlay's "under"
@@ -1667,13 +1813,37 @@ impl Renderer {
         mut overlay: Option<&mut dyn Overlay>,
     ) -> Result<RenderStats> {
         let mut stats = RenderStats::default();
+        // (the transient vertex buffers start over each frame)
+        if let Ok(mut scratch) = self.scratch.lock() {
+            scratch.1 = 0;
+        }
         let cam = &self.smooth_camera(cam);
         let proj = cam.projection(self.aspect());
         let view = cam.view();
+        let view_proj = proj * view;
         let sky_view_proj = proj * Mat4::from_scale(Vec3::new(1.0, cam.sky_y_scale, 1.0)) * view * cam.sky;
         // the drum's panels in the order the game's ordering table draws them: far first
         for m in sky {
             self.sort_mesh(m, sky_view_proj, cam.sky_cull);
+        }
+        // (the strips in draw order, in the scratch: the stage's meshes, non-4 then 4s, then the sky's;
+        // then the late meshes, opaque with the stage's depth, then their own strips — two fresh Vecs
+        // over the whole list per frame before. Filled here, before the closures below borrow `self`,
+        // and read where the strips are drawn)
+        {
+            let strips = &mut self.strips;
+            strips.clear();
+            strips.extend(
+                statics
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, m)| m.blend != 4 && matches!(m.blend, 1..=4) && !m.late)
+                    .map(|(i, _)| (0, false, i))
+                    .chain(statics.iter().enumerate().filter(|(_, m)| m.blend == 4 && !m.late).map(|(i, _)| (0, false, i)))
+                    .chain(sky.iter().enumerate().filter(|(_, m)| matches!(m.blend, 1..=4) && !m.late).map(|(i, _)| (3, true, i)))
+                    .chain(sky.iter().enumerate().filter(|(_, m)| m.late && matches!(m.blend, 0 | 4)).map(|(i, _)| (usize::MAX, true, i)))
+                    .chain(sky.iter().enumerate().filter(|(_, m)| m.late && matches!(m.blend, 1..=3)).map(|(i, _)| (3, true, i))),
+            );
         }
         // Tekken Tag's shadows: their darkening, when there are some to draw
         let map_shadow = cam.shadow.filter(|s| s.toward.y > 0.01).and_then(|s| s.alpha);
@@ -1683,7 +1853,7 @@ impl Renderer {
         // (Tekken Tag's: in the frame's sRGB bytes, where it has a plain view)
         let gamma = cam.gamma && !self.overlay_format().is_srgb();
         let g = Globals {
-            view_proj: (proj * view).to_cols_array_2d(),
+            view_proj: view_proj.to_cols_array_2d(),
             sky_view_proj: sky_view_proj.to_cols_array_2d(),
             floor: cam.floor.to_cols_array_2d(),
             hit_colour: cam.hit_light.map_or([0.0; 4], |(c, _)| [c[0], c[1], c[2], 0.0]),
@@ -1833,15 +2003,15 @@ impl Renderer {
             Some((c, d, _)) => (Some(view_tex), c.clone(), d.clone()),
             None => (None, view_tex, depth_view),
         };
-        let line_buf = (!lines.is_empty()).then(|| self.buffer(bytemuck::cast_slice(lines), wgpu::BufferUsages::VERTEX));
+        let line_buf = (!lines.is_empty()).then(|| self.stage(bytemuck::cast_slice(lines)));
         let blobs = std::mem::take(&mut self.blobs);
-        let blob_buf = (!blobs.is_empty()).then(|| (self.buffer(bytemuck::cast_slice(&blobs), wgpu::BufferUsages::VERTEX), blobs.len() as u32));
+        let blob_buf = (!blobs.is_empty()).then(|| (self.stage(bytemuck::cast_slice(&blobs)), blobs.len() as u32));
         let flat_bufs: Vec<(&wgpu::RenderPipeline, wgpu::Buffer, u32)> = particles
             .map(|p| {
                 [(&pipes.particle_alpha, p.flat_alpha), (&pipes.particle_add, p.flat_add)]
                     .into_iter()
                     .filter(|(_, v)| !v.is_empty())
-                    .map(|(pipe, v)| (pipe, self.buffer(bytemuck::cast_slice(v), wgpu::BufferUsages::VERTEX), v.len() as u32))
+                    .map(|(pipe, v)| (pipe, self.stage(bytemuck::cast_slice(v)), v.len() as u32))
                     .collect()
             })
             .unwrap_or_default();
@@ -1852,7 +2022,7 @@ impl Renderer {
                 "soft_alpha" => &pipes.soft_alpha,
                 _ => &pipes.soft_add,
             };
-            list.into_iter().filter(|(_, v)| !v.is_empty()).map(|(k, v)| (pipe(k), self.buffer(bytemuck::cast_slice(v), wgpu::BufferUsages::VERTEX), v.len() as u32)).collect()
+            list.into_iter().filter(|(_, v)| !v.is_empty()).map(|(k, v)| (pipe(k), self.stage(bytemuck::cast_slice(v)), v.len() as u32)).collect()
         };
         // the atlas's, then each sheet's
         let particle_bufs: Vec<(&Texture, Vec<(&wgpu::RenderPipeline, wgpu::Buffer, u32)>)> = particles
@@ -1937,7 +2107,7 @@ impl Renderer {
             let squeeze = (4.0 / 3.0) / self.aspect();
             for (texture, vertices) in &self.backdrop {
                 let vertices: Vec<StaticVertex> = vertices.iter().map(|v| StaticVertex { pos: [v.pos[0] * squeeze, v.pos[1], 0.0], ..*v }).collect();
-                let vbuf = self.buffer(bytemuck::cast_slice(&vertices), wgpu::BufferUsages::VERTEX);
+                let vbuf = self.stage(bytemuck::cast_slice(&vertices));
                 pass.set_pipeline(&pipes.backdrop_pipeline);
                 pass.set_bind_group(1, texture.group(smooth), &[]);
                 pass.set_vertex_buffer(0, vbuf.slice(..));
@@ -1947,6 +2117,7 @@ impl Renderer {
             pass.set_pipeline(&pipes.sky_pipeline);
             for m in sky.iter().filter(|m| m.first) {
                 pass.set_bind_group(1, m.texture.group(smooth), &[]);
+                pass.set_bind_group(2, self.spin_group(m), &[]);
                 pass.set_vertex_buffer(0, m.vbuf.slice(..));
                 pass.set_index_buffer(m.ibuf.slice(..), wgpu::IndexFormat::Uint32);
                 pass.draw_indexed(0..m.count, 0, 0..1);
@@ -1960,15 +2131,23 @@ impl Renderer {
             for (pipeline, meshes) in order {
                 // (the grass's full texels: a sky mesh's cut as the drum's)
                 let full = if std::ptr::eq(pipeline, &pipes.static_pipeline) { &pipes.static_z_pipeline } else { pipeline };
+                // (a stage mesh the camera cannot see is not drawn: its bounds through the floor — never a
+                // floor-cell mesh, whose vertices the shader moves by whole windows, and never the drum's
+                // meshes, which are placed by the sky, not the floor)
+                let is_statics = std::ptr::eq(pipeline, &pipes.static_pipeline);
                 for (blend, pipeline) in [(0, pipeline), (5, pipeline), (4, full)] {
                     pass.set_pipeline(pipeline);
-                    for m in meshes.iter().filter(|m| m.blend == blend && !m.late && !m.first) {
+                    for m in meshes.iter().filter(|m| m.blend == blend && !m.late && !m.first && (!is_statics || m.cells || !off_screen(m.bounds, cam.floor, view_proj))) {
                         let group = match (m.blend, &self.previous) {
                             (5, Some(p)) => &p.1,
                             (5, None) => continue,
                             _ => m.texture.group(smooth),
                         };
                         pass.set_bind_group(1, group, &[]);
+                        // (a sky mesh's turn: its own matrix, or the identity when it never moves)
+                        if !is_statics {
+                            pass.set_bind_group(2, self.spin_group(m), &[]);
+                        }
                         pass.set_vertex_buffer(0, m.vbuf.slice(..));
                         pass.set_index_buffer(m.ibuf.slice(..), wgpu::IndexFormat::Uint32);
                         pass.draw_indexed(0..m.count, 0, 0..1);
@@ -1981,16 +2160,15 @@ impl Renderer {
         // the stage's added, multiplying and blended strips (Tekken Tag's), over the stage it lights, shades or fades
         // (the grass's blended texels after the floor's strips: the PS2 draws every cell's ground, its overlay and its
         // painted shadow (ALPHA 0x89) before any cell's grass)
-        let statics_in_order = statics.iter().filter(|m| m.blend != 4).chain(statics.iter().filter(|m| m.blend == 4));
-        let strips: Vec<(usize, &StaticMesh)> = statics_in_order.map(|m| (0, *m)).chain(sky.iter().map(|m| (3, *m))).filter(|(_, m)| matches!(m.blend, 1..=4) && !m.late).collect();
-        // (then the late meshes: opaque with the stage's depth, then their own strips)
-        let late = sky.iter().filter(|m| m.late);
-        let late = late.clone().filter(|m| matches!(m.blend, 0 | 4)).map(|m| (usize::MAX, *m)).chain(late.filter(|m| matches!(m.blend, 1..=3)).map(|m| (3, *m)));
-        let strips: Vec<(usize, &StaticMesh)> = strips.into_iter().chain(late).collect();
-        if !strips.is_empty() {
+        if !self.strips.is_empty() {
             let mut pass = begin(&mut enc, ("stage strips", wgpu::LoadOp::Load, wgpu::LoadOp::Load));
             pass.set_bind_group(0, &self.globals_group, &[]);
-            for (base, m) in strips {
+            for &(base, is_sky, i) in self.strips.iter() {
+                let m = if is_sky { &sky[i] } else { &statics[i] };
+                // (a stage strip the camera cannot see is not drawn either: base 0 is the stage's meshes)
+                if base == 0 && !m.cells && off_screen(m.bounds, cam.floor, view_proj) {
+                    continue;
+                }
                 let opaque = if sky_depth { &pipes.sky_depth_pipeline } else { &pipes.sky_pipeline };
                 let pipeline = match (base, m.blend) {
                     (usize::MAX, _) => Some(opaque),
@@ -2002,6 +2180,10 @@ impl Renderer {
                 let Some(pipeline) = pipeline else { continue };
                 pass.set_pipeline(pipeline);
                 pass.set_bind_group(1, m.texture.group(smooth), &[]);
+                // (a sky strip's turn: its own matrix, or the identity when it never moves)
+                if is_sky {
+                    pass.set_bind_group(2, self.spin_group(m), &[]);
+                }
                 pass.set_vertex_buffer(0, m.vbuf.slice(..));
                 pass.set_index_buffer(m.ibuf.slice(..), wgpu::IndexFormat::Uint32);
                 pass.draw_indexed(0..m.count, 0, 0..1);
@@ -2116,8 +2298,9 @@ impl Renderer {
             if map_shadow.is_some() {
                 pass.set_pipeline(&pipes.floor_shadow_pipeline);
                 pass.set_bind_group(1, &self.shadow_map_group, &[]);
-                // (a mesh wholly off the picture would only be multiplied by 1: #418, 5616 meshes on stage 0)
-                for m in statics.iter().filter(|m| !off_shadow_picture(m.bounds, cam.floor, g.shadow, g.shadow_map)) {
+                // (a mesh wholly off the picture would only be multiplied by 1: #418, 5616 meshes on stage 0;
+                // and one the camera cannot see darkens nothing on screen)
+                for m in statics.iter().filter(|m| !off_shadow_picture(m.bounds, cam.floor, g.shadow, g.shadow_map) && (m.cells || !off_screen(m.bounds, cam.floor, view_proj))) {
                     pass.set_vertex_buffer(0, m.vbuf.slice(..));
                     pass.set_index_buffer(m.ibuf.slice(..), wgpu::IndexFormat::Uint32);
                     pass.draw_indexed(0..m.count, 0, 0..1);
@@ -2146,7 +2329,7 @@ impl Renderer {
             }
             if let (Some(c), Some(white)) = (self.negative, self.white.as_ref()) {
                 let v = |x: f32, y: f32| StaticVertex { pos: [x, y, 0.0], uv: [0.0; 2], color: [c[0], c[1], c[2], 1.0], cell: [0.0; 4], normal: [0.0; 4] };
-                let vbuf = self.buffer(bytemuck::cast_slice(&[v(-1.0, -1.0), v(3.0, -1.0), v(-1.0, 3.0)]), wgpu::BufferUsages::VERTEX);
+                let vbuf = self.stage(bytemuck::cast_slice(&[v(-1.0, -1.0), v(3.0, -1.0), v(-1.0, 3.0)]));
                 pass.set_pipeline(&pipes.negative_pipeline);
                 pass.set_bind_group(1, &white.bind_group, &[]);
                 pass.set_vertex_buffer(0, vbuf.slice(..));
@@ -2185,7 +2368,7 @@ impl Renderer {
                 let mut pass = target(&mut enc, "glow depth", &gl.views[0], Some(wgpu::LoadOp::Clear(1.0)), black);
                 pass.set_bind_group(0, &self.globals_group, &[]);
                 pass.set_pipeline(&gp.static_pipeline);
-                for m in statics.iter().filter(|m| matches!(m.blend, 0 | 4)) {
+                for m in statics.iter().filter(|m| matches!(m.blend, 0 | 4) && (m.cells || !off_screen(m.bounds, cam.floor, view_proj))) {
                     pass.set_bind_group(1, m.texture.group(smooth), &[]);
                     pass.set_vertex_buffer(0, m.vbuf.slice(..));
                     pass.set_index_buffer(m.ibuf.slice(..), wgpu::IndexFormat::Uint32);
@@ -2203,10 +2386,19 @@ impl Renderer {
             {
                 let mut pass = target(&mut enc, "glow", &gl.views[0], Some(wgpu::LoadOp::Load), black);
                 pass.set_bind_group(0, &self.globals_group, &[]);
-                for (base, m) in statics.iter().map(|m| (0, *m)).chain(sky.iter().map(|m| (3, *m))).filter(|(_, m)| m.blend == 1 && !m.flat) {
+                for (base, m) in statics
+                    .iter()
+                    .map(|m| (0, *m))
+                    .chain(sky.iter().map(|m| (3, *m)))
+                    .filter(|(base, m)| m.blend == 1 && !m.flat && (*base != 0 || m.cells || !off_screen(m.bounds, cam.floor, view_proj)))
+                {
                     let Some(pipeline) = gp.stage_blends.get(base) else { continue };
                     pass.set_pipeline(pipeline);
                     pass.set_bind_group(1, m.texture.group(smooth), &[]);
+                    // (a sky strip's turn in the glow, as in the stage strips)
+                    if base == 3 {
+                        pass.set_bind_group(2, self.spin_group(m), &[]);
+                    }
                     pass.set_vertex_buffer(0, m.vbuf.slice(..));
                     pass.set_index_buffer(m.ibuf.slice(..), wgpu::IndexFormat::Uint32);
                     pass.draw_indexed(0..m.count, 0, 0..1);
@@ -2432,6 +2624,28 @@ mod tests {
         assert!(!super::off_shadow_picture([Vec3::new(4.0, 0.0, -1.0), Vec3::new(6.0, 5.0, 1.0)], Mat4::IDENTITY, shadow, [5.0, 0.0, 1.0 / 2.9, 0.5]));
     }
 
+    /// A mesh the camera cannot see is off the screen: wholly behind it, past one edge, nearer than the
+    /// near plane, or past the far one — but one straddling the camera's plane or an edge is kept.
+    #[test]
+    fn a_mesh_off_the_screen_is_culled() {
+        let cam = Camera::new(Vec3::new(0.0, 1.0, 5.0), Vec3::new(0.0, 1.0, 0.0), 0.8);
+        let view_proj = cam.projection(1.0) * cam.view();
+        let off = |lo: [f32; 3], hi: [f32; 3]| super::off_screen([Vec3::from(lo), Vec3::from(hi)], Mat4::IDENTITY, view_proj);
+        assert!(!off([-1.0, 0.0, -1.0], [1.0, 2.0, 1.0]), "the fight in front of the camera");
+        assert!(!off([1.0, 0.0, -1.0], [3.0, 2.0, 1.0]), "straddling the right edge");
+        assert!(off([10.0, 0.0, -1.0], [12.0, 2.0, 1.0]), "a wall far to the right");
+        assert!(off([-12.0, 0.0, -1.0], [-10.0, 2.0, 1.0]), "a wall far to the left");
+        assert!(off([0.0, 10.0, -1.0], [1.0, 12.0, 1.0]), "above the picture");
+        assert!(off([0.0, 0.0, 6.0], [1.0, 2.0, 8.0]), "behind the camera");
+        assert!(!off([0.0, 0.0, 4.0], [1.0, 2.0, 6.0]), "straddling the camera's plane");
+        assert!(off([0.0, 0.0, 4.97], [1.0, 2.0, 4.99]), "nearer than the near plane");
+        assert!(off([0.0, 0.0, -500.0], [1.0, 2.0, -450.0]), "past the far plane");
+        // (the floor moved with the fighters: a mesh's bounds go through it)
+        let floor = Mat4::from_translation(Vec3::new(11.0, 0.0, 0.0));
+        assert!(super::off_screen([Vec3::new(-1.0, 0.0, -1.0), Vec3::new(1.0, 2.0, 1.0)], floor, view_proj), "shifted past the right edge");
+        assert!(!super::off_screen([Vec3::new(-11.0, 0.0, -1.0), Vec3::new(-9.0, 2.0, 1.0)], floor, view_proj), "shifted into the picture");
+    }
+
     #[test]
     fn a_floors_added_light_is_level() {
         let v = |pos: [f32; 3]| StaticVertex { pos, uv: [0.0; 2], color: [1.0; 4], cell: [0.0; 4], normal: [0.0; 4] };
@@ -2445,6 +2659,27 @@ mod tests {
         let px = [200, 100, 50, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
         assert_eq!(halve(2, 2, &px), Some((1, 1, vec![197, 98, 49, 63])));
         assert_eq!(halve(2, 2, &px[..8]), None);
+    }
+
+    /// The game's shader parses and validates: wgpu only validates it at runtime on a GPU, and
+    /// this VM has none, so `cargo test` is the check now — a typo in a binding or a type error
+    /// fails here instead of on the device. It reads the same `include_str!` the renderer uses.
+    #[test]
+    fn the_shader_parses_and_validates() {
+        let module = naga::front::wgsl::parse_str(include_str!("shader.wgsl")).expect("shader.wgsl parses");
+        naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all()).validate(&module).expect("shader.wgsl validates");
+        // The spin channel (round 2): group 2 binding 1 must be a mat4x4<f32> uniform, next to the
+        // bones at binding 0 — a wrong binding number would otherwise only fail on a device.
+        let spin = module.global_variables.iter().find_map(|(_, v)| v.binding.as_ref().filter(|b| b.group == 2 && b.binding == 1).map(|_| v.ty));
+        let spin = spin.expect("group 2 binding 1 (spin) exists");
+        assert!(
+            matches!(
+                &module.types[spin].inner,
+                naga::TypeInner::Matrix { columns: naga::VectorSize::Quad, rows: naga::VectorSize::Quad, scalar: naga::Scalar { kind: naga::ScalarKind::Float, width: 4 } }
+            ),
+            "spin is a mat4x4<f32>"
+        );
+        assert!(module.entry_points.iter().any(|e| e.name == "vs_sky"), "vs_sky exists");
     }
 
     /// A roll turns the picture anticlockwise: what is to the right of the target goes up.

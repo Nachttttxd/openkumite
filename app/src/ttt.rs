@@ -3392,28 +3392,77 @@ fn place(d: &Data, mode: u32, slot: usize, lift: f32, height: Option<f32>) -> gl
 }
 
 /// The room a body takes on the select: the middles of the cells its skinned mesh (corners and triangles' middles)
-/// reaches in any frame of the clips, in its own space.
+/// reaches in any frame of the clips, in its own space. The clips are idle motions, so one frame's skinned mesh,
+/// grown by how far any joint travels over the clips (plus a limb's turn about a joint that stays put), covers
+/// them: skinning every vertex of every frame was the select's hitch (a second or two per new character).
 fn room(ch: &kumite_assets::Character, clips: [usize; 2], scale: [f32; 2]) -> Vec<glam::Vec3> {
     // (a block of 128 x 64 x 128 cells about the feet, 16 cells of it under the floor; a point out of it counts at its
     // edge)
     let size = glam::IVec3::new(128, 64, 128);
     let low = glam::Vec3::new(-64.0, -16.0, -64.0);
+    let at = |i: usize| glam::IVec3::new(i as i32 % size.x, i as i32 / size.x % size.y, i as i32 / (size.x * size.y));
     let mut cells = vec![false; (size.x * size.y * size.z) as usize];
+    let mark = |cells: &mut [bool], p: glam::Vec3| {
+        let k = ((p / ROOM_CELL).floor() - low).as_ivec3().clamp(glam::IVec3::ZERO, size - 1);
+        if let Some(cell) = cells.get_mut(((k.z * size.y + k.y) * size.x + k.x) as usize) {
+            *cell = true;
+        }
+    };
+    // (how far a joint's origin travels from the first frame, over both clips: the room's growth, plus a quarter
+    // metre for a limb turning about a joint that stays put)
+    let mut travel = 0.0f32;
     for c in clips {
-        for f in 0..ch.clips.get(c).map_or(0, |c| c.frames) {
-            let skin = ch.skin_matrices(&select_pose(ch, c, f, scale), glam::Mat4::IDENTITY);
-            let at: Vec<glam::Vec3> = ch.vertices.iter().map(|v| (0..4).filter_map(|k| Some(skin.get(v.joints[k] as usize)?.transform_point3(v.pos.into()) * v.weights[k])).sum()).collect();
-            let middles = ch.indices.as_chunks::<3>().0.iter().filter_map(|&[a, b, c]| Some((*at.get(a as usize)? + *at.get(b as usize)? + *at.get(c as usize)?) / 3.0));
-            for p in at.iter().copied().chain(middles).filter(|p| p.is_finite()) {
-                let k = ((p / ROOM_CELL).floor() - low).as_ivec3().clamp(glam::IVec3::ZERO, size - 1);
-                if let Some(cell) = cells.get_mut(((k.z * size.y + k.y) * size.x + k.x) as usize) {
-                    *cell = true;
-                }
+        let frames = ch.clips.get(c).map_or(0, |c| c.frames);
+        if frames == 0 {
+            continue;
+        }
+        let first = select_pose(ch, c, 0, scale);
+        let skin = ch.skin_matrices(&first, glam::Mat4::IDENTITY);
+        let skinned: Vec<glam::Vec3> = ch.vertices.iter().map(|v| (0..4).filter_map(|k| Some(skin.get(v.joints[k] as usize)?.transform_point3(v.pos.into()) * v.weights[k])).sum()).collect();
+        let middles = ch.indices.as_chunks::<3>().0.iter().filter_map(|&[a, b, c]| Some((*skinned.get(a as usize)? + *skinned.get(b as usize)? + *skinned.get(c as usize)?) / 3.0));
+        for p in skinned.iter().copied().chain(middles).filter(|p| p.is_finite()) {
+            mark(&mut cells, p);
+        }
+        for f in 1..frames {
+            let pose = select_pose(ch, c, f, scale);
+            for (a, b) in first.iter().zip(pose.iter()) {
+                travel = travel.max((a.w_axis.truncate() - b.w_axis.truncate()).length());
             }
         }
     }
-    let at = |i: usize| glam::IVec3::new(i as i32 % size.x, i as i32 / size.x % size.y, i as i32 / (size.x * size.y));
+    // (the room grown by the travel plus a limb's turn, one axis at a time — see `dilate`)
+    let grow = (((travel + 0.25) / ROOM_CELL).ceil() as i32).clamp(0, 32);
+    dilate(&mut cells, size, grow);
     cells.iter().enumerate().filter(|c| *c.1).map(|(i, _)| (at(i).as_vec3() + low + 0.5) * ROOM_CELL).collect()
+}
+
+/// A room's cells grown by `grow` cells a way, one axis at a time: every marked cell covers the box of
+/// that radius about it, clamped to the block's edges. (Round 5: the growth used to stop at 8 cells, so
+/// a clip whose joints travel more than 0.55 m left the room smaller than the per-frame room it replaces
+/// — a poser could overlap another mid-motion. 32 cells (3.2 m) covers any select motion's travel with
+/// margin; the block itself bounds the growth.)
+fn dilate(cells: &mut [bool], size: glam::IVec3, grow: i32) {
+    for axis in 0..3 {
+        if grow == 0 {
+            return;
+        }
+        let step = [1, size.x, size.x * size.y][axis];
+        let len = [size.x, size.y, size.z][axis];
+        let mut grown = cells.to_vec();
+        for i in 0..cells.len() {
+            if !cells[i] {
+                continue;
+            }
+            let k = (i as i32 / step) % len;
+            for d in -grow..=grow {
+                let n = k + d;
+                if n >= 0 && n < len {
+                    grown[(i as i32 + d * step) as usize] = true;
+                }
+            }
+        }
+        cells.copy_from_slice(&grown);
+    }
 }
 
 /// Cells as balls about their middles: they touch closer than a cell's diagonal.
@@ -6949,5 +6998,32 @@ mod tests {
         let mut big: Vec<usize> = (0..bodies.len()).collect();
         big.sort_by_key(|&b| std::cmp::Reverse(bodies[b].5.len()));
         stand(0, &[(0, big[0]), (1, big[1]), (2, big[2]), (3, big[3])]);
+    }
+
+    /// The room's growth covers the box about a marked cell, clamped to the block's edges, and leaves
+    /// the room alone when it grows by nothing.
+    #[test]
+    fn the_rooms_growth_covers_its_box() {
+        let size = glam::IVec3::new(5, 4, 3);
+        let at = |x: i32, y: i32, z: i32| ((z * size.y + y) * size.x + x) as usize;
+        // (the middle cell (2, 1, 1), grown by one: a 3 x 3 x 3 box about it)
+        let mut cells = vec![false; (5 * 4 * 3) as usize];
+        cells[at(2, 1, 1)] = true;
+        dilate(&mut cells, size, 1);
+        for (i, c) in cells.iter().enumerate() {
+            let (x, y, z) = (i as i32 % 5, i as i32 / 5 % 4, i as i32 / 20);
+            assert_eq!(*c, (1..=3).contains(&x) && (0..=2).contains(&y) && (0..=2).contains(&z), "cell {x},{y},{z}");
+        }
+        // (a corner cell grows only inwards)
+        let mut edge = vec![false; (5 * 4 * 3) as usize];
+        edge[at(0, 0, 0)] = true;
+        dilate(&mut edge, size, 2);
+        assert!(edge[at(0, 0, 0)] && edge[at(2, 0, 0)] && edge[at(0, 2, 0)] && edge[at(0, 0, 2)]);
+        assert!(!edge[at(4, 0, 0)] && !edge[at(0, 3, 0)] && !edge[at(0, 3, 2)]);
+        // (no growth: untouched)
+        let mut still = vec![false; (5 * 4 * 3) as usize];
+        still[at(2, 1, 1)] = true;
+        dilate(&mut still, size, 0);
+        assert_eq!(still.iter().filter(|c| **c).count(), 1);
     }
 }
