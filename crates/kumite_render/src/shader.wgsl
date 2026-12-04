@@ -487,7 +487,13 @@ fn vs_sky(@location(0) pos: vec3<f32>, @location(1) uv: vec2<f32>, @location(2) 
         o.clip.z = r.z / r.w * o.clip.w;
     }
     o.dropped = select(0.0, 1.0, cut_near(o.clip.w, cell));
-    o.uv = env_uv(uv, normal, p, g.sky_eye.xyz);
+    // (the normal turned by the same spin as the position: env-mapping reflects about the turned
+    // normal, as the old CPU path should have done — the spin is a pure rotation about a pivot,
+    // so its upper 3x3 turns normals correctly, and it is a no-op for the identity spin, so
+    // meshes that never move are untouched)
+    let spin3 = mat3x3<f32>(spin[0].xyz, spin[1].xyz, spin[2].xyz);
+    let n = vec4(spin3 * normal.xyz, normal.w);
+    o.uv = env_uv(uv, n, p, g.sky_eye.xyz);
     o.fog = fog_of(normal, o.clip.w);
     o.color = color;
     o.world = vec3(0.0);

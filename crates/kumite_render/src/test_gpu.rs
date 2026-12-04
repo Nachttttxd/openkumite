@@ -1,0 +1,262 @@
+//! Headless GPU tests: pipeline creation on a real device.
+//!
+//! The unit tests in `lib.rs` only parse and validate the shader; they cannot tell whether the
+//! pipelines in `Renderer::init` are created with matching bind group layouts, vertex buffers
+//! and formats. These tests create a real renderer headlessly (no window, no adapter on this
+//! VM — they skip there) and fail if `wgpu` reports a validation error while it draws.
+//! (Round 11, from Claude's code reply, adapted to wgpu 30 as installed: `Instance::new` takes
+//! the descriptor by value but `InstanceDescriptor` has no `Default` — the repo's
+//! `new_without_display_handle_from_env()` is used, as `Renderer::headless` does;
+//! `request_adapter` returns a `Result`, `request_device` takes a single argument and returns a
+//! `Result`, `on_uncaptured_error` takes an `Arc`, `device.poll` takes a `PollType` (not
+//! `Maintain`), `get_mapped_range` returns a `Result`, and `pollster` needs no dev-dependency —
+//! it is already a normal dependency of this crate. Round 12: the error log is registered on the
+//! renderer's own device — the old version registered its channel on a second, throwaway device,
+//! so a renderer's validation error could never reach it — and errors are collected, not
+//! panicked on inside the handler.)
+
+use wgpu::{BufferUsages, Device, Queue};
+
+/// Validation errors collected from a device, asserted at the end of the test instead of
+/// panicking inside the handler (a panic there can abort on some backends — round 12, from
+/// Claude's code reply).
+#[derive(Clone, Default)]
+pub struct ErrorLog(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
+
+impl ErrorLog {
+    pub fn push(&self, s: String) {
+        if let Ok(mut v) = self.0.lock() {
+            v.push(s);
+        }
+    }
+    pub fn take(&self) -> Vec<String> {
+        self.0.lock().map(|mut v| std::mem::take(&mut *v)).unwrap_or_default()
+    }
+}
+
+/// A 16-byte device buffer, to try mapping: if the buffer maps, the queue really runs.
+async fn map_buffer(device: &Device, queue: &Queue) -> bool {
+    let buf = device.create_buffer(&wgpu::BufferDescriptor { label: Some("test_gpu_map"), size: 16, usage: BufferUsages::MAP_READ | BufferUsages::COPY_DST, mapped_at_creation: false });
+    let res = device.create_buffer(&wgpu::BufferDescriptor { label: Some("test_gpu_src"), size: 16, usage: BufferUsages::MAP_WRITE | BufferUsages::COPY_SRC, mapped_at_creation: true });
+    let Ok(mut mapped) = res.slice(..).get_mapped_range_mut() else { return false };
+    let mut bytes = [0u8; 16];
+    bytes[..4].copy_from_slice(&1u32.to_le_bytes());
+    mapped.copy_from_slice(&bytes);
+    res.unmap();
+    let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("test_gpu_copy") });
+    enc.copy_buffer_to_buffer(&res, 0, &buf, 0, 16);
+    queue.submit([enc.finish()]);
+    let (tx, rx) = std::sync::mpsc::channel();
+    buf.slice(..).map_async(wgpu::MapMode::Read, move |r| {
+        let _ = tx.send(r);
+    });
+    let _ = device.poll(wgpu::PollType::wait_indefinitely());
+    let Ok(Ok(())) = rx.recv_timeout(std::time::Duration::from_secs(5)) else {
+        return false;
+    };
+    let Ok(data) = buf.slice(..).get_mapped_range() else { return false };
+    data[..4] == 1u32.to_le_bytes()
+}
+
+/// A real renderer on a headless device, with validation errors collected: `Some(renderer, log)`
+/// when a device exists, `None` (skip) when there is no adapter. The log is registered on the
+/// renderer's own device, so errors from the operations the test runs on it — the trivial frame,
+/// the buffer round-trip — are collected and asserted by the test. Construction-time layout
+/// mismatches are pinned statically by `spin_layout_matches_the_shader` and the WGSL validation
+/// test instead: the handler can only be registered once the device exists, so an error raised
+/// while the pipelines are created reaches the default handler, not this log.
+async fn capture_validation() -> Option<(crate::Renderer, ErrorLog)> {
+    let log = ErrorLog::default();
+    let renderer = crate::Renderer::headless(64, 64).ok()?;
+    let sink = log.clone();
+    renderer.device().on_uncaptured_error(std::sync::Arc::new(move |e: wgpu::Error| sink.push(format!("{e}"))));
+    Some((renderer, log))
+}
+
+#[cfg(test)]
+mod gpu_tests {
+    use super::*;
+
+    /// `Renderer::headless` builds on a real device and a trivial frame draws without a
+    /// validation error. (Skips with no adapter — this VM has none — and expects a software
+    /// adapter on CI.)
+    #[test]
+    fn headless_renderer_creates_all_pipelines() {
+        let Some((mut renderer, log)) = pollster::block_on(capture_validation()) else {
+            eprintln!("no adapter: skipping the headless pipeline test");
+            return;
+        };
+        let cam = crate::Camera::new(glam::Vec3::new(0.0, 1.0, 5.0), glam::Vec3::new(0.0, 1.0, 0.0), 0.8);
+        let rendered = renderer.render_with(&cam, &[], &[], None, &[], None, &[], None).is_ok();
+        assert!(rendered, "a trivial frame renders on the headless device");
+        let device = renderer.device();
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        let errors = log.take();
+        assert!(errors.is_empty(), "validation errors on the headless device: {errors:?}");
+        assert!(pollster::block_on(map_buffer(device, &renderer.queue)), "a buffer round-trip works on the device");
+        drop(renderer);
+    }
+
+    /// The statics toggle really skips the stage's meshes: one on-screen static mesh draws with
+    /// the toggles off and draws nothing with `statics` on. (Skips with no adapter.)
+    #[test]
+    fn statics_toggle_skips_the_stage_meshes() {
+        let Some((mut renderer, log)) = pollster::block_on(capture_validation()) else {
+            eprintln!("no adapter: skipping the statics toggle test");
+            return;
+        };
+        let tex = renderer.texture(2, 2, &[255, 0, 0, 255, 0, 255, 0, 255, 255, 0, 0, 255, 0, 0, 255, 255]);
+        let quad = [
+            crate::StaticVertex { pos: [-1.0, 0.0, 0.0], uv: [0.0, 0.0], color: [1.0; 4], cell: [0.0; 4], normal: [0.0, 0.0, 1.0, 0.0] },
+            crate::StaticVertex { pos: [1.0, 0.0, 0.0], uv: [1.0, 0.0], color: [1.0; 4], cell: [0.0; 4], normal: [0.0, 0.0, 1.0, 0.0] },
+            crate::StaticVertex { pos: [1.0, 2.0, 0.0], uv: [1.0, 1.0], color: [1.0; 4], cell: [0.0; 4], normal: [0.0, 0.0, 1.0, 0.0] },
+            crate::StaticVertex { pos: [-1.0, 2.0, 0.0], uv: [0.0, 1.0], color: [1.0; 4], cell: [0.0; 4], normal: [0.0, 0.0, 1.0, 0.0] },
+        ];
+        let mesh = renderer.static_mesh(&quad, &[0, 1, 2, 0, 2, 3], tex);
+        let cam = crate::Camera::new(glam::Vec3::new(0.0, 1.0, 5.0), glam::Vec3::new(0.0, 1.0, 0.0), 0.8);
+        let statics = [&mesh];
+        let off = renderer.render_with(&cam, &[], &statics, None, &[], None, &[], None);
+        assert!(off.is_ok(), "a frame with one static mesh renders");
+        assert_eq!(off.map_or(0, |s| s.draw_calls), 1, "the on-screen mesh draws once with the toggles off");
+        renderer.set_toggles(crate::diag::PassToggles { statics: true, ..Default::default() });
+        let on = renderer.render_with(&cam, &[], &statics, None, &[], None, &[], None);
+        assert!(on.is_ok(), "a frame with statics skipped renders");
+        assert_eq!(on.map_or(0, |s| s.draw_calls), 0, "the mesh draws nothing with statics skipped");
+        let device = renderer.device();
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        let errors = log.take();
+        assert!(errors.is_empty(), "validation errors on the headless device: {errors:?}");
+        drop(renderer);
+    }
+
+    /// The `no_cull` toggle really disables culling: an off-screen static mesh draws nothing
+    /// with the toggles off and draws once with `no_cull` on. (Skips with no adapter.)
+    #[test]
+    fn no_cull_toggle_disables_culling() {
+        let Some((mut renderer, log)) = pollster::block_on(capture_validation()) else {
+            eprintln!("no adapter: skipping the no_cull toggle test");
+            return;
+        };
+        let tex = renderer.texture(2, 2, &[255, 0, 0, 255, 0, 255, 0, 255, 255, 0, 0, 255, 0, 0, 255, 255]);
+        // past the right edge: at 5 m ahead the half-width is 5 * tan(0.4) = 2.11 m
+        let quad = [
+            crate::StaticVertex { pos: [4.0, 0.0, 0.0], uv: [0.0, 0.0], color: [1.0; 4], cell: [0.0; 4], normal: [0.0, 0.0, 1.0, 0.0] },
+            crate::StaticVertex { pos: [6.0, 0.0, 0.0], uv: [1.0, 0.0], color: [1.0; 4], cell: [0.0; 4], normal: [0.0, 0.0, 1.0, 0.0] },
+            crate::StaticVertex { pos: [6.0, 2.0, 0.0], uv: [1.0, 1.0], color: [1.0; 4], cell: [0.0; 4], normal: [0.0, 0.0, 1.0, 0.0] },
+            crate::StaticVertex { pos: [4.0, 2.0, 0.0], uv: [0.0, 1.0], color: [1.0; 4], cell: [0.0; 4], normal: [0.0, 0.0, 1.0, 0.0] },
+        ];
+        let mesh = renderer.static_mesh(&quad, &[0, 1, 2, 0, 2, 3], tex);
+        let cam = crate::Camera::new(glam::Vec3::new(0.0, 1.0, 5.0), glam::Vec3::new(0.0, 1.0, 0.0), 0.8);
+        let statics = [&mesh];
+        let off = renderer.render_with(&cam, &[], &statics, None, &[], None, &[], None);
+        assert!(off.is_ok(), "a frame with one off-screen mesh renders");
+        assert_eq!(off.map_or(0, |s| s.draw_calls), 0, "the off-screen mesh draws nothing with culling on");
+        renderer.set_toggles(crate::diag::PassToggles { no_cull: true, ..Default::default() });
+        let on = renderer.render_with(&cam, &[], &statics, None, &[], None, &[], None);
+        assert!(on.is_ok(), "a frame with culling off renders");
+        assert_eq!(on.map_or(0, |s| s.draw_calls), 1, "the off-screen mesh draws once with no_cull");
+        let device = renderer.device();
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        let errors = log.take();
+        assert!(errors.is_empty(), "validation errors on the headless device: {errors:?}");
+        drop(renderer);
+    }
+
+    /// Batched statics draw once per batch: two same-material quads merge into one batch (one
+    /// draw call) and the per-mesh loop skips them; without the batches they draw twice.
+    /// (Skips with no adapter.) This is the wiring test for `BatchedStatics::build` + the
+    /// `batched` flag + the bucket-0/4 batch draw in `render_with`.
+    #[test]
+    fn batched_statics_draw_once_per_batch() {
+        let Some((mut renderer, log)) = pollster::block_on(capture_validation()) else {
+            eprintln!("no adapter: skipping the batched statics test");
+            return;
+        };
+        let tex = renderer.texture(2, 2, &[255, 0, 0, 255, 0, 255, 0, 255, 255, 0, 0, 255, 0, 0, 255, 255]);
+        let quad = |x0: f32, x1: f32| {
+            [
+                crate::StaticVertex { pos: [x0, 0.0, 0.0], uv: [0.0, 0.0], color: [1.0; 4], cell: [0.0; 4], normal: [0.0, 0.0, 1.0, 0.0] },
+                crate::StaticVertex { pos: [x1, 0.0, 0.0], uv: [1.0, 0.0], color: [1.0; 4], cell: [0.0; 4], normal: [0.0, 0.0, 1.0, 0.0] },
+                crate::StaticVertex { pos: [x1, 2.0, 0.0], uv: [1.0, 1.0], color: [1.0; 4], cell: [0.0; 4], normal: [0.0, 0.0, 1.0, 0.0] },
+                crate::StaticVertex { pos: [x0, 2.0, 0.0], uv: [0.0, 1.0], color: [1.0; 4], cell: [0.0; 4], normal: [0.0, 0.0, 1.0, 0.0] },
+            ]
+        };
+        let (qa, qb) = (quad(0.0, 1.0), quad(1.0, 2.0));
+        let idx = [0, 1, 2, 0, 2, 3];
+        let mut ma = renderer.static_mesh(&qa, &idx, tex.clone());
+        let mut mb = renderer.static_mesh(&qb, &idx, tex.clone());
+        let inputs = [
+            crate::batched_statics::BatchInput { texture: &tex, blend: 0, flags: 0, bounds: ma.bounds(), vertices: &qa, indices: Some(&idx) },
+            crate::batched_statics::BatchInput { texture: &tex, blend: 0, flags: 0, bounds: mb.bounds(), vertices: &qb, indices: Some(&idx) },
+        ];
+        let limits = crate::static_batch::BatchLimits { cell_size: 10.0, max_vertices: 65_535, max_indices: 600_000 };
+        let bs = renderer.build_batches(&inputs, limits, true).expect("two same-material quads batch");
+        assert_eq!(bs.stats.batches, 1, "the two quads merge into one batch");
+        assert_eq!(bs.batched, vec![true, true], "both meshes are drawn by the batch");
+        assert_eq!(bs.hazards.as_ref().map_or(0, |h| h.total), 0, "adjacent quads in plan order are no hazard");
+        let cam = crate::Camera::new(glam::Vec3::new(0.0, 1.0, 5.0), glam::Vec3::new(0.0, 1.0, 0.0), 0.8);
+        let statics = [&ma, &mb];
+        // per-mesh first, before the `batched` flags are set: the two quads draw twice
+        let plain = renderer.render_with(&cam, &[], &statics, None, &[], None, &[], None);
+        assert!(plain.is_ok(), "a frame without the batches renders");
+        assert_eq!(plain.map_or(0, |s| s.draw_calls), 2, "the two quads draw twice per-mesh");
+        ma.set_batched(bs.batched[0]);
+        mb.set_batched(bs.batched[1]);
+        let statics = [&ma, &mb];
+        let batched = renderer.render_with(&cam, &[], &statics, Some(&bs), &[], None, &[], None);
+        assert!(batched.is_ok(), "a frame with batched statics renders");
+        assert_eq!(batched.map_or(0, |s| s.draw_calls), 1, "the two quads draw once as one batch");
+        let device = renderer.device();
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        let errors = log.take();
+        assert!(errors.is_empty(), "validation errors on the headless device: {errors:?}");
+        drop(renderer);
+    }
+
+    /// Regression (round 14): a static draw under the 'static' pipeline must have bind group 2
+    /// bound. `static_layout` declares the spin group, and wgpu requires a group at every index
+    /// the pipeline's layout declares even when the shader never reads it — before the fix the
+    /// device froze at match start ("The current set RenderPipeline with 'static' label expects
+    /// a BindGroup to be set at index 2"), while the title/select screens never drew with
+    /// 'static' and so worked. `sky_first = false` is the failing order: the statics draw
+    /// before any sky mesh binds group 2. (Skips with no adapter.)
+    #[test]
+    fn static_draws_bind_the_spin_group() {
+        let Some((mut renderer, log)) = pollster::block_on(capture_validation()) else {
+            eprintln!("no adapter: skipping the static bind-group test");
+            return;
+        };
+        let tex = renderer.texture(2, 2, &[255, 0, 0, 255, 0, 255, 0, 255, 255, 0, 0, 255, 0, 0, 255, 255]);
+        let quad = [
+            crate::StaticVertex { pos: [-1.0, 0.0, 0.0], uv: [0.0, 0.0], color: [1.0; 4], cell: [0.0; 4], normal: [0.0, 0.0, 1.0, 0.0] },
+            crate::StaticVertex { pos: [1.0, 0.0, 0.0], uv: [1.0, 0.0], color: [1.0; 4], cell: [0.0; 4], normal: [0.0, 0.0, 1.0, 0.0] },
+            crate::StaticVertex { pos: [1.0, 2.0, 0.0], uv: [1.0, 1.0], color: [1.0; 4], cell: [0.0; 4], normal: [0.0, 0.0, 1.0, 0.0] },
+            crate::StaticVertex { pos: [-1.0, 2.0, 0.0], uv: [0.0, 1.0], color: [1.0; 4], cell: [0.0; 4], normal: [0.0, 0.0, 1.0, 0.0] },
+        ];
+        let mesh = renderer.static_mesh(&quad, &[0, 1, 2, 0, 2, 3], tex.clone());
+        let sky_mesh = renderer.sorted_mesh(&quad, &[0, 1, 2, 0, 2, 3], tex);
+        let mut cam = crate::Camera::new(glam::Vec3::new(0.0, 1.0, 5.0), glam::Vec3::new(0.0, 1.0, 0.0), 0.8);
+        cam.sky_first = false;
+        let statics = [&mesh];
+        let sky = [&sky_mesh];
+        let rendered = renderer.render_with(&cam, &sky, &statics, None, &[], None, &[], None);
+        assert!(rendered.is_ok(), "a frame with a static and a sky mesh renders");
+        assert_eq!(rendered.map_or(0, |s| s.draw_calls), 2, "the static and the sky mesh each draw once");
+        let device = renderer.device();
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        let errors = log.take();
+        assert!(errors.is_empty(), "validation errors on the headless device: {errors:?}");
+        drop(renderer);
+    }
+
+    /// The spin layout the shader declares (group 2, binding 1, a 4x4 matrix) is the layout the
+    /// renderer binds: the shared entries and the shader's table agree.
+    #[test]
+    fn spin_layout_matches_the_shader() {
+        let entries = crate::spin_bind_group_layout_entries();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].binding, 1);
+        assert!(matches!(entries[0].visibility, wgpu::ShaderStages::VERTEX));
+        assert!(matches!(entries[0].ty, wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None }));
+    }
+}

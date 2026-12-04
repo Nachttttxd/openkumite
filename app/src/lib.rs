@@ -175,6 +175,15 @@ struct Scene {
     floor_levels: Option<kumite_assets::FloorLevels>,
     fog: Option<([f32; 3], [f32; 2])>,
     statics: Vec<StaticMesh>,
+    /// The stage's merged statics, when batching is on (round 13: `KUMITE_BATCH` or
+    /// `kumite_batch.txt` at stage load): drawn per blend bucket instead of per-mesh.
+    /// None: every static draws per-mesh. Lives and dies with the scene.
+    batched: Option<kumite_render::batched_statics::BatchedStatics>,
+    /// The batching pixel A/B (round 14): `kumite_batch_ab.txt` existed at stage load —
+    /// render one frame twice (per-mesh, then batched) and log the pixel diff.
+    /// `batch_ab_done` marks it run, once per stage. Lives and dies with the scene.
+    batch_ab: bool,
+    batch_ab_done: bool,
     models: Vec<SkinnedModel>,
     /// Force: the actors' GPU models by (actor, model record), made as bodies come in.
     force_models: Option<std::collections::HashMap<(usize, usize), SkinnedModel>>,
@@ -1668,6 +1677,9 @@ impl App {
             fog: None,
             floor_period: None,
             statics: vec![],
+            batched: None,
+            batch_ab: false,
+            batch_ab_done: false,
             models: vec![],
             force_models: None,
             bench: vec![],
@@ -1808,7 +1820,117 @@ impl App {
                     scene.moving.clear();
                     scene.strip = Some(*at);
                 }
-                scene.statics = st.meshes.iter().map(|m| r.static_mesh(&conv(m), &m.indices, tex[m.texture].clone()).blended(m.blend)).collect();
+                // (the converted vertices, kept alive for the batching inputs below: the
+                // inputs borrow them, and the batches copy them into GPU buffers)
+                let convs: Vec<Vec<StaticVertex>> = st.meshes.iter().map(conv).collect();
+                scene.statics = st.meshes.iter().zip(&convs).map(|(m, v)| r.static_mesh(v, &m.indices, tex[m.texture].clone()).blended(m.blend)).collect();
+                // (round 13: gated static batching — off by default; KUMITE_BATCH or a
+                // kumite_batch.txt in the save dir enables it. The batches replace the
+                // per-mesh draw for blend 0/4 statics in the main, floor-shadow and
+                // glow-depth passes; the glow colour pass and the strips still draw each
+                // mesh individually from its own buffers)
+                // (Android cannot set environment variables: a kumite_batch.txt in the save
+                // dir enables it there. Wasm has no save dir: env only. Round 14: the
+                // flag's VALUE is the config — `tiles=256 maxverts=30000 nohazards`, or
+                // `on`/empty for the defaults; an invalid value warns and leaves batching
+                // off, so a typo cannot silently enable the defaults.)
+                #[cfg(not(target_arch = "wasm32"))]
+                let batch_text = std::env::var("KUMITE_BATCH").ok().or_else(|| std::fs::read_to_string(save::save_dir().join("kumite_batch.txt")).ok());
+                #[cfg(target_arch = "wasm32")]
+                let batch_text = std::env::var("KUMITE_BATCH").ok();
+                if let Some(text) = batch_text {
+                    match kumite_render::static_batch::BatchConfig::parse(&text) {
+                        Ok(cfg) => {
+                            let mut inputs = Vec::new();
+                            let mut input_statics: Vec<usize> = Vec::new();
+                            for (i, ((m, v), s)) in st.meshes.iter().zip(&convs).zip(&scene.statics).enumerate() {
+                                // statics only: static_mesh sets sorted=None, spin=None, late=false,
+                                // first=false by construction (sky meshes use sorted_mesh, and only
+                                // they ever move) — so only blend and cells decide here. A floor-cell
+                                // mesh is never batchable: its vertices are moved by whole windows, so
+                                // a batch's bounds would misjudge it (the same cell test static_mesh
+                                // uses). Flat is fine: it only gates the glow colour pass, which never
+                                // sees blend 0/4.
+                                if !kumite_render::static_batch::batchable(m.blend, false, false, false) {
+                                    continue;
+                                }
+                                if v.iter().any(|x| x.cell[3] > 0.5) {
+                                    continue;
+                                }
+                                inputs.push(kumite_render::batched_statics::BatchInput {
+                                    texture: &tex[m.texture],
+                                    blend: m.blend,
+                                    flags: 0,
+                                    bounds: s.bounds(),
+                                    vertices: v,
+                                    indices: Some(&m.indices),
+                                });
+                                input_statics.push(i);
+                            }
+                            let bounds: Vec<[glam::Vec3; 2]> = inputs.iter().map(|i| i.bounds).collect();
+                            let limits = cfg.limits(kumite_render::static_batch::auto_cell_size(&bounds, cfg.tiles));
+                            // (the build runs on the phone CPU during a load screen: time it, so a
+                            // slow hazard sweep shows up in logcat; wasm has no Instant)
+                            #[cfg(not(target_arch = "wasm32"))]
+                            let t0 = std::time::Instant::now();
+                            match r.build_batches(&inputs, limits, cfg.hazards) {
+                                Ok(bs) => {
+                                    for (k, &si) in input_statics.iter().enumerate() {
+                                        if bs.batched[k] {
+                                            scene.statics[si].set_batched(true);
+                                        }
+                                    }
+                                    scene.batched = Some(bs);
+                                }
+                                Err(e) => log::warn!("stage {stage}: static batching failed ({e:?}): drawing per-mesh"),
+                            }
+                            #[cfg(not(target_arch = "wasm32"))]
+                            log::info!("static batching: built in {:.1} ms (tiles {}, maxverts {}, hazards {})", t0.elapsed().as_secs_f64() * 1e3, cfg.tiles, cfg.max_vertices, cfg.hazards);
+                        }
+                        Err(e) => log::warn!("kumite_batch: {e}; batching stays off"),
+                    }
+                }
+                // (round 14: the batching pixel A/B — kumite_batch_ab.txt in the save dir
+                // renders one frame twice (per-mesh, then batched) and logs the pixel diff;
+                // it needs batching on, or there is nothing to compare)
+                #[cfg(not(target_arch = "wasm32"))]
+                let ab_file = save::save_dir().join("kumite_batch_ab.txt").exists();
+                #[cfg(target_arch = "wasm32")]
+                let ab_file = false;
+                scene.batch_ab = ab_file;
+                if ab_file && scene.batched.is_none() {
+                    log::warn!("kumite_batch_ab.txt exists but batching is off; the pixel A/B needs kumite_batch.txt too");
+                }
+                // (round 14: the vertex ranges for the packing question — the normal meshes
+                // and the floor-cell meshes separately, so the cell cost does not hide in
+                // the first set. StaticVertex's fields are the analyser's inputs, verbatim.)
+                let (normal, cells): (Vec<_>, Vec<_>) = convs.iter().partition(|v| !v.iter().any(|x| x.cell[3] > 0.5));
+                log::info!(
+                    "stage {stage}: {}",
+                    kumite_render::vertex_stats::analyze(normal.iter().flat_map(|v| v.iter()).map(|v| kumite_render::vertex_stats::VertexRef {
+                        pos: v.pos,
+                        uv: v.uv,
+                        color: v.color,
+                        cell: v.cell,
+                        normal: v.normal
+                    }))
+                    .summary()
+                );
+                log::info!(
+                    "stage {stage}: cells: {}",
+                    kumite_render::vertex_stats::analyze(cells.iter().flat_map(|v| v.iter()).map(|v| kumite_render::vertex_stats::VertexRef {
+                        pos: v.pos,
+                        uv: v.uv,
+                        color: v.color,
+                        cell: v.cell,
+                        normal: v.normal
+                    }))
+                    .summary()
+                );
+                // (round 12: the material histogram for the batching question — if a stage shows thousands of
+                // distinct keys, batching will not help until textures are atlased)
+                let hist = kumite_render::static_batch::key_histogram(st.meshes.iter().map(|m| (m.texture as u64) << 8 | u64::from(m.blend)));
+                log::info!("stage {stage}: {} meshes, {} material keys; top: {:?}", st.meshes.len(), hist.len(), &hist[..hist.len().min(8)]);
                 log::info!("stage {stage}: {}", st.name);
             }
             Err(e) => {
@@ -2124,6 +2246,11 @@ impl App {
 
     /// One fixed 60 Hz logic step.
     fn step(&mut self) {
+        // (the profiler's "step" phase: the logic work before the draw — the
+        // swaying nodes' poses, the arena, the HUD — no-op unless profiling)
+        if let Some(r) = self.renderer.as_mut() {
+            r.mark_phase("step");
+        }
         let thunder = self.step_arena(self.game_paused() || self.ending_hold > 0);
         // (arena 4's thunder, 0x374D30)
         if let (Some(audio), Some(sound)) = (self.audio.as_mut(), self.sound.as_ref()) {
@@ -6256,6 +6383,10 @@ impl App {
         // ... its final stage (0x800B6C10 set): no backdrop, a black fill over the far floor ([`force_final_floor_z`])
         let force_final = force_last.flatten().is_some_and(|st| st.index == st.data.final_index());
         let Some(r) = self.renderer.as_mut() else { return };
+        // (the profiler's "draw" phase: the app-side draw work before the
+        // renderer's "prep" — the fighters' poses, the floor shades, the
+        // camera — no-op unless profiling)
+        r.mark_phase("draw");
         // (paused: the step itself)
         let k = if held { 1.0 } else { self.lag.as_secs_f32() / STEP.as_secs_f32() };
         r.set_motion(self.logic_steps, k);
@@ -6697,6 +6828,10 @@ impl App {
             },
             _ => (vec![], vec![], vec![]),
         };
+        // (round 14: the batching pixel A/B — read the flags before `batched` borrows
+        // the scene, so the done flag can be set after the frame below)
+        let (ab_armed, ab_done) = self.scene.as_ref().map(|s| (s.batch_ab, s.batch_ab_done)).unwrap_or((false, false));
+        let batched = self.scene.as_ref().and_then(|s| s.batched.as_ref());
         // the arena's background characters wherever it is drawn
         let mut models = models;
         if let (Some(s), false) = (self.scene.as_ref(), statics.is_empty()) {
@@ -6871,6 +7006,17 @@ impl App {
         let in_pause = self.fight.as_ref().is_some_and(|f| f.pause.is_some()) || self.tag.as_ref().is_some_and(|t| t.pause.is_some());
         #[cfg(target_os = "android")]
         let (mut top, mut panel, mut chosen_size) = (None, None, None);
+        // (round 14: the batching pixel A/B — when the stage asked for it and it has not
+        // run yet, render this frame twice (per-mesh, then batched) and log the pixel
+        // diff, before the normal frame below. One shot per stage: the two extra
+        // presents flicker once, and the profiler's frame holds three renders instead
+        // of one — both acceptable for a debug run, and the file stays the gate.)
+        let mut ab_ran = false;
+        if ab_armed && !ab_done {
+            if let Some(bs) = batched {
+                ab_ran = batch_ab_once(r, &cam, &sky, &statics, bs, &models, particles.as_ref(), &lines);
+            }
+        }
         let result = match self.egui.as_mut() {
             Some(egui) => {
                 if self.art.is_none() {
@@ -7225,10 +7371,15 @@ impl App {
                     self.game_data |= game_data;
                 }
                 self.debug.ui_ms = t.elapsed().as_secs_f32() * 1000.0;
-                r.render_with(&cam, &sky, &statics, &models, particles.as_ref(), &lines, Some(&mut frame))
+                r.render_with(&cam, &sky, &statics, batched, &models, particles.as_ref(), &lines, Some(&mut frame))
             }
-            None => r.render_with(&cam, &sky, &statics, &models, particles.as_ref(), &lines, None),
+            None => r.render_with(&cam, &sky, &statics, batched, &models, particles.as_ref(), &lines, None),
         };
+        if ab_ran {
+            if let Some(s) = self.scene.as_mut() {
+                s.batch_ab_done = true;
+            }
+        }
         match result {
             Ok(stats) => {
                 let skipped = self.debug.stats.skipped + stats.skipped;
@@ -7532,6 +7683,50 @@ fn project_point(cam: &Camera, size: [u32; 2], window: egui::Rect, view: &art::S
 /// TARGET's markers (OpenKumite's own, more than two on the stage): a small triangle pointing down over each human
 /// player's foe in the player's colour, filled when locked on, an outline when the game picked it; several over one
 /// foe side by side.
+/// The batching pixel A/B (round 14): render one frame twice — per-mesh, then
+/// batched — read both back and log the pixel diff. The two renders use the
+/// same camera, scene and models (computed once by the caller), so draw order
+/// is the only difference between them; zero differing pixels on a stage proves
+/// default-on batching is safe for that frame. Returns true when both images
+/// were captured (the caller marks the run done); false leaves it to retry next
+/// frame (a skipped surface, or a window whose frames cannot be read back —
+/// `request_capture`/`take_capture` carry that failure as an error, not a crash).
+/// The debug renders present twice with no overlay, so the frame flickers once.
+fn batch_ab_once(
+    r: &mut kumite_render::Renderer,
+    cam: &kumite_render::Camera,
+    sky: &[&kumite_render::StaticMesh],
+    statics: &[&kumite_render::StaticMesh],
+    batched: &kumite_render::batched_statics::BatchedStatics,
+    models: &[&kumite_render::SkinnedModel],
+    particles: Option<&kumite_render::Particles>,
+    lines: &[kumite_render::LineVertex],
+) -> bool {
+    r.request_capture();
+    let _ = r.render_with(cam, sky, statics, None, models, particles, lines, None);
+    let a = r.take_capture();
+    r.request_capture();
+    let _ = r.render_with(cam, sky, statics, Some(batched), models, particles, lines, None);
+    let b = r.take_capture();
+    match (a, b) {
+        (Some(Ok(a)), Some(Ok(b))) if a.width == b.width && a.height == b.height => {
+            match kumite_render::diag::diff_rgba(&a.rgba, &b.rgba, a.width, 0) {
+                Ok(d) => log::info!("batch A/B: {}", d.summary()),
+                Err(e) => log::warn!("batch A/B: diff failed: {e}"),
+            }
+            true
+        }
+        (Some(Err(e)), _) | (_, Some(Err(e))) => {
+            log::warn!("batch A/B: capture failed: {e:#}");
+            false
+        }
+        _ => {
+            log::warn!("batch A/B: no capture (no window frame?)");
+            false
+        }
+    }
+}
+
 fn draw_target_marks(ctx: &egui::Context, cam: &Camera, size: [u32; 2], marks: &[(usize, glam::Vec3, bool)]) {
     let view = art::Screen::fit(ctx.content_rect());
     let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Background, egui::Id::unique("target_marks"))).with_clip_rect(view.rect);
@@ -8428,6 +8623,21 @@ impl App {
                 }
             };
             renderer.set_settings(self.graphics.render());
+            // (a device bisect run: the passes to skip and the per-phase timings, from KUMITE_SKIP or a
+            // kumite_skip.txt in the save dir — Android cannot set environment variables. Nothing is
+            // skipped and nothing is profiled by default; KUMITE_PROFILE alone profiles with no skips.)
+            let toggles = {
+                let from_env = kumite_render::diag::PassToggles::from_env();
+                if from_env != kumite_render::diag::PassToggles::default() {
+                    from_env
+                } else {
+                    kumite_render::diag::PassToggles::from_file(&save::save_dir().join("kumite_skip.txt"))
+                }
+            };
+            renderer.set_toggles(toggles);
+            if toggles != kumite_render::diag::PassToggles::default() || std::env::var("KUMITE_PROFILE").is_ok() {
+                renderer.set_profiler(60);
+            }
             self.start(event_loop, window, renderer);
         }
         // a browser cannot wait for the GPU: the renderer arrives later (`about_to_wait`)

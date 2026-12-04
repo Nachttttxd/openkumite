@@ -513,6 +513,10 @@ pub struct StaticMesh {
     /// an ending's held props): the transform, and the uniform buffer + bind group carrying it to `vs_sky`.
     /// None: the mesh never moves, and the shader turns its vertices by the identity.
     spin: Option<Spin>,
+    /// Drawn by a [`batched_statics::BatchedStatics`] batch instead of the per-mesh loop (round 13):
+    /// set at stage load for batchable meshes, when batching is enabled. The mesh's own buffers
+    /// stay — the floor-shadow and glow passes still draw it individually.
+    batched: bool,
 }
 
 /// A sky mesh's rigid transform for this frame: the matrix, and the uniform buffer + bind group carrying it
@@ -540,19 +544,88 @@ fn off_shadow_picture([lo, hi]: [Vec3; 2], floor: Mat4, shadow: [f32; 4], shadow
     (0..2).any(|j| at.iter().all(|p| p[j] > 1.05) || at.iter().all(|p| p[j] < -1.05))
 }
 
+/// A mesh is culled only when it is outside the picture by more than this fraction of w, so
+/// rounding in the vertex shader can never drop a mesh that touches an edge.
+pub const CULL_GUARD: f32 = 1.001;
+
 /// Whether a mesh within `bounds` lies wholly off the screen: its corners (through `place`) all
 /// behind the camera, or all past one edge of the picture. The picture's clip space is the DirectX one (x and y in
 /// -w..w, z in 0..w), as `Camera::projection` makes it; a corner behind the camera flips its clip, so a mesh
-/// straddling the camera's plane is kept.
-pub fn off_screen([lo, hi]: [Vec3; 2], place: Mat4, view_proj: Mat4) -> bool {
-    let at: Vec<glam::Vec4> = (0..8).map(|i| view_proj * place.transform_point3(Vec3::select(glam::BVec3::new(i & 1 != 0, i & 2 != 0, i & 4 != 0), hi, lo)).extend(1.0)).collect();
-    if at.iter().all(|c| c.w <= 0.0) {
-        return true;
-    }
-    if at.iter().any(|c| c.w <= 0.0) {
+/// straddling the camera's plane is kept. (Round 11: the eight corners live on the stack — no heap
+/// allocation per call, about 10-15k a frame at stage 0 — and a 0.1% guard in the safe direction
+/// keeps a mesh a float error from the edge. The z tests stay: no static is pushed to z == w, and
+/// the drum is never culled, so they are legitimate culls.)
+pub fn off_screen(bounds: [Vec3; 2], place: Mat4, view_proj: Mat4) -> bool {
+    off_screen_guarded(bounds, place, view_proj, CULL_GUARD)
+}
+
+/// As `off_screen`, with `guard` >= 1.0 widening the picture (1.0 + pad in NDC units).
+pub fn off_screen_guarded([lo, hi]: [Vec3; 2], place: Mat4, view_proj: Mat4, guard: f32) -> bool {
+    if !(lo.is_finite() && hi.is_finite() && place.is_finite() && view_proj.is_finite()) {
         return false;
     }
-    (0..2).any(|j| at.iter().all(|c| c[j] < -c.w) || at.iter().all(|c| c[j] > c.w)) || at.iter().all(|c| c.z < 0.0) || at.iter().all(|c| c.z > c.w)
+    let guard = if guard.is_finite() && guard >= 1.0 { guard } else { CULL_GUARD };
+    let m = view_proj * place;
+    // bit 0/1: left/right of the picture, bit 2/3: below/above, bit 4: before the near plane, bit 5:
+    // past the far one (z lives in 0..w). A corner proves "outside" only when w > 0; a corner at
+    // w <= 0 clears every bit (the mesh straddles or is behind the camera). The guard widens the
+    // x/y sides and the near plane by the same 0.1% of w, so a mesh a float error from a plane is
+    // kept — but the far test stays strict: a perspective projection compresses the whole region
+    // past the far plane into at most near/(far-near) past w (0.1% for a 0.1/100 camera, 0.0125%
+    // for the game's 0.05/400), so any relative guard there would swallow the far cull entirely
+    // (round 12: a 0.1% far guard failed `far_geometry_is_culled` — a box at z = 500 sits at
+    // ndc_z = 1.001, inside the guard). The strict far test is safe: no static sits at z == w,
+    // and the drum is never culled (round 10).
+    let mut all_out = 0b11_1111u8;
+    let mut all_behind = true;
+    for i in 0..8u32 {
+        let corner = Vec3::new(if i & 1 != 0 { hi.x } else { lo.x }, if i & 2 != 0 { hi.y } else { lo.y }, if i & 4 != 0 { hi.z } else { lo.z });
+        let c = m * corner.extend(1.0);
+        if c.w <= 0.0 {
+            all_out = 0;
+        } else {
+            // NaN falls through to here: no bit set, so the mesh is kept
+            all_behind = false;
+            let w = c.w * guard;
+            let mut code = 0u8;
+            if c.x < -w {
+                code |= 1;
+            }
+            if c.x > w {
+                code |= 2;
+            }
+            if c.y < -w {
+                code |= 4;
+            }
+            if c.y > w {
+                code |= 8;
+            }
+            if c.z < -c.w * (guard - 1.0) {
+                code |= 16;
+            }
+            // (strict: see the comment above — a relative guard here would eat the far cull)
+            if c.z > c.w {
+                code |= 32;
+            }
+            all_out &= code;
+        }
+        if all_out == 0 && !all_behind {
+            return false; // visible meshes leave after a few corners
+        }
+    }
+    all_behind || all_out != 0
+}
+
+/// Whether each static is drawn this frame: its floor-cell exemption, or its bounds on screen.
+/// The predicate the main, strips, floor-shadow and glow passes all share (each tests the same
+/// bounds through the same `floor` and `view_proj`), computed once per frame into `out` — one
+/// `off_screen` per static per frame instead of one per pass (round 13: 3-4 evaluations per
+/// static per frame before — the main loop, the floor shadow, and the glow depth/colour passes
+/// when glow is on). `out` is reused across frames (grown as needed); entries are in the
+/// statics list's order, so a pass reads `out[i]` for `statics[i]` — never for a sky mesh.
+fn statics_visible<'a>(meshes: impl Iterator<Item = (&'a [Vec3; 2], bool)>, floor: Mat4, view_proj: Mat4, out: &mut Vec<bool>) {
+    out.clear();
+    out.extend(meshes.map(|(bounds, cells)| cells || !off_screen(*bounds, floor, view_proj)));
 }
 
 /// Whether the points lie level ([`StaticMesh::flat`]).
@@ -580,6 +653,17 @@ impl StaticMesh {
     /// Another texture on the mesh (a stage's flame: its next picture).
     pub fn set_texture(&mut self, texture: Arc<Texture>) {
         self.texture = texture;
+    }
+
+    /// Its points' lowest and highest corners — the same bounds [`Renderer::static_mesh`] computed
+    /// from its vertices (what the batching inputs and the cull read).
+    pub fn bounds(&self) -> [Vec3; 2] {
+        self.bounds
+    }
+
+    /// Drawn by a batch instead of the per-mesh loop (set at stage load, when batching is on).
+    pub fn set_batched(&mut self, batched: bool) {
+        self.batched = batched;
     }
 }
 
@@ -638,6 +722,21 @@ fn shadow_side(device_type: wgpu::DeviceType, soft: bool) -> u32 {
         SHADOW_MAP
     }
 }
+
+/// The group-2 spin layout's entries (round 11): the shader's `spin` uniform (group 2 binding 1,
+/// `shader.wgsl`) is one entry here, built once and shared — `Renderer::new` builds the layout from
+/// it, and the WGSL test asserts it matches the shader's binding table, so a layout edit without a
+/// shader edit (or the reverse) fails the test instead of a device. (The skinned meshes' `bones`
+/// are binding 0 of the same group in their own layout — the two never share a pipeline, so the
+/// bindings do not collide.)
+fn spin_bind_group_layout_entries() -> [wgpu::BindGroupLayoutEntry; 1] {
+    [wgpu::BindGroupLayoutEntry {
+        binding: 1,
+        visibility: wgpu::ShaderStages::VERTEX,
+        ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
+        count: None,
+    }]
+}
 /// Mipmapped textures' levels: the texels and three halvings (more would blend an atlas's parts together).
 const MIPS: u32 = 4;
 
@@ -684,6 +783,11 @@ pub struct Renderer {
     glow_pipes: Option<Pipes>,
     glow: Option<Glow>,
     settings: RenderSettings,
+    /// Diagnostics for a device bisect run (round 12): passes to skip ([`diag::PassToggles`]) and
+    /// per-phase timings ([`diag::FrameProfiler`]). Default: nothing skipped, no profiler — the
+    /// frame loop is unchanged.
+    toggles: diag::PassToggles,
+    profiler: Option<diag::FrameProfiler>,
     scene: Option<SceneTarget>,
     /// The 3D pass's pipelines: drawing in the frame's linear colour, and (Tekken Tag's) in its sRGB bytes, so that
     /// blending and modulation happen on them as on the PS2's GS ([`Camera::gamma`]).
@@ -713,6 +817,12 @@ pub struct Renderer {
     /// of the sky's, its index in its list). Indices, not references: the lists are borrowed for the
     /// frame, so they cannot live in the renderer.
     strips: Vec<(usize, bool, usize)>,
+    /// Scratch for the statics the camera can see this frame (reused across frames, grown as
+    /// needed): one entry per static, in the statics list's order — `cells || !off_screen(...)`,
+    /// the predicate the main, strips, floor-shadow and glow passes all share, computed once in
+    /// `render_with` instead of once per pass (round 13: 3-4 evaluations per static per frame
+    /// before). Indexed by the statics list's position, never by a sky mesh's.
+    visible: Vec<bool>,
     /// The frame's transient vertices (lines, blob shadows, particles, backdrop, the negative triangle):
     /// one buffer per list, reused across frames and grown as needed, instead of a fresh buffer each
     /// frame. The slots are handed out in order within a frame (the second half, reset at the top of
@@ -737,6 +847,34 @@ pub struct Renderer {
     capture_next: bool,
     captured: Option<Result<Image>>,
     pub clear: wgpu::Color,
+}
+
+/// Remembers which group-2 bind group is bound, so static meshes (all sharing the identity
+/// group) bind it once instead of once per draw — about 5600 redundant binds a frame at stage 0.
+/// Pointer compare only: nothing is dereferenced, so no lifetime ties it to the pass. Reset after
+/// every `set_pipeline`, because a pipeline switch can drop the binding. (Round 11: only worth
+/// it where one pipeline draws many meshes — the first-sky loop and the order loop. The strips
+/// and glow loops switch pipeline per mesh, so there is nothing to dedup there.)
+struct SpinBinder {
+    last: *const wgpu::BindGroup,
+}
+impl SpinBinder {
+    fn new() -> Self {
+        Self { last: std::ptr::null() }
+    }
+    /// Call after every `set_pipeline`.
+    fn reset(&mut self) {
+        self.last = std::ptr::null();
+    }
+    fn needs(&mut self, group: &wgpu::BindGroup) -> bool {
+        let p: *const wgpu::BindGroup = group;
+        if std::ptr::eq(self.last, p) {
+            false
+        } else {
+            self.last = p;
+            true
+        }
+    }
 }
 
 impl Renderer {
@@ -863,15 +1001,7 @@ impl Renderer {
         });
         // (group 2 binding 1 in the shader: the skinned meshes' bones are binding 0 of the same group, in
         // their own layout — the two never share a pipeline, so the bindings do not collide)
-        let spin_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("spin"),
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 1,
-                visibility: wgpu::ShaderStages::VERTEX,
-                ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
-                count: None,
-            }],
-        });
+        let spin_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("spin"), entries: &spin_bind_group_layout_entries() });
         let spin_identity_group = {
             let spin_identity =
                 device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("spin identity"), contents: bytemuck::bytes_of(&Mat4::IDENTITY), usage: wgpu::BufferUsages::UNIFORM });
@@ -1202,6 +1332,8 @@ impl Renderer {
             glow_pipes: None,
             glow: None,
             settings: RenderSettings::default(),
+            toggles: Default::default(),
+            profiler: None,
             scene: None,
             pipes,
             make_pipes: Box::new(make_pipes),
@@ -1216,6 +1348,7 @@ impl Renderer {
             sort_order: Vec::new(),
             sort_indices: Vec::new(),
             strips: Vec::new(),
+            visible: Vec::new(),
             scratch: Default::default(),
             backdrop: Vec::new(),
             negative: None,
@@ -1261,6 +1394,40 @@ impl Renderer {
             }
         }
         self.settings = s;
+    }
+
+    /// Passes to skip for a device bisect run ([`diag::PassToggles`]): default skips nothing.
+    pub fn set_toggles(&mut self, toggles: diag::PassToggles) {
+        self.toggles = toggles;
+    }
+
+    /// Merge a stage's batchable statics into per-material, per-tile batches (round 13, from
+    /// Claude's code reply #3). Only pass meshes for which [`static_batch::batchable`] is true
+    /// — and never a floor-cell mesh (its vertices are moved by whole windows, so a batch's
+    /// bounds would misjudge it). The returned batches own their GPU buffers; the per-mesh
+    /// [`StaticMesh`]es stay for the floor-shadow and glow passes. An error (a bad limit, a
+    /// misaligned mesh) means: draw per-mesh, the stage still loads.
+    pub fn build_batches(
+        &self,
+        inputs: &[batched_statics::BatchInput<'_>],
+        limits: static_batch::BatchLimits,
+        check_hazards: bool,
+    ) -> Result<batched_statics::BatchedStatics, static_batch::BatchError> {
+        batched_statics::BatchedStatics::build(&self.device, inputs, limits, check_hazards)
+    }
+
+    /// Per-phase timings for a device bisect run, reported every `every` frames
+    /// ([`diag::FrameProfiler`]).
+    pub fn set_profiler(&mut self, every: u32) {
+        self.profiler = Some(diag::FrameProfiler::new(every));
+    }
+
+    /// A phase mark for a device bisect run (no-op unless the profiler is on).
+    /// The app marks its own phases ("step", "draw") around the renderer's
+    /// ("prep", "stage", ...), so a report splits the frame into logic work
+    /// and render work; a phase never marked simply does not appear.
+    pub fn mark_phase(&mut self, name: &'static str) {
+        diag::mark(&mut self.profiler, name);
     }
 
     /// The scene's target for the render scale and the anti-aliasing drawn in `format` (None at 1 without: the frame
@@ -1679,6 +1846,7 @@ impl Renderer {
             bounds: bounds(vertices),
             cells: vertices.iter().any(|v| v.cell[3] > 0.5),
             spin: None,
+            batched: false,
         }
     }
 
@@ -1700,6 +1868,7 @@ impl Renderer {
             bounds: bounds(vertices),
             cells: vertices.iter().any(|v| v.cell[3] > 0.5),
             spin: None,
+            batched: false,
         }
     }
 
@@ -1738,6 +1907,19 @@ impl Renderer {
     /// turns its vertices by it.
     fn spin_group<'a>(&'a self, m: &'a StaticMesh) -> &'a wgpu::BindGroup {
         m.spin.as_ref().map(|s| &s.group).unwrap_or(&self.spin_identity_group)
+    }
+
+    /// Bind the identity spin group at index 2. Every pipeline on `static_layout` declares group 2
+    /// (the spin uniform, round 2), and wgpu requires a group at every index the pipeline's layout
+    /// declares — even for a shader that never reads it (`vs_static`, `vs_floor_shadow`, `vs_world`,
+    /// `vs_particle`, `vs_backdrop`): a draw without one fails validation with `MissingBindGroup`
+    /// ("The current set RenderPipeline with 'static' label expects a BindGroup to be set at index
+    /// 2", the device's match-start freeze, round 14). The group stays bound for the pass — a later
+    /// sky draw rebinds it to its own spin group (same layout, compatible) — except after a skinned
+    /// draw, which binds the bones group (a different layout), so rebind it before the floor-shadow
+    /// pass. No visual change: no static shader reads the group.
+    fn bind_spin_identity(&self, pass: &mut wgpu::RenderPass<'_>) {
+        pass.set_bind_group(2, &self.spin_identity_group, &[]);
     }
 
     /// A sorted mesh's triangles far to near under `view_proj` (stable: ties keep their order).
@@ -1807,12 +1989,17 @@ impl Renderer {
         cam: &Camera,
         sky: &[&StaticMesh],
         statics: &[&StaticMesh],
+        // the stage's merged statics, when batching is on (None: every static draws per-mesh)
+        batched: Option<&batched_statics::BatchedStatics>,
         models: &[&SkinnedModel],
         particles: Option<&Particles>,
         lines: &[LineVertex],
         mut overlay: Option<&mut dyn Overlay>,
     ) -> Result<RenderStats> {
         let mut stats = RenderStats::default();
+        // (a device bisect run: the passes to skip, read once; the profiler, inert unless enabled)
+        let tog = self.toggles;
+        diag::mark(&mut self.profiler, "prep");
         // (the transient vertex buffers start over each frame)
         if let Ok(mut scratch) = self.scratch.lock() {
             scratch.1 = 0;
@@ -1844,6 +2031,16 @@ impl Renderer {
                     .chain(sky.iter().enumerate().filter(|(_, m)| m.late && matches!(m.blend, 0 | 4)).map(|(i, _)| (usize::MAX, true, i)))
                     .chain(sky.iter().enumerate().filter(|(_, m)| m.late && matches!(m.blend, 1..=3)).map(|(i, _)| (3, true, i))),
             );
+        }
+        // (the statics the camera can see, once per frame: the main, strips, floor-shadow and glow
+        // passes all test the same bounds through the same floor and view_proj — one off_screen per
+        // static per frame instead of one per pass; `no_cull` marks every static visible, so the
+        // passes all draw it — the culling A/B)
+        if tog.no_cull {
+            self.visible.clear();
+            self.visible.resize(statics.len(), true);
+        } else {
+            statics_visible(statics.iter().map(|m| (&m.bounds, m.cells)), cam.floor, view_proj, &mut self.visible);
         }
         // Tekken Tag's shadows: their darkening, when there are some to draw
         let map_shadow = cam.shadow.filter(|s| s.toward.y > 0.01).and_then(|s| s.alpha);
@@ -1919,6 +2116,7 @@ impl Renderer {
         };
         self.queue.write_buffer(&self.globals, 0, bytemuck::bytes_of(&g));
 
+        diag::mark(&mut self.profiler, "surface");
         let frame = match &self.surface {
             Some(surface) => match surface.get_current_texture() {
                 wgpu::CurrentSurfaceTexture::Success(f) | wgpu::CurrentSurfaceTexture::Suboptimal(f) => Some(f),
@@ -1978,7 +2176,8 @@ impl Renderer {
         // anti-aliased: the passes draw into the samples, resolved into the scene's target
         let msaa = self.scene.as_ref().and_then(|t| t.msaa.as_ref().map(|m| (m.2.clone(), m.3.clone(), t.reload[usize::from(gamma)].clone())));
         // the glow's pipelines and targets, wanted with something added to glow
-        let glows = self.settings.glow
+        let glows = !tog.glow
+            && self.settings.glow
             && (particles.is_some_and(|p| !p.additive.is_empty() || !p.soft_add.is_empty() || !p.flat_add.is_empty() || p.sheets.iter().any(|s| !s.2.is_empty()))
                 || statics.iter().chain(sky).any(|m| m.blend == 1 && !m.flat));
         if glows {
@@ -2032,8 +2231,11 @@ impl Renderer {
                 out
             })
             .unwrap_or_default();
+        // (hoisted out of the closure below, so it captures only `offscreen`: a whole-`self` borrow here would
+        // clash with the profiler marks further down)
+        let overlay_format = self.overlay_format();
         let overlay_view = || -> Result<wgpu::TextureView> {
-            let desc = wgpu::TextureViewDescriptor { format: Some(self.overlay_format()), ..Default::default() };
+            let desc = wgpu::TextureViewDescriptor { format: Some(overlay_format), ..Default::default() };
             Ok(match &frame {
                 Some(f) => f.texture.create_view(&desc),
                 None => self.offscreen.as_ref().context("no render target")?.create_view(&desc),
@@ -2090,7 +2292,10 @@ impl Renderer {
                     view: &view_tex,
                     depth_slice: None,
                     resolve_target: Some(target),
-                    ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+                    // (round 14: the MSAA surface is never read after the resolve — the next
+                    // frame clears it, and the glow add and blit read the resolved target —
+                    // so its contents are discarded, not stored)
+                    ops: pass_ops::load_color_discard(),
                 })],
                 depth_stencil_attachment: None,
                 timestamp_writes: None,
@@ -2100,9 +2305,18 @@ impl Renderer {
         };
         // (a drum drawn first is no model over the floor: a wall, a drum around the camera)
         let sky_depth = cam.sky_depth && !cam.sky_first;
+        // (the frame's visibility, read by every pass below: a shared borrow of one field — the
+        // passes only read it, and the last read is the glow colour pass, so the borrow ends
+        // before `capture_next` is written at the end of the frame)
+        let visible = &self.visible;
+        diag::mark(&mut self.profiler, "stage");
         {
             let mut pass = begin(&mut enc, pass_desc("stage", true));
             pass.set_bind_group(0, &self.globals_group, &[]);
+            // (the identity spin group for the statics: `static_layout` declares group 2 and wgpu
+            // requires it bound before every draw under it — the backdrop and the order loop's
+            // statics never bind one themselves; the sky draws rebind it to their own)
+            self.bind_spin_identity(&mut pass);
             // the 2D pictures behind everything, their 4:3 picture's x brought to the window's
             let squeeze = (4.0 / 3.0) / self.aspect();
             for (texture, vertices) in &self.backdrop {
@@ -2115,9 +2329,13 @@ impl Renderer {
                 stats.draw_calls += 1;
             }
             pass.set_pipeline(&pipes.sky_pipeline);
+            let mut binder = SpinBinder::new();
             for m in sky.iter().filter(|m| m.first) {
                 pass.set_bind_group(1, m.texture.group(smooth), &[]);
-                pass.set_bind_group(2, self.spin_group(m), &[]);
+                let g = self.spin_group(m);
+                if binder.needs(g) {
+                    pass.set_bind_group(2, g, &[]);
+                }
                 pass.set_vertex_buffer(0, m.vbuf.slice(..));
                 pass.set_index_buffer(m.ibuf.slice(..), wgpu::IndexFormat::Uint32);
                 pass.draw_indexed(0..m.count, 0, 0..1);
@@ -2128,6 +2346,7 @@ impl Renderer {
             // stages.json names; a model with depth after the floor, against its depth
             let drum = if sky_depth { &pipes.sky_depth_pipeline } else { &pipes.sky_pipeline };
             let order = if cam.sky_first { [(drum, sky), (&pipes.static_pipeline, statics)] } else { [(&pipes.static_pipeline, statics), (drum, sky)] };
+            let mut binder = SpinBinder::new();
             for (pipeline, meshes) in order {
                 // (the grass's full texels: a sky mesh's cut as the drum's)
                 let full = if std::ptr::eq(pipeline, &pipes.static_pipeline) { &pipes.static_z_pipeline } else { pipeline };
@@ -2137,7 +2356,24 @@ impl Renderer {
                 let is_statics = std::ptr::eq(pipeline, &pipes.static_pipeline);
                 for (blend, pipeline) in [(0, pipeline), (5, pipeline), (4, full)] {
                     pass.set_pipeline(pipeline);
-                    for m in meshes.iter().filter(|m| m.blend == blend && !m.late && !m.first && (!is_statics || m.cells || !off_screen(m.bounds, cam.floor, view_proj))) {
+                    binder.reset();
+                    // (batched statics: one draw per batch, right after the bucket's pipeline is
+                    // set — the batch's shader is the bucket's (opaque for 0, cut-out for 4), its
+                    // texture group is the batch's; the per-mesh loop below skips batched meshes.
+                    // Blend 5 stays per-mesh: its group is the previous draw's, not a texture's.
+                    // `tog.statics` skips the whole stage, batches included)
+                    if is_statics && matches!(blend, 0 | 4) && !tog.statics {
+                        if let Some(bs) = batched {
+                            // (the static layout has group 2 — the spin layout — so the identity
+                            // spin group binds, though `vs_static` never reads it)
+                            let c = bs.draw(&mut pass, blend, view_proj, !tog.no_cull, Some(&self.spin_identity_group), |t| t.group(smooth));
+                            stats.draw_calls += c.drawn;
+                        }
+                    }
+                    for (_, m) in meshes.iter().enumerate().filter(|(i, m)| m.blend == blend && !m.late && !m.first && !m.batched && (!tog.statics || !is_statics) && (!is_statics || visible[*i])) {
+                        // (sky meshes are never culled, so the `visible` index is only ever read for
+                        // a static — the `!is_statics` short-circuit keeps it from touching the bitset
+                        // for a sky index)
                         let group = match (m.blend, &self.previous) {
                             (5, Some(p)) => &p.1,
                             (5, None) => continue,
@@ -2146,7 +2382,10 @@ impl Renderer {
                         pass.set_bind_group(1, group, &[]);
                         // (a sky mesh's turn: its own matrix, or the identity when it never moves)
                         if !is_statics {
-                            pass.set_bind_group(2, self.spin_group(m), &[]);
+                            let g = self.spin_group(m);
+                            if binder.needs(g) {
+                                pass.set_bind_group(2, g, &[]);
+                            }
                         }
                         pass.set_vertex_buffer(0, m.vbuf.slice(..));
                         pass.set_index_buffer(m.ibuf.slice(..), wgpu::IndexFormat::Uint32);
@@ -2160,13 +2399,23 @@ impl Renderer {
         // the stage's added, multiplying and blended strips (Tekken Tag's), over the stage it lights, shades or fades
         // (the grass's blended texels after the floor's strips: the PS2 draws every cell's ground, its overlay and its
         // painted shadow (ALPHA 0x89) before any cell's grass)
-        if !self.strips.is_empty() {
+        diag::mark(&mut self.profiler, "strips");
+        if !tog.strips && !self.strips.is_empty() {
             let mut pass = begin(&mut enc, ("stage strips", wgpu::LoadOp::Load, wgpu::LoadOp::Load));
             pass.set_bind_group(0, &self.globals_group, &[]);
+            // (the identity spin group: the strips' static items draw under `static_layout`, which
+            // declares group 2, and never bind one themselves — the sky items rebind it to theirs)
+            self.bind_spin_identity(&mut pass);
+            // (round 14: the strips repeat pipelines — a stage_blends entry is shared by
+            // every strip of one blend — so the pipeline is set only when it changes.
+            // The groups are still set raw every strip, so the state's group cache is
+            // never consulted; only its pipeline cache is used.)
+            let mut state = crate::draw_state::DrawState::default();
             for &(base, is_sky, i) in self.strips.iter() {
                 let m = if is_sky { &sky[i] } else { &statics[i] };
-                // (a stage strip the camera cannot see is not drawn either: base 0 is the stage's meshes)
-                if base == 0 && !m.cells && off_screen(m.bounds, cam.floor, view_proj) {
+                // (a stage strip the camera cannot see is not drawn either: base 0 is the stage's meshes,
+                // and `visible[i]` is that mesh's bit — base 0 is always a static, so `i` is its index)
+                if base == 0 && !visible[i] {
                     continue;
                 }
                 let opaque = if sky_depth { &pipes.sky_depth_pipeline } else { &pipes.sky_pipeline };
@@ -2178,7 +2427,7 @@ impl Renderer {
                     _ => pipes.stage_blends.get(base + usize::from(m.blend) - 1),
                 };
                 let Some(pipeline) = pipeline else { continue };
-                pass.set_pipeline(pipeline);
+                state.pipeline(&mut pass, pipeline);
                 pass.set_bind_group(1, m.texture.group(smooth), &[]);
                 // (a sky strip's turn: its own matrix, or the identity when it never moves)
                 if is_sky {
@@ -2222,7 +2471,8 @@ impl Renderer {
             }
         };
         let (early, front): (Vec<&SkinnedModel>, Vec<&SkinnedModel>) = models.iter().partition(|m| m.early.load(std::sync::atomic::Ordering::Relaxed));
-        if !early.is_empty() {
+        diag::mark(&mut self.profiler, "characters");
+        if !tog.fighters && !early.is_empty() {
             let mut pass = begin(&mut enc, ("early models", wgpu::LoadOp::Load, wgpu::LoadOp::Load));
             pass.set_bind_group(0, &self.globals_group, &[]);
             draw_skinned(&mut pass, &early, &mut stats);
@@ -2241,7 +2491,8 @@ impl Renderer {
                 pass.draw(0..3, 0..1);
             }
         }
-        if map_shadow.is_some() {
+        diag::mark(&mut self.profiler, "shadow_picture");
+        if !tog.shadow_picture && map_shadow.is_some() {
             let view = self.shadow_map.create_view(&Default::default());
             let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("shadow picture"),
@@ -2272,8 +2523,12 @@ impl Renderer {
         {
             let mut pass = begin(&mut enc, pass_desc("characters", false));
             pass.set_bind_group(0, &self.globals_group, &[]);
+            // (the identity spin group for the blob shadows: `blob_pipeline` is on `static_layout`,
+            // which declares group 2 — rebound before the floor-shadow pass below, after the
+            // skinned draws bind the bones group there)
+            self.bind_spin_identity(&mut pass);
             // the shadows first, on the floor under the fighters (Tekken Tag's after them, below)
-            if map_shadow.is_none() && cam.shadow.is_some_and(|s| s.toward.y > 0.01) {
+            if !tog.fighters && map_shadow.is_none() && cam.shadow.is_some_and(|s| s.toward.y > 0.01) {
                 pass.set_pipeline(&pipes.shadow_pipeline);
                 for m in models {
                     let Some((vbuf, ibuf, count)) = &m.shadow else { continue };
@@ -2292,15 +2547,39 @@ impl Renderer {
                 pass.draw(0..*n, 0..1);
                 stats.draw_calls += 1;
             }
-            draw_skinned(&mut pass, &front, &mut stats);
+            if !tog.fighters {
+                draw_skinned(&mut pass, &front, &mut stats);
+            }
             // Tekken Tag's: the floor darkened under the shadow picture, after the fighters: its depth, a hair nearer
             // than the floor's, would hide their feet where they meet it
-            if map_shadow.is_some() {
+            if !tog.floor_shadow && map_shadow.is_some() {
                 pass.set_pipeline(&pipes.floor_shadow_pipeline);
+                // (the identity spin group again: the skinned draws above bound the bones group at
+                // index 2, a different layout — the floor-shadow pipeline expects the spin layout
+                // there, so a stale bones group would fail as incompatible instead of missing)
+                self.bind_spin_identity(&mut pass);
                 pass.set_bind_group(1, &self.shadow_map_group, &[]);
+                // (round 14: the batched statics replace their per-mesh floor-shadow draws
+                // too — the loop's keep test is exactly `!off_shadow_picture(...) &&
+                // visible[i]`, a pure cull on the mesh bounds (verified: the body uses
+                // nothing else of the mesh), so the same test on the batch bounds is a
+                // superset. No texture group here: group 1 is the shadow map, and the
+                // identity spin group bound above stays (draw_with does not touch group 2).
+                // The loop draws every blend, so both batchable blends (0 and 4) are covered.
+                // It does not honour tog.statics — pre-existing; the batched draw mirrors it.)
+                if let Some(bs) = batched {
+                    stats.draw_calls += bs
+                        .draw_with(
+                            &mut pass,
+                            |b| b == 0 || b == 4,
+                            |b| !off_shadow_picture(b.bounds, cam.floor, g.shadow, g.shadow_map) && (tog.no_cull || !off_screen(b.bounds, Mat4::IDENTITY, view_proj)),
+                            None,
+                        )
+                        .drawn;
+                }
                 // (a mesh wholly off the picture would only be multiplied by 1: #418, 5616 meshes on stage 0;
-                // and one the camera cannot see darkens nothing on screen)
-                for m in statics.iter().filter(|m| !off_shadow_picture(m.bounds, cam.floor, g.shadow, g.shadow_map) && (m.cells || !off_screen(m.bounds, cam.floor, view_proj))) {
+                // and one the camera cannot see darkens nothing on screen — its `visible` bit)
+                for (_, m) in statics.iter().enumerate().filter(|(i, m)| !m.batched && !off_shadow_picture(m.bounds, cam.floor, g.shadow, g.shadow_map) && visible[*i]) {
                     pass.set_vertex_buffer(0, m.vbuf.slice(..));
                     pass.set_index_buffer(m.ibuf.slice(..), wgpu::IndexFormat::Uint32);
                     pass.draw_indexed(0..m.count, 0, 0..1);
@@ -2347,28 +2626,45 @@ impl Renderer {
         resolve(&mut enc);
         // the glow: the added lights drawn again into its picture at half size (behind the stage and the fighters,
         // drawn first), blurred, added to the scene
+        diag::mark(&mut self.profiler, "glow");
         if let (true, Some(gp), Some(gl)) = (glows, self.glow_pipes.as_ref(), self.glow.as_ref()) {
-            let target = |enc: &mut wgpu::CommandEncoder, label, view: &wgpu::TextureView, depth: Option<wgpu::LoadOp<f32>>, colour: wgpu::LoadOp<wgpu::Color>| {
+            // (round 14: the glow passes share one `target` closure, but their attachments
+            // have different lifetimes — the depth pass's colour is cleared again before
+            // anything reads it, and the colour pass's depth is never read after it — so
+            // the caller passes full ops, and the provably-dead stores are Discard)
+            let target = |enc: &mut wgpu::CommandEncoder, label, view: &wgpu::TextureView, depth: Option<wgpu::Operations<f32>>, colour: wgpu::Operations<wgpu::Color>| {
                 enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some(label),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment { view, depth_slice: None, resolve_target: None, ops: wgpu::Operations { load: colour, store: wgpu::StoreOp::Store } })],
-                    depth_stencil_attachment: depth.map(|load| wgpu::RenderPassDepthStencilAttachment {
-                        view: &gl.depth,
-                        depth_ops: Some(wgpu::Operations { load, store: wgpu::StoreOp::Store }),
-                        stencil_ops: None,
-                    }),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment { view, depth_slice: None, resolve_target: None, ops: colour })],
+                    depth_stencil_attachment: depth.map(|ops| wgpu::RenderPassDepthStencilAttachment { view: &gl.depth, depth_ops: Some(ops), stencil_ops: None }),
                     timestamp_writes: None,
                     occlusion_query_set: None,
                     multiview_mask: None,
                 })
                 .forget_lifetime()
             };
-            let black = wgpu::LoadOp::Clear(wgpu::Color::BLACK);
             {
-                let mut pass = target(&mut enc, "glow depth", &gl.views[0], Some(wgpu::LoadOp::Clear(1.0)), black);
+                // (the depth pass's colour is discarded: the colour pass clears the same
+                // view first, so nothing ever reads it. Its depth is stored: the colour
+                // pass Loads it for the glow fragments' depth test.)
+                let mut pass = target(&mut enc, "glow depth", &gl.views[0], Some(pass_ops::clear_depth_store()), pass_ops::clear_color_discard(wgpu::Color::BLACK));
                 pass.set_bind_group(0, &self.globals_group, &[]);
+                // (the identity spin group: the depth pass's statics draw under `gp.static_pipeline`,
+                // on `static_layout`, and never bind group 2 themselves — the skinned loop after
+                // them binds the bones group)
+                self.bind_spin_identity(&mut pass);
                 pass.set_pipeline(&gp.static_pipeline);
-                for m in statics.iter().filter(|m| matches!(m.blend, 0 | 4) && (m.cells || !off_screen(m.bounds, cam.floor, view_proj))) {
+                // (a mesh the camera cannot see writes depth no on-screen glow fragment tests
+                // against: its triangles cover no on-screen pixel, and the blur after the colour
+                // pass does no depth test — so the depth pass culls like the main pass, floor-cell
+                // meshes exempt as there, whose vertices the shader moves by whole windows)
+                // (round 14: the batched statics replace their per-mesh glow-depth draws too —
+                // the same `visible` keep test, on the batch bounds. The identity spin group
+                // bound above stays: draw_with does not touch group 2.)
+                if let Some(bs) = batched {
+                    bs.draw_with(&mut pass, |b| b == 0 || b == 4, |b| tog.no_cull || !off_screen(b.bounds, Mat4::IDENTITY, view_proj), Some(&|t: &Texture| t.group(smooth)));
+                }
+                for (_, m) in statics.iter().enumerate().filter(|(i, m)| !m.batched && matches!(m.blend, 0 | 4) && visible[*i]) {
                     pass.set_bind_group(1, m.texture.group(smooth), &[]);
                     pass.set_vertex_buffer(0, m.vbuf.slice(..));
                     pass.set_index_buffer(m.ibuf.slice(..), wgpu::IndexFormat::Uint32);
@@ -2384,16 +2680,30 @@ impl Renderer {
                 }
             }
             {
-                let mut pass = target(&mut enc, "glow", &gl.views[0], Some(wgpu::LoadOp::Load), black);
+                // (the colour pass's depth is discarded: the blur and the add have no depth
+                // attachment, so nothing reads it after this pass. Its colour is stored:
+                // the blur reads it.)
+                let mut pass = target(&mut enc, "glow", &gl.views[0], Some(pass_ops::load_depth_discard()), pass_ops::clear_color_store(wgpu::Color::BLACK));
                 pass.set_bind_group(0, &self.globals_group, &[]);
-                for (base, m) in statics
-                    .iter()
-                    .map(|m| (0, *m))
-                    .chain(sky.iter().map(|m| (3, *m)))
-                    .filter(|(base, m)| m.blend == 1 && !m.flat && (*base != 0 || m.cells || !off_screen(m.bounds, cam.floor, view_proj)))
+                // (the identity spin group: the colour pass's statics draw under `gp.stage_blends`
+                // on `static_layout` and never bind group 2 themselves — the sky items rebind it
+                // to theirs, and the particles after them inherit a spin-layout group either way)
+                self.bind_spin_identity(&mut pass);
+                // (round 14: the colour pass draws every blend-1 static first (base 0), then
+                // every blend-1 sky mesh (base 3) — two pipelines, stage_blends[0] and
+                // stage_blends[3] — so all but two set_pipeline calls are repeats. The groups
+                // are still set raw every mesh, so only the pipeline cache is used.)
+                let mut state = crate::draw_state::DrawState::default();
+                for (base, m) in
+                    statics.iter().enumerate().filter(|(i, m)| m.blend == 1 && !m.flat && visible[*i]).map(|(_, m)| (0, *m)).chain(sky.iter().filter(|m| m.blend == 1 && !m.flat).map(|m| (3, *m)))
                 {
+                    // (a blend-1 mesh the camera cannot see draws no fragment for the blur to
+                    // spread — vs_static moves no vertex past its bounds — so the colour pass
+                    // culls its statics like the main pass, by the same `visible` bit; sky meshes
+                    // stay exempt, as there, since vs_sky turns them about a pivot past their
+                    // static bounds)
                     let Some(pipeline) = gp.stage_blends.get(base) else { continue };
-                    pass.set_pipeline(pipeline);
+                    state.pipeline(&mut pass, pipeline);
                     pass.set_bind_group(1, m.texture.group(smooth), &[]);
                     // (a sky strip's turn in the glow, as in the stage strips)
                     if base == 3 {
@@ -2425,12 +2735,12 @@ impl Renderer {
                 }
             }
             for (k, pipeline) in self.glow_blur.iter().enumerate() {
-                let mut pass = target(&mut enc, "glow blur", &gl.views[1 - k], None, black);
+                let mut pass = target(&mut enc, "glow blur", &gl.views[1 - k], None, pass_ops::clear_color_store(wgpu::Color::BLACK));
                 pass.set_pipeline(pipeline);
                 pass.set_bind_group(0, &gl.groups[k], &[]);
                 pass.draw(0..3, 0..1);
             }
-            let mut pass = target(&mut enc, "glow add", resolved.as_ref().unwrap_or(&view_tex), None, wgpu::LoadOp::Load);
+            let mut pass = target(&mut enc, "glow add", resolved.as_ref().unwrap_or(&view_tex), None, pass_ops::load_color_store());
             pass.set_pipeline(&self.glow_add[usize::from(gamma)]);
             pass.set_bind_group(0, &gl.groups[0], &[]);
             pass.draw(0..3, 0..1);
@@ -2443,6 +2753,7 @@ impl Renderer {
             );
         }
         // the scene to the window
+        diag::mark(&mut self.profiler, "blit");
         if let (Some(t), Some(_)) = (self.scene.as_ref(), &scene) {
             let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("blit"),
@@ -2473,10 +2784,15 @@ impl Renderer {
             _ => None,
         };
         self.capture_next = false;
+        diag::mark(&mut self.profiler, "submit");
         self.queue.submit([enc.finish()]);
         // (shown before the readback: a failed capture does not drop the frame)
         if let Some(f) = frame {
             self.queue.present(f);
+        }
+        // (a device bisect run: the per-phase timings, every 60 frames by default)
+        if let Some(report) = diag::end_frame(&mut self.profiler) {
+            log::info!("frame profile:\n{report}");
         }
         if let Some((buf, padded)) = readback {
             self.captured = Some(self.read_back(&buf, padded));
@@ -2606,6 +2922,16 @@ fn make_depth(device: &wgpu::Device, config: &wgpu::SurfaceConfiguration) -> wgp
         .create_view(&Default::default())
 }
 
+pub mod batched_statics;
+pub mod diag;
+pub mod draw_state;
+pub mod pass_ops;
+pub mod static_batch;
+pub mod vertex_stats;
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod test_gpu;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2646,6 +2972,106 @@ mod tests {
         assert!(!super::off_screen([Vec3::new(-11.0, 0.0, -1.0), Vec3::new(-9.0, 2.0, 1.0)], floor, view_proj), "shifted into the picture");
     }
 
+    /// The cull's cases in a fixed camera (round 11, from Claude's code reply, adapted: the z
+    /// tests are kept, so far geometry is culled, and there is no Culler or shadow_reach here).
+    /// The repo's own right-handed helpers, as `Camera::projection`/`view` use them: DirectX clip
+    /// space (z in 0..w), eye 5 behind the origin, looking at it.
+    fn cull_cam() -> Mat4 {
+        glam::camera::rh::proj::directx::perspective(60f32.to_radians(), 1.0, 0.1, 100.0) * glam::camera::rh::view::look_at_mat4(Vec3::new(0.0, 0.0, -5.0), Vec3::ZERO, Vec3::Y)
+    }
+    fn cull_boxed(c: Vec3, h: f32) -> [Vec3; 2] {
+        [c - Vec3::splat(h), c + Vec3::splat(h)]
+    }
+    fn cull_off(c: Vec3, h: f32) -> bool {
+        super::off_screen(cull_boxed(c, h), Mat4::IDENTITY, cull_cam())
+    }
+
+    #[test]
+    fn visible_boxes_are_kept() {
+        assert!(!cull_off(Vec3::ZERO, 1.0));
+        assert!(!cull_off(Vec3::new(-3.0, 0.0, 0.0), 1.0)); // straddles the left edge
+        assert!(!cull_off(Vec3::new(3.0, 0.0, 0.0), 1.0));
+        assert!(!cull_off(Vec3::new(0.0, 3.0, 0.0), 1.0));
+        assert!(!cull_off(Vec3::new(0.0, -3.0, 0.0), 1.0));
+    }
+
+    #[test]
+    fn boxes_past_one_edge_are_culled() {
+        assert!(cull_off(Vec3::new(-50.0, 0.0, 0.0), 1.0));
+        assert!(cull_off(Vec3::new(50.0, 0.0, 0.0), 1.0));
+        assert!(cull_off(Vec3::new(0.0, 50.0, 0.0), 1.0));
+        assert!(cull_off(Vec3::new(0.0, -50.0, 0.0), 1.0));
+    }
+
+    #[test]
+    fn behind_camera_is_culled_straddling_is_kept() {
+        assert!(cull_off(Vec3::new(0.0, 0.0, -20.0), 1.0));
+        assert!(!cull_off(Vec3::new(0.0, 0.0, -5.0), 1.0)); // the camera plane cuts it
+        assert!(!cull_off(Vec3::ZERO, 1000.0)); // swallows the camera
+    }
+
+    #[test]
+    fn bad_numbers_are_kept() {
+        assert!(!super::off_screen([Vec3::NAN; 2], Mat4::IDENTITY, cull_cam()));
+        assert!(!super::off_screen([Vec3::splat(f32::NEG_INFINITY), Vec3::splat(f32::INFINITY)], Mat4::IDENTITY, cull_cam()));
+        assert!(!super::off_screen(cull_boxed(Vec3::ZERO, 1.0), Mat4::IDENTITY, Mat4::from_cols_array(&[f32::NAN; 16])));
+    }
+
+    #[test]
+    fn guard_widens_the_picture() {
+        let b = cull_boxed(Vec3::new(-50.0, 0.0, 0.0), 1.0);
+        assert!(super::off_screen_guarded(b, Mat4::IDENTITY, cull_cam(), 1.001));
+        assert!(!super::off_screen_guarded(b, Mat4::IDENTITY, cull_cam(), 30.0));
+    }
+
+    #[test]
+    fn the_visible_bit_matches_the_predicate() {
+        // (round 13: the bit is computed once per frame instead of once per pass, so a flipped
+        // polarity here would draw nothing or everything — the expectations are hand-computed
+        // from the cull tests above, not from the expression itself)
+        let cases: [([Vec3; 2], bool); 5] = [
+            (cull_boxed(Vec3::ZERO, 1.0), false),                 // on screen
+            (cull_boxed(Vec3::new(50.0, 0.0, 0.0), 1.0), false),  // wholly past the right edge
+            (cull_boxed(Vec3::new(50.0, 0.0, 0.0), 1.0), true),   // a floor-cell mesh, off screen
+            ([Vec3::NAN; 2], false),                              // bad numbers are kept
+            (cull_boxed(Vec3::new(0.0, 0.0, -20.0), 1.0), false), // behind the camera
+        ];
+        let mut out = vec![false; 99]; // a longer buffer is truncated, not kept
+        super::statics_visible(cases.iter().map(|(b, c)| (b, *c)), Mat4::IDENTITY, cull_cam(), &mut out);
+        assert_eq!(out, vec![true, false, true, true, false]);
+    }
+
+    #[test]
+    fn far_geometry_is_culled() {
+        // (the z tests are kept — round 10 refuted the sky-dome risk — so geometry past the
+        // far plane is culled, not kept as Claude's no-z version had it)
+        assert!(cull_off(Vec3::new(0.0, 0.0, 500.0), 1.0));
+    }
+
+    #[test]
+    fn geometry_before_the_near_plane_is_culled() {
+        // (the camera sits at z = -5, the near plane at z = -4.9: a box wholly nearer than that
+        // is past the near plane)
+        assert!(cull_off(Vec3::new(0.0, 0.0, -4.95), 0.01));
+    }
+
+    #[test]
+    fn the_z_guard_keeps_a_box_on_the_near_plane() {
+        // (identity view_proj: w = 1, so clip z is the world's z and the near guard's margin is
+        // 0.001 — round 12: the near test was unguarded before, so a mesh a float error from the
+        // plane was culled. The far test stays strict: a box wholly just past the far plane is
+        // culled even though it sits inside a 0.1% guard — a relative far guard would swallow the
+        // far cull entirely, since the whole region past the far plane is at most near/(far-near)
+        // past w.)
+        let at = |lo: [f32; 3], hi: [f32; 3]| super::off_screen([Vec3::from(lo), Vec3::from(hi)], Mat4::IDENTITY, Mat4::IDENTITY);
+        assert!(!at([-0.5, -0.5, 0.0], [0.5, 0.5, 0.5]), "near face exactly on z = 0");
+        assert!(!at([-0.5, -0.5, -0.0005], [0.5, 0.5, -0.0001]), "wholly before the near plane but inside the margin: kept");
+        assert!(at([-0.5, -0.5, -0.01], [0.5, 0.5, -0.005]), "wholly before the plane, past the margin");
+        assert!(!at([-0.5, -0.5, 0.5], [0.5, 0.5, 1.0005]), "far face 0.05% past the plane, straddling: kept");
+        assert!(at([-0.5, -0.5, 1.0001], [0.5, 0.5, 1.0005]), "wholly past the far plane, inside a 0.1% guard: culled (the far test is strict)");
+        assert!(at([-0.5, -0.5, 1.002], [0.5, 0.5, 1.5]), "wholly past the far plane, past the margin");
+    }
+
     #[test]
     fn a_floors_added_light_is_level() {
         let v = |pos: [f32; 3]| StaticVertex { pos, uv: [0.0; 2], color: [1.0; 4], cell: [0.0; 4], normal: [0.0; 4] };
@@ -2680,6 +3106,67 @@ mod tests {
             "spin is a mat4x4<f32>"
         );
         assert!(module.entry_points.iter().any(|e| e.name == "vs_sky"), "vs_sky exists");
+        // The bones channel (round 11): group 2 binding 0 must be an array of 161 mat4x4<f32>
+        // uniforms — the count is the skinned meshes' bone count, and a mismatch with the Rust
+        // side would only fail on a device.
+        let bones = module.global_variables.iter().find_map(|(_, v)| v.binding.as_ref().filter(|b| b.group == 2 && b.binding == 0).map(|_| v.ty));
+        let bones = bones.expect("group 2 binding 0 (bones) exists");
+        let naga::TypeInner::Array { base, size, stride: _ } = &module.types[bones].inner else { panic!("bones is an array") };
+        assert!(matches!(size, naga::ArraySize::Constant(c) if c.get() == 161), "bones has 161 entries");
+        assert!(
+            matches!(
+                &module.types[*base].inner,
+                naga::TypeInner::Matrix { columns: naga::VectorSize::Quad, rows: naga::VectorSize::Quad, scalar: naga::Scalar { kind: naga::ScalarKind::Float, width: 4 } }
+            ),
+            "bones are mat4x4<f32>"
+        );
+        // The full binding table (round 11): every global with a binding, so any shader edit
+        // that adds, removes or moves a binding fails here until the table — and the Rust
+        // layout — is updated with it.
+        let mut table: Vec<(u32, u32, &str)> = module
+            .global_variables
+            .iter()
+            .filter_map(|(_, v)| {
+                let b = v.binding.as_ref()?;
+                let kind = match &module.types[v.ty].inner {
+                    naga::TypeInner::Struct { .. } => "uniform struct",
+                    naga::TypeInner::Image { .. } => "texture",
+                    naga::TypeInner::Sampler { .. } => "sampler",
+                    naga::TypeInner::Array { .. } => "uniform array",
+                    naga::TypeInner::Matrix { .. } => "uniform matrix",
+                    _ => "other",
+                };
+                Some((b.group, b.binding, kind))
+            })
+            .collect();
+        table.sort();
+        assert_eq!(table, vec![(0, 0, "uniform struct"), (1, 0, "texture"), (1, 1, "sampler"), (2, 0, "uniform array"), (2, 1, "uniform matrix")], "the shader's binding table");
+        // The Rust side's group-2 spin layout (round 11): the same entries the renderer builds,
+        // so a layout edit without a shader edit — or the reverse — fails here.
+        let entries = spin_bind_group_layout_entries();
+        assert_eq!(entries.len(), 1, "one spin entry");
+        assert_eq!(entries[0].binding, 1, "spin is binding 1");
+        assert_eq!(entries[0].visibility, wgpu::ShaderStages::VERTEX, "spin is vertex-visible");
+        assert!(matches!(entries[0].ty, wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None }), "spin is a uniform buffer");
+        assert!(entries[0].count.is_none(), "spin has no count");
+    }
+
+    /// vs_sky turns the normal by the spin, as it turns the position: only the spun normal may
+    /// reach env_uv. (Round 11: Claude's token-count version of this test was wrong for this
+    /// body — `fog_of(normal, ...)` also reads the raw normal, legitimately, because only its
+    /// w component is used and rotation leaves w alone — so this asserts the shape instead of
+    /// counting the token.)
+    #[test]
+    fn vs_sky_uses_only_the_spun_normal() {
+        let src = include_str!("shader.wgsl");
+        let start = src.find("fn vs_sky").expect("vs_sky exists");
+        let body_start = start + src[start..].find('{').expect("vs_sky has a body");
+        let rest = &src[body_start..];
+        let end = ["\nfn ", "\n@vertex", "\n@fragment"].iter().filter_map(|m| rest.find(m)).min().unwrap_or(rest.len());
+        let body = &rest[..end];
+        assert!(body.contains("spin3 * normal.xyz"), "the normal is turned by the spin");
+        assert!(!body.contains("env_uv(uv, normal,"), "no raw normal reaches env_uv");
+        assert!(body.contains("fog_of(normal,"), "fog_of still reads the raw normal's w");
     }
 
     /// A roll turns the picture anticlockwise: what is to the right of the target goes up.

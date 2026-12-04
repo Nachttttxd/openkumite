@@ -3222,10 +3222,23 @@ type Body = (usize, Arc<kumite_assets::Character>, [usize; 2], f32, Option<f32>,
 pub struct Posers {
     pub shown: Vec<Poser>,
     loaded: Vec<Body>,
+    /// The movesets index, read once per select visit: `load` used to re-read +
+    /// re-parse `gamedata/movesets/index.json` for every character (its motion
+    /// scale and hands file). `None` = not read yet; `Some(None)` = read and
+    /// missing/unparsable (an older pack's: the defaults apply).
+    moveset_index: Option<Option<Arc<kumite_sim::data::MovesetIndex>>>,
 }
 
 /// The cells (metres) a body's room is counted in.
 const ROOM_CELL: f32 = 0.1;
+
+/// The most a room may grow by dilation, in cells (round 11: a clip travelling further falls
+/// back to the per-frame room instead of growing past this).
+const ROOM_GROW_CAP: i32 = 32;
+
+/// The quarter metre of slack in cells, for a limb turning about a joint that stays put; the
+/// per-frame fallback dilates by this after skinning every frame.
+const ROOM_SLACK_CELLS: i32 = (0.25 / ROOM_CELL) as i32 + 1;
 
 impl Posers {
     /// One frame of the select `s`: who stands where (a new one, or one just picked, from its first frame), then a frame
@@ -3293,6 +3306,12 @@ impl Posers {
         }
     }
 
+    /// The movesets index, read once and shared: the first `load` reads +
+    /// parses it, later ones reuse the same `Arc` (or the same miss).
+    fn moveset_index(&mut self, assets: &kumite_assets::Assets) -> Option<Arc<kumite_sim::data::MovesetIndex>> {
+        self.moveset_index.get_or_insert_with(|| kumite_sim::data::load::<kumite_sim::data::MovesetIndex>(&assets.root.join("gamedata/movesets/index.json")).ok().map(Arc::new)).clone()
+    }
+
     /// Model `record` (character `id`) with its select clips (`select.models.motions[id]`), lift and room, loaded once.
     fn load(&mut self, assets: &kumite_assets::Assets, d: &Data, record: usize, id: usize) -> anyhow::Result<Body> {
         if let Some(l) = self.loaded.iter().find(|l| l.0 == record) {
@@ -3324,8 +3343,7 @@ impl Posers {
         // (the body's height on the select by character, 0x437DE8)
         let height = d.raw["select"]["models"]["heights"][id].as_f64().map(|h| h as f32);
         // (its model's motion scale, player +0x500, and the select's scale by character, 0x437DA0; an older pack's: 1)
-        let index = kumite_sim::data::load::<kumite_sim::data::MovesetIndex>(&assets.root.join("gamedata/movesets/index.json")).ok();
-        let entry = index.and_then(|i| i.models.into_iter().find(|m| m.model_record == record));
+        let entry = self.moveset_index(assets).and_then(|i| i.models.iter().find(|m| m.model_record == record).cloned());
         let motion = entry.as_ref().and_then(|e| e.motion_scale).unwrap_or(4096);
         let size = [motion as f32 / 4096.0, d.raw["select"]["models"]["scales"][id].as_f64().map_or(1.0, |s| s as f32 / 4096.0)];
         let room = Arc::new(room(&ch, clips, size));
@@ -3401,39 +3419,64 @@ fn room(ch: &kumite_assets::Character, clips: [usize; 2], scale: [f32; 2]) -> Ve
     let size = glam::IVec3::new(128, 64, 128);
     let low = glam::Vec3::new(-64.0, -16.0, -64.0);
     let at = |i: usize| glam::IVec3::new(i as i32 % size.x, i as i32 / size.x % size.y, i as i32 / (size.x * size.y));
-    let mut cells = vec![false; (size.x * size.y * size.z) as usize];
     let mark = |cells: &mut [bool], p: glam::Vec3| {
         let k = ((p / ROOM_CELL).floor() - low).as_ivec3().clamp(glam::IVec3::ZERO, size - 1);
         if let Some(cell) = cells.get_mut(((k.z * size.y + k.y) * size.x + k.x) as usize) {
             *cell = true;
         }
     };
-    // (how far a joint's origin travels from the first frame, over both clips: the room's growth, plus a quarter
-    // metre for a limb turning about a joint that stays put)
-    let mut travel = 0.0f32;
+    // (one frame's skinned mesh — its vertices and its triangles' middles — marked in the room)
+    let skin_frame = |clip: usize, frame: usize, cells: &mut [bool]| {
+        let pose = select_pose(ch, clip, frame, scale);
+        let skin = ch.skin_matrices(&pose, glam::Mat4::IDENTITY);
+        let skinned: Vec<glam::Vec3> = ch.vertices.iter().map(|v| (0..4).filter_map(|k| Some(skin.get(v.joints[k] as usize)?.transform_point3(v.pos.into()) * v.weights[k])).sum()).collect();
+        let middles = ch.indices.as_chunks::<3>().0.iter().filter_map(|&[a, b, c]| Some((*skinned.get(a as usize)? + *skinned.get(b as usize)? + *skinned.get(c as usize)?) / 3.0));
+        for p in skinned.iter().copied().chain(middles).filter(|p| p.is_finite()) {
+            mark(cells, p);
+        }
+    };
+    // (a fresh cell set per clip, dilated by that clip's own travel and OR-ed into the union:
+    // growing the union by the largest travel would dilate the first clip's already-dilated
+    // cells again and bloat the room)
+    let mut union = vec![false; (size.x * size.y * size.z) as usize];
     for c in clips {
         let frames = ch.clips.get(c).map_or(0, |c| c.frames);
         if frames == 0 {
             continue;
         }
+        let mut cells = vec![false; (size.x * size.y * size.z) as usize];
         let first = select_pose(ch, c, 0, scale);
-        let skin = ch.skin_matrices(&first, glam::Mat4::IDENTITY);
-        let skinned: Vec<glam::Vec3> = ch.vertices.iter().map(|v| (0..4).filter_map(|k| Some(skin.get(v.joints[k] as usize)?.transform_point3(v.pos.into()) * v.weights[k])).sum()).collect();
-        let middles = ch.indices.as_chunks::<3>().0.iter().filter_map(|&[a, b, c]| Some((*skinned.get(a as usize)? + *skinned.get(b as usize)? + *skinned.get(c as usize)?) / 3.0));
-        for p in skinned.iter().copied().chain(middles).filter(|p| p.is_finite()) {
-            mark(&mut cells, p);
-        }
+        skin_frame(c, 0, &mut cells);
+        // (how far a joint's origin travels from the first frame over this clip: the room's
+        // growth, plus a quarter metre for a limb turning about a joint that stays put)
+        let mut travel = 0.0f32;
         for f in 1..frames {
             let pose = select_pose(ch, c, f, scale);
             for (a, b) in first.iter().zip(pose.iter()) {
                 travel = travel.max((a.w_axis.truncate() - b.w_axis.truncate()).length());
             }
         }
+        let want = (travel + 0.25) / ROOM_CELL;
+        // (the <= also catches a NaN travel: it fails the test and falls back, instead of
+        // growing by nothing)
+        if want <= ROOM_GROW_CAP as f32 {
+            // (the room grown by the travel plus a limb's turn, one axis at a time — see `dilate`)
+            dilate(&mut cells, size, (want.ceil() as i32).clamp(0, ROOM_GROW_CAP));
+        } else {
+            // (a clip whose joints travel further than the room's growth can cover: fall back to the
+            // old per-frame room — skin every vertex of every frame — so the room is never too small;
+            // the 1-2 s hitch returns for this character only, on the select screen only)
+            log::warn!("room: clip {c} travels {travel:.2} m, over the {ROOM_GROW_CAP}-cell growth — falling back to the per-frame room");
+            for f in 1..frames {
+                skin_frame(c, f, &mut cells);
+            }
+            dilate(&mut cells, size, ROOM_SLACK_CELLS);
+        }
+        for (u, cell) in union.iter_mut().zip(cells.iter()) {
+            *u |= *cell;
+        }
     }
-    // (the room grown by the travel plus a limb's turn, one axis at a time — see `dilate`)
-    let grow = (((travel + 0.25) / ROOM_CELL).ceil() as i32).clamp(0, 32);
-    dilate(&mut cells, size, grow);
-    cells.iter().enumerate().filter(|c| *c.1).map(|(i, _)| (at(i).as_vec3() + low + 0.5) * ROOM_CELL).collect()
+    union.iter().enumerate().filter(|c| *c.1).map(|(i, _)| (at(i).as_vec3() + low + 0.5) * ROOM_CELL).collect()
 }
 
 /// A room's cells grown by `grow` cells a way, one axis at a time: every marked cell covers the box of
@@ -6960,7 +7003,7 @@ mod tests {
                     }
                 })
                 .collect();
-            let mut p = Posers { shown, loaded: vec![] };
+            let mut p = Posers { shown, loaded: vec![], moveset_index: None };
             p.keep_apart(&d, mode);
             let at: Vec<Vec<glam::Vec3>> = p.shown.iter().map(|m| m.room.iter().map(|&c| m.shift + place(&d, mode, m.slot, m.lift, m.height).transform_point3(c)).collect()).collect();
             for i in 0..at.len() {
@@ -7025,5 +7068,91 @@ mod tests {
         still[at(2, 1, 1)] = true;
         dilate(&mut still, size, 0);
         assert_eq!(still.iter().filter(|c| **c).count(), 1);
+    }
+
+    /// One marked cell, grown by two: the full 5 x 5 x 5 box about it — the one-axis-at-a-time
+    /// passes each read the previous pass's output, so the growth is the box, not a cross.
+    #[test]
+    fn the_rooms_growth_makes_the_whole_box() {
+        let size = glam::IVec3::new(5, 5, 5);
+        let mut cells = vec![false; 125];
+        cells[62] = true; // the middle cell (2, 2, 2)
+        dilate(&mut cells, size, 2);
+        assert!(cells.iter().all(|c| *c), "all 125 cells");
+    }
+
+    /// The growth is the full box about each marked cell, clamped to the block: compare against
+    /// a brute-force box on random blocks (round 11, from Claude's code reply, adapted to the
+    /// real types — `&mut [bool]` and `glam::IVec3`).
+    #[test]
+    fn dilate_matches_a_brute_force_box_on_random_blocks() {
+        let n = 8i32;
+        let size = glam::IVec3::new(n, n, n);
+        let idx = |x: i32, y: i32, z: i32| ((z * size.y + y) * size.x + x) as usize;
+        let brute = |cells: &[bool], g: i32| -> Vec<bool> {
+            let mut out = vec![false; cells.len()];
+            for z in 0..n {
+                for y in 0..n {
+                    for x in 0..n {
+                        if !cells[idx(x, y, z)] {
+                            continue;
+                        }
+                        for dz in (z - g).max(0)..=(z + g).min(n - 1) {
+                            for dy in (y - g).max(0)..=(y + g).min(n - 1) {
+                                for dx in (x - g).max(0)..=(x + g).min(n - 1) {
+                                    out[idx(dx, dy, dz)] = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            out
+        };
+        let mut s = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = move || {
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (s >> 33) as u32
+        };
+        for g in 0..=3i32 {
+            for _ in 0..8 {
+                let cells0: Vec<bool> = (0..(n * n * n) as usize).map(|_| next() % 23 == 0).collect();
+                let want = brute(&cells0, g);
+                let mut got = cells0.clone();
+                dilate(&mut got, size, g);
+                assert_eq!(got, want, "grow {g}");
+            }
+        }
+    }
+
+    /// The movesets index is read + parsed once per select visit, not once per
+    /// character: two calls share the same `Arc`, and a missing index is the
+    /// same cached miss (an older pack's: the defaults apply, without a
+    /// re-read on every new character).
+    #[test]
+    fn the_moveset_index_is_read_once_per_select_visit() {
+        let dir = std::env::temp_dir().join(format!("openkumite-moveset-index-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("gamedata/movesets")).unwrap();
+        std::fs::write(dir.join("manifest.json"), r#"{"format": 8}"#).unwrap();
+        std::fs::write(dir.join("gamedata/movesets/index.json"), r#"{"models": [{"model_record": 7, "glb": "m.glb", "moveset_file": "s.json", "moveset_id": 1, "motion_scale": 2048}]}"#).unwrap();
+        let assets = kumite_assets::Assets::new(&dir).unwrap();
+        let mut posers = Posers::default();
+        let first = posers.moveset_index(&assets).unwrap();
+        let second = posers.moveset_index(&assets).unwrap();
+        assert!(std::sync::Arc::ptr_eq(&first, &second), "one parse, shared");
+        assert_eq!(first.models.iter().find(|m| m.model_record == 7).and_then(|m| m.motion_scale), Some(2048));
+        let _ = std::fs::remove_dir_all(&dir);
+        // (a missing index: the miss itself is cached, not re-read)
+        let bare = std::env::temp_dir().join(format!("openkumite-moveset-index-bare-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&bare);
+        std::fs::create_dir_all(&bare).unwrap();
+        std::fs::write(bare.join("manifest.json"), r#"{"format": 8}"#).unwrap();
+        let bare_assets = kumite_assets::Assets::new(&bare).unwrap();
+        let mut empty = Posers::default();
+        assert!(empty.moveset_index(&bare_assets).is_none());
+        assert!(empty.moveset_index(&bare_assets).is_none());
+        assert!(empty.moveset_index.is_some(), "the miss is cached");
+        let _ = std::fs::remove_dir_all(&bare);
     }
 }

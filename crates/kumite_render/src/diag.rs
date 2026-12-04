@@ -1,0 +1,265 @@
+//! On-device diagnostics: per-phase CPU timing and pass toggles for bisecting a slow frame.
+//! (Round 12, from Claude's code reply #2.)
+
+use std::fmt::Write as _;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Span {
+    name: &'static str,
+    total_us: u64,
+    max_us: u64,
+}
+
+/// Sequential phase timer: `mark("x")` closes the previous phase and opens "x".
+/// Time spent in `get_current_texture` is a good GPU/vsync-wait proxy: mark around it.
+#[derive(Debug)]
+pub struct FrameProfiler {
+    spans: Vec<Span>,
+    open: Option<(&'static str, u64)>,
+    frame_start_us: Option<u64>,
+    frame_total_us: u64,
+    frame_max_us: u64,
+    frames: u32,
+    every: u32,
+    #[cfg(not(target_arch = "wasm32"))]
+    origin: std::time::Instant,
+}
+
+impl FrameProfiler {
+    pub fn new(every: u32) -> Self {
+        Self {
+            spans: Vec::new(),
+            open: None,
+            frame_start_us: None,
+            frame_total_us: 0,
+            frame_max_us: 0,
+            frames: 0,
+            every: every.max(1),
+            #[cfg(not(target_arch = "wasm32"))]
+            origin: std::time::Instant::now(),
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn now_us(&self) -> u64 {
+        u64::try_from(self.origin.elapsed().as_micros()).unwrap_or(u64::MAX)
+    }
+    #[cfg(target_arch = "wasm32")]
+    fn now_us(&self) -> u64 {
+        0
+    }
+
+    pub fn mark(&mut self, name: &'static str) {
+        let now = self.now_us();
+        self.mark_at(name, now);
+    }
+
+    pub fn mark_at(&mut self, name: &'static str, now_us: u64) {
+        if self.frame_start_us.is_none() {
+            self.frame_start_us = Some(now_us);
+        }
+        self.close(now_us);
+        self.open = Some((name, now_us));
+    }
+
+    fn close(&mut self, now_us: u64) {
+        let Some((name, start)) = self.open.take() else { return };
+        let d = now_us.saturating_sub(start);
+        match self.spans.iter_mut().find(|s| s.name == name) {
+            Some(s) => {
+                s.total_us += d;
+                s.max_us = s.max_us.max(d);
+            }
+            None => self.spans.push(Span { name, total_us: d, max_us: d }),
+        }
+    }
+
+    /// Call once per frame after present. Returns a report every `every` frames.
+    pub fn end_frame(&mut self) -> Option<String> {
+        let now = self.now_us();
+        self.end_frame_at(now)
+    }
+
+    pub fn end_frame_at(&mut self, now_us: u64) -> Option<String> {
+        self.close(now_us);
+        if let Some(start) = self.frame_start_us.take() {
+            let d = now_us.saturating_sub(start);
+            self.frame_total_us += d;
+            self.frame_max_us = self.frame_max_us.max(d);
+        }
+        self.frames += 1;
+        if self.frames < self.every {
+            return None;
+        }
+        let n = f64::from(self.frames);
+        let ms = |us: u64| us as f64 / 1000.0;
+        let mut out = String::new();
+        for s in &self.spans {
+            let _ = writeln!(out, "{}: avg {:.2} ms max {:.2} ms", s.name, ms(s.total_us) / n, ms(s.max_us));
+        }
+        let avg = ms(self.frame_total_us) / n;
+        let fps = if avg > 0.0 { 1000.0 / avg } else { 0.0 };
+        let _ = writeln!(out, "frame: avg {avg:.2} ms max {:.2} ms ({fps:.1} fps)", ms(self.frame_max_us));
+        self.spans.clear();
+        self.frame_total_us = 0;
+        self.frame_max_us = 0;
+        self.frames = 0;
+        Some(out)
+    }
+}
+
+/// Passes to skip, to bisect a slow frame on device. `true` = skip it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PassToggles {
+    pub statics: bool,
+    pub strips: bool,
+    pub glow: bool,
+    pub floor_shadow: bool,
+    pub fighters: bool,
+    pub shadow_picture: bool,
+    /// Draw every static even when the camera cannot see it: the culling A/B — what the
+    /// `visible` bit bought vs what the passes cost (round 13, from Claude's code reply #3).
+    /// Default off; `no_cull` in the skip list turns it on.
+    pub no_cull: bool,
+}
+
+impl PassToggles {
+    /// "statics,glow" or "statics glow"; an unknown word is an error naming it.
+    pub fn parse(list: &str) -> Result<Self, String> {
+        let mut t = Self::default();
+        for word in list.split(|c: char| c == ',' || c.is_whitespace()).filter(|w| !w.is_empty()) {
+            match word.to_ascii_lowercase().as_str() {
+                "statics" => t.statics = true,
+                "strips" => t.strips = true,
+                "glow" => t.glow = true,
+                "floor_shadow" => t.floor_shadow = true,
+                "fighters" => t.fighters = true,
+                "shadow_picture" => t.shadow_picture = true,
+                "no_cull" => t.no_cull = true,
+                other => return Err(format!("unknown pass {other:?}")),
+            }
+        }
+        Ok(t)
+    }
+
+    pub fn from_env() -> Self {
+        match std::env::var("KUMITE_SKIP") {
+            Ok(s) => Self::parse(&s).unwrap_or_else(|e| {
+                log::warn!("KUMITE_SKIP: {e}");
+                Self::default()
+            }),
+            Err(_) => Self::default(),
+        }
+    }
+
+    /// Android cannot easily set environment variables: read a file you `adb push` instead,
+    /// e.g. the app's external files dir. A missing file is the default (nothing skipped).
+    pub fn from_file(path: &std::path::Path) -> Self {
+        std::fs::read_to_string(path).ok().and_then(|s| Self::parse(&s).ok()).unwrap_or_default()
+    }
+}
+
+/// Mark a phase on an optional profiler (a no-op when there is none). A free function so the frame loop can mark
+/// the renderer's field without borrowing the whole renderer (which would clash with the live `pipes` borrow).
+pub fn mark(profiler: &mut Option<FrameProfiler>, name: &'static str) {
+    if let Some(p) = profiler {
+        p.mark(name);
+    }
+}
+
+/// End a frame on an optional profiler: the report, when a window completed.
+pub fn end_frame(profiler: &mut Option<FrameProfiler>) -> Option<String> {
+    profiler.as_mut().and_then(FrameProfiler::end_frame)
+}
+
+/// The pixel difference between two frames, for the batching A/B (round 14).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ImageDiff {
+    pub pixels: usize,
+    pub differing: usize,
+    pub max_channel: u8,
+    pub mean_abs: f64,
+    pub first: Option<(u32, u32)>,
+}
+impl ImageDiff {
+    pub fn summary(&self) -> String {
+        format!("image diff: {} of {} pixels differ, max channel delta {}, mean {:.4}, first at {:?}", self.differing, self.pixels, self.max_channel, self.mean_abs, self.first)
+    }
+}
+
+/// Compares two tightly packed RGBA8 images; a pixel "differs" when any channel is off by more than `tol`.
+pub fn diff_rgba(a: &[u8], b: &[u8], width: u32, tol: u8) -> Result<ImageDiff, String> {
+    if a.len() != b.len() {
+        return Err(format!("sizes differ: {} vs {} bytes", a.len(), b.len()));
+    }
+    let w = width as usize;
+    if w == 0 || a.len() & 3 != 0 || (a.len() / 4).checked_rem(w).unwrap_or(1) != 0 {
+        return Err(format!("{} bytes is not a whole number of rows of {width} RGBA pixels", a.len()));
+    }
+    let (mut differing, mut max_channel, mut sum, mut first) = (0usize, 0u8, 0u64, None);
+    for (i, (pa, pb)) in a.as_chunks::<4>().0.iter().zip(b.as_chunks::<4>().0.iter()).enumerate() {
+        let mut worst = 0u8;
+        for (x, y) in pa.iter().zip(pb) {
+            let d = x.abs_diff(*y);
+            worst = worst.max(d);
+            sum += u64::from(d);
+        }
+        max_channel = max_channel.max(worst);
+        if worst > tol {
+            differing += 1;
+            if first.is_none() {
+                first = Some((u32::try_from(i % w).unwrap_or(u32::MAX), u32::try_from(i / w).unwrap_or(u32::MAX)));
+            }
+        }
+    }
+    let mean_abs = if a.is_empty() { 0.0 } else { sum as f64 / a.len() as f64 };
+    Ok(ImageDiff { pixels: a.len() / 4, differing, max_channel, mean_abs, first })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn profiler_averages_and_reports_every_n_frames() {
+        let mut p = FrameProfiler::new(2);
+        let mut report = String::new();
+        for _ in 0..2 {
+            p.mark_at("a", 0);
+            p.mark_at("b", 1000);
+            if let Some(r) = p.end_frame_at(3000) {
+                report = r;
+            }
+        }
+        assert!(report.contains("a: avg 1.00 ms max 1.00 ms"), "{report}");
+        assert!(report.contains("b: avg 2.00 ms max 2.00 ms"), "{report}");
+        assert!(report.contains("frame: avg 3.00 ms"), "{report}");
+    }
+
+    #[test]
+    fn toggles_parse_words_and_reject_unknown() {
+        assert_eq!(PassToggles::parse("statics, GLOW").map(|t| (t.statics, t.glow, t.strips)), Ok((true, true, false)));
+        assert!(PassToggles::parse("statics,bogus").is_err());
+        assert_eq!(PassToggles::parse(""), Ok(PassToggles::default()));
+    }
+
+    #[test]
+    fn diff_rgba_counts_and_locates_differences() {
+        let a = vec![10u8; 4 * 4 * 2]; // 4x2
+        let mut b = a.clone();
+        assert_eq!(diff_rgba(&a, &b, 4, 0).map(|d| d.differing), Ok(0));
+        b[4 * 5 + 1] = 13; // pixel index 5 = (1, 1), green +3
+        let d = diff_rgba(&a, &b, 4, 0).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!((d.differing, d.max_channel, d.first), (1, 3, Some((1, 1))));
+        assert_eq!(diff_rgba(&a, &b, 4, 3).map(|d| d.differing), Ok(0)); // within tolerance
+        assert!(d.summary().contains("1 of 8 pixels"));
+    }
+
+    #[test]
+    fn diff_rgba_rejects_bad_shapes() {
+        assert!(diff_rgba(&[0; 8], &[0; 4], 1, 0).is_err());
+        assert!(diff_rgba(&[0; 6], &[0; 6], 1, 0).is_err());
+        assert!(diff_rgba(&[0; 12], &[0; 12], 2, 0).is_err()); // 3 pixels, width 2
+        assert!(diff_rgba(&[0; 4], &[0; 4], 0, 0).is_err());
+    }
+}
