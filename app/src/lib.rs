@@ -123,7 +123,7 @@ use kumite_game::Game;
 use kumite_render::{off_screen, Camera, Renderer, SkinVertex, SkinnedModel, StaticMesh, StaticVertex};
 use kumite_sim::input::Pad;
 use menu::{FightSetup, Key, Mode, Outcome, Roster, Screen};
-use preload::Preloader;
+use preload::{default_workers, evict_over_cap, Preloader, WaitGate};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
@@ -188,6 +188,14 @@ struct Scene {
     /// `kumite_batch.txt` at stage load): drawn per blend bucket instead of per-mesh.
     /// None: every static draws per-mesh. Lives and dies with the scene.
     batched: Option<kumite_render::batched_statics::BatchedStatics>,
+    /// The strips pass's list (round 25, DeepSeek reply #2 §3): the (base, is_sky, index)
+    /// entries the frame draws, built once at stage load by `rebuild_strips` and read by
+    /// every frame — it depends only on the meshes' `blend`/`late` flags, which are fixed
+    /// at stage load, so the frame no longer rebuilds it from 5616 meshes. `strips_statics`
+    /// is how many of the entries are statics (the first chains, before the sky's): the
+    /// frame passes that prefix when the sky is hidden. Lives and dies with the scene.
+    strips: Vec<(usize, bool, usize)>,
+    strips_statics: usize,
     /// The batching pixel A/B (round 14): `kumite_batch_ab.txt` existed at stage load —
     /// render one frame twice (per-mesh, then batched) and log the pixel diff.
     /// `batch_ab_done` marks it run, once per stage. Lives and dies with the scene.
@@ -789,12 +797,26 @@ struct App {
     /// Force's bosses as loaded (by model record).
     actor_cache: std::cell::RefCell<HashMap<usize, kumite_game::Actor>>,
     /// The fight preload (round 24, Design 2): the next fight's fighters, parsed on the
-    /// worker from the VS screen on, so the loading screen does not pay the 4-7 s
+    /// workers from the VS screen on, so the loading screen does not pay the 4-7 s
     /// `Actor::load` cost. The results drain into `actor_cache` on the main thread (the
     /// RefCell never crosses threads); `load_inner` uses the cache and falls back to a
-    /// synchronous load for fighters that are not ready yet. One worker, so the four
-    /// fighters run serially — the active pair is requested first, the bench second.
+    /// synchronous load for fighters that are not ready yet. Two workers (round 25), so
+    /// the active pair finishes at ~2 s and the bench follows — the active pair is
+    /// requested first, the bench second.
     fighter_preload: Preloader<usize, anyhow::Result<kumite_game::Actor>>,
+    /// The loading screen's deadline for the fight preload (round 25, Claude reply #8
+    /// §1b): the screen waits while any fight record is pending, but a dead or failed
+    /// worker must not hang the fight forever — after 20 s the fight loads synchronously.
+    preload_gate: preload::WaitGate,
+    /// The App's epoch (round 25): the `WaitGate`'s clock — `started.elapsed()` is the
+    /// `now` it is asked about. `last` is a per-frame clock, not an epoch, so it cannot
+    /// serve here.
+    started: Instant,
+    /// Fight records whose preload failed or panicked (round 25, Claude reply #8 §1):
+    /// never re-requested — a permanently failed record would otherwise be re-queued
+    /// every fight. The synchronous fallback in `load_actor` still loads it, so a stale
+    /// entry only costs a missed preload (cleared by restarting the app).
+    failed: HashSet<usize>,
     /// The signalling server for rooms (`--signal`, else the default).
     signal: String,
     /// ONLINE's screen as it was when the match began: where the match (or a disconnect) comes back to.
@@ -895,6 +917,15 @@ fn spin_matrix(pivot: glam::Vec3, axis: glam::Vec3, rate: f32, frame: u64, perio
 }
 
 impl Scene {
+    /// Rebuild the strips list from the stage's statics and sky (round 25, DeepSeek reply
+    /// #2 §3): call it once the two Vecs are final — at the end of `stage_scene_with`,
+    /// and after any later push to `sky` (`scene_props`, the Bowl's ball/pins/deck).
+    /// Batching never invalidates it: `build_batches` keeps separate batch buffers and
+    /// does not touch these Vecs or any `blend`/`late` flag.
+    fn rebuild_strips(&mut self) {
+        self.strips_statics = kumite_render::build_strips(&self.statics, &self.sky, &mut self.strips);
+    }
+
     /// The stage's moving meshes as they are now.
     /// shortcut: by the game's steps since the stage was loaded (held through a pause), not the fight's frames: they
     /// do not follow a replay's seeking; upgrade: the fight's frame counter.
@@ -1748,6 +1779,8 @@ impl App {
             floor_period: None,
             statics: vec![],
             batched: None,
+            strips: Vec::new(),
+            strips_statics: 0,
             batch_ab: false,
             batch_ab_done: false,
             models: vec![],
@@ -2016,6 +2049,9 @@ impl App {
                 scene.statics.push(checker_floor(r));
             }
         }
+        // (round 25: the strips list is built once here — the statics and sky are final,
+        // so the frame reads it instead of rebuilding it from 5616 meshes.)
+        scene.rebuild_strips();
         scene
     }
 
@@ -4914,6 +4950,11 @@ impl App {
             });
             out.push((k, meshes.collect()));
         }
+        // (round 25: the ending's props went onto the scene's sky after stage load — the
+        // strips list is rebuilt, so the frame draws them.)
+        if let Some(stage) = self.scene.as_mut() {
+            stage.rebuild_strips();
+        }
         out
     }
 
@@ -5033,6 +5074,9 @@ impl App {
                 audio.music(juke.or(sound.arena_music(kumite_game::bowl::ARENA)));
             }
             log::info!("Tekken Bowl: {} player(s)", players.len());
+            // (round 25: the ball, pins and deck went onto the stage's sky after stage
+            // load — the strips list is rebuilt, so the frame draws them.)
+            stage.rebuild_strips();
             self.scene = Some(stage);
             // (the effects' atlas, for the hall's smoke and SPECIAL EFFECTS' burst)
             self.vfx = Some(kumite_game::vfx::Vfx::new(&self.assets));
@@ -5236,19 +5280,25 @@ impl App {
         let stage = self.ttt_run.as_ref().map(|r| r.card());
         let extra = Box::new(menu::VsExtra { humans, teams, force, bench, stage });
         self.screen = Some(Screen::Versus { setup: setup.clone(), ladder, frame: 0, number, extra });
-        // (round 24, Design 2: the fight's fighters, parsed on the worker from the VS
+        // (round 24, Design 2: the fight's fighters, parsed on the workers from the VS
         // screen on, so the loading screen does not pay the 4-7 s `Actor::load` cost. The
-        // active pair is requested first, the bench second — one worker runs them serially
-        // and the VS screen is 240 frames, so the active pair is the one that must finish.)
-        for record in self.fight_records(&setup) {
-            self.request_fighter(record);
-        }
+        // active pair is requested first, the bench second — two workers (round 25) run
+        // them in parallel, and the VS screen is 240 frames, so the active pair is the
+        // one that must finish. `request_fighters` also drops any pending job whose
+        // record is not wanted, so an abandoned fight does not clog the queue.)
+        let records = self.fight_records(&setup);
+        self.request_fighters(&records);
     }
 
     /// The model records a fight will load (round 24, Design 2): the active pair from
     /// the setup plus the run's tag bench, if any. The record mapping is `load_inner`'s,
     /// for every valid pick (the select and the run guarantee costume < costumes.len(),
-    /// so the clamp and the or-first agree).
+    /// so the clamp and the or-first agree). Ball's partners (round 25, Claude reply #8
+    /// §1): `load_inner` loads them synchronously inside `load-fight`, ~2 s each, so
+    /// they are requested here too — the same condition as `load_inner` (Ball mode,
+    /// ball data present, partners set). `tag_models` is NOT here: it is used only when
+    /// the setup is None (the sandbox/attract path, no VS screen and no `start_fight`),
+    /// so there is no fight to request it for.
     fn fight_records(&self, setup: &FightSetup) -> Vec<usize> {
         let model = |(c, k): (usize, usize)| self.roster.characters.get(c).and_then(|ch| ch.costumes.get(k).or(ch.costumes.first())).copied().unwrap_or(0);
         let mut records = vec![model(setup.players[0]), model(setup.players[1])];
@@ -5256,15 +5306,40 @@ impl App {
             records.push(model(b[0]));
             records.push(model(b[1]));
         }
+        if setup.mode == Mode::Ball && self.roster.ball.is_some() {
+            if let Some(p) = setup.partners.as_ref() {
+                records.push(model(p.partners[0]));
+                records.push(model(p.partners[1]));
+            }
+        }
         records
+    }
+
+    /// Request only `wanted` (round 25, Claude reply #8 §1a, adapted): drop any pending
+    /// job whose record is not wanted, then queue the rest. The caller's list must
+    /// already be in priority order (the active pair first, the bench second) — the
+    /// Preloader's jobs cannot be reordered. On wasm this is a no-op: `poll_one` runs
+    /// jobs synchronously there, so requesting here would run all four `Actor::load`s
+    /// in one frame on the VS screen; the fight loads synchronously on the loading
+    /// screen instead, which is the right place.
+    fn request_fighters(&mut self, wanted: &[usize]) {
+        if cfg!(target_arch = "wasm32") {
+            return;
+        }
+        self.fighter_preload.retain(|k| wanted.contains(k));
+        for &record in wanted {
+            self.request_fighter(record);
+        }
     }
 
     /// Request one fighter's `Actor::load` on the worker (round 24, Design 2): a no-op
     /// if the record is already in `actor_cache` or already requested. `Assets` is cheaply
     /// Cloneable, so the worker owns its own copy; the `Actor` comes back over the channel
     /// and is inserted into the cache on the main thread (the RefCell never crosses threads).
+    /// A record that failed before is not re-requested (round 25): `load_actor`'s
+    /// synchronous fallback still loads it.
     fn request_fighter(&mut self, record: usize) {
-        if self.actor_cache.borrow().contains_key(&record) || self.fighter_preload.is_pending(&record) {
+        if self.failed.contains(&record) || self.actor_cache.borrow().contains_key(&record) || self.fighter_preload.is_pending(&record) {
             return;
         }
         let assets = self.assets.clone();
@@ -5274,7 +5349,8 @@ impl App {
     /// Drain the finished fight preloads into `actor_cache` (round 24, Design 2): every
     /// frame, on the VS and loading screens. A job that panicked or errored is logged and
     /// dropped — the fight loads that fighter synchronously instead, so a bad job never
-    /// blocks the load.
+    /// blocks the load — and its record goes into `failed`, so it is not re-requested
+    /// every fight (round 25).
     fn drain_fighter_preload(&mut self) {
         while let Some((record, result)) = self.fighter_preload.poll_one() {
             match result {
@@ -5283,9 +5359,11 @@ impl App {
                 }
                 Some(Err(e)) => {
                     log::warn!("fighter preload: record {record} failed: {e:#}");
+                    self.failed.insert(record);
                 }
                 None => {
                     log::warn!("fighter preload: record {record}'s job panicked");
+                    self.failed.insert(record);
                 }
             }
         }
@@ -5832,9 +5910,9 @@ impl App {
                 })
                 .collect()
         };
-        for record in records {
-            self.request_fighter(record);
-        }
+        // (round 25: `request_fighters` — see `start_fight` — drops any pending job whose
+        // record is not wanted, so an abandoned brawl does not clog the queue.)
+        self.request_fighters(&records);
         kumite_render::watchdog::scope("load-tag", || self.start_tag_inner(setup))
     }
 
@@ -5854,12 +5932,23 @@ impl App {
             self.waiting = Some(Waiting::Tag(Box::new(setup)));
             return;
         }
-        // (round 24, Design 2: the brawl's four fighters are still being parsed on the worker —
-        // wait on the loading screen instead of blocking the main thread for them. A record that
-        // is not pending is either cached, failed, or never requested, so this cannot wait forever.)
-        if setup.match_slots().iter().any(|s| self.fighter_preload.is_pending(&model(s))) {
+        // (round 24, Design 2: the brawl's four fighters are still being parsed on the
+        // workers — wait on the loading screen instead of blocking the main thread for
+        // them. Round 25: the wait has a 20 s deadline — a dead or failed worker must not
+        // hang the brawl forever. On give-up the pending records are cancelled, so the
+        // gate re-arms, and the brawl loads synchronously. A record that is not pending
+        // is either cached, failed, or never requested.)
+        let records: Vec<usize> = setup.match_slots().iter().map(&model).collect();
+        let pending = records.iter().any(|r| self.fighter_preload.is_pending(r));
+        if self.preload_gate.should_wait(self.started.elapsed(), pending) {
             self.waiting = Some(Waiting::Tag(Box::new(setup)));
             return;
+        }
+        if pending {
+            log::warn!("fighter preload: gave up waiting, loading synchronously");
+            for r in &records {
+                self.fighter_preload.cancel(r);
+            }
         }
         let Some(r) = self.renderer.take() else { return };
         let level = tagrun::TagRun::cpu_level(setup.difficulty);
@@ -5922,6 +6011,11 @@ impl App {
                 self.fight = None;
                 self.screen = None;
                 self.begin_replay();
+                // (round 25: the cache is capped at 10 after a brawl loads, keeping the
+                // brawl's four — the same bound as `load_fight`, whose `fight_records`
+                // list does not cover a TagSetup.)
+                let keep: [usize; 4] = std::array::from_fn(|k| slots[k].record);
+                evict_over_cap(&mut self.actor_cache.borrow_mut(), &keep, 10);
             }
             Err(e) => self.load_failed("the tag brawl", &e),
         }
@@ -6103,17 +6197,36 @@ impl App {
             self.waiting = Some(Waiting::Fight(Box::new(setup), ladder));
             return;
         }
-        // (round 24, Design 2: the fight's fighters are still being parsed on the worker —
-        // wait on the loading screen instead of blocking the main thread for them. A record
-        // that is not pending is either cached, failed (logged by the drain, and the fight
-        // falls back to a synchronous load for it), or never requested — so this cannot wait
-        // forever. Force's fighters are not preloaded, so Force never waits here.)
-        if setup.mode != Mode::Force && self.fight_records(&setup).iter().any(|r| self.fighter_preload.is_pending(r)) {
+        // (round 24, Design 2: the fight's fighters are still being parsed on the workers —
+        // wait on the loading screen instead of blocking the main thread for them. Round 25:
+        // the wait has a 20 s deadline — a dead or failed worker must not hang the fight
+        // forever. On give-up the pending records are cancelled, so the gate re-arms, and
+        // the fight loads synchronously. A record that is not pending is either cached,
+        // failed (logged by the drain, and the fight falls back to a synchronous load for
+        // it), or never requested. Force's fighters are not preloaded, so Force never
+        // waits here.)
+        let records = self.fight_records(&setup);
+        let pending = records.iter().any(|r| self.fighter_preload.is_pending(r));
+        if setup.mode != Mode::Force && self.preload_gate.should_wait(self.started.elapsed(), pending) {
             self.waiting = Some(Waiting::Fight(Box::new(setup), ladder));
             return;
         }
+        if pending {
+            log::warn!("fighter preload: gave up waiting, loading synchronously");
+            for r in &records {
+                self.fighter_preload.cancel(r);
+            }
+        }
+        let is_force = setup.mode == Mode::Force;
         let Some(r) = self.renderer.take() else { return };
-        let result = if setup.mode == Mode::Force { self.load_force(&r, setup) } else { self.load(&r, Some(setup), ladder) };
+        let result = if is_force { self.load_force(&r, setup) } else { self.load(&r, Some(setup), ladder) };
+        if result.is_ok() && !is_force {
+            // (round 25: the cache is capped at 10 after a fight loads — a long session's
+            // cached fighters would otherwise grow without bound. Force is skipped: it uses
+            // the cache as a working set. The cap is picked without data; the next device
+            // log's memory numbers will size it.)
+            evict_over_cap(&mut self.actor_cache.borrow_mut(), &records, 10);
+        }
         if let Err(e) = result {
             self.load_failed("the fight", &e);
         }
@@ -6219,6 +6332,10 @@ impl App {
                         return false;
                     }
                     self.screen = Some(Screen::title());
+                    // (round 25, Claude reply #8 §1a: leaving a fight for the menu abandons
+                    // its preload jobs — cancel them all, so the next fight does not wait
+                    // behind a queue of stale fighters. A no-op when nothing is pending.)
+                    self.fighter_preload.retain(|_| false);
                 }
                 // EXIT: the confirm sound plays out (sys/08, 0.77 s), then the game closes
                 Outcome::Exit => self.quit_in = Some(48),
@@ -7059,6 +7176,17 @@ impl App {
         // the scene, so the done flag can be set after the frame below)
         let (ab_armed, ab_done) = self.scene.as_ref().map(|s| (s.batch_ab, s.batch_ab_done)).unwrap_or((false, false));
         let batched = self.scene.as_ref().and_then(|s| s.batched.as_ref());
+        // (round 25: the strips list is built once at stage load and cached on the scene —
+        // it depends only on the meshes' blend/late flags, fixed at stage load — so the
+        // frame no longer rebuilds it from 5616 meshes. The frame passes a subset when
+        // the cutscene hides the stage (empty) or Force's final hides the sky (the statics
+        // part is a prefix of the cached list, chains 1-2 before the sky's chains 3-5).)
+        let strips: &[(usize, bool, usize)] = match self.scene.as_ref() {
+            Some(_) if statics.is_empty() => &[],
+            Some(s) if sky.is_empty() => &s.strips[..s.strips_statics],
+            Some(s) => &s.strips,
+            None => &[],
+        };
         // the arena's background characters wherever it is drawn
         let mut models = models;
         if let (Some(s), false) = (self.scene.as_ref(), statics.is_empty()) {
@@ -7251,7 +7379,7 @@ impl App {
             // (one attempt: marked done below even when there is nothing to compare)
             ab_ran = true;
             if let Some(bs) = batched {
-                ab_msg = Some(kumite_render::watchdog::scope("batch-ab", || batch_ab_once(r, &cam, &sky, &statics, bs, &models, particles.as_ref(), &lines)));
+                ab_msg = Some(kumite_render::watchdog::scope("batch-ab", || batch_ab_once(r, &cam, &sky, &statics, strips, bs, &models, particles.as_ref(), &lines)));
             }
         }
         let result = match self.egui.as_mut() {
@@ -7615,9 +7743,9 @@ impl App {
                     self.game_data |= game_data;
                 }
                 self.debug.ui_ms = t.elapsed().as_secs_f32() * 1000.0;
-                r.render_with(&cam, &sky, &statics, batched, &models, particles.as_ref(), &lines, Some(&mut frame))
+                r.render_with(&cam, &sky, &statics, strips, batched, &models, particles.as_ref(), &lines, Some(&mut frame))
             }
-            None => r.render_with(&cam, &sky, &statics, batched, &models, particles.as_ref(), &lines, None),
+            None => r.render_with(&cam, &sky, &statics, strips, batched, &models, particles.as_ref(), &lines, None),
         };
         if ab_ran {
             if let Some(s) = self.scene.as_mut() {
@@ -7947,6 +8075,7 @@ fn batch_ab_once(
     cam: &kumite_render::Camera,
     sky: &[&kumite_render::StaticMesh],
     statics: &[&kumite_render::StaticMesh],
+    strips: &[(usize, bool, usize)],
     batched: &kumite_render::batched_statics::BatchedStatics,
     models: &[&kumite_render::SkinnedModel],
     particles: Option<&kumite_render::Particles>,
@@ -7959,11 +8088,11 @@ fn batch_ab_once(
     // (round 21: the draw-call counts of the A and B renders — the 0-diff line is trivial when
     // the batched render quietly used the per-mesh path, so the verdict now says whether
     // batching actually drew fewer calls.)
-    let calls_per_mesh = r.render_with(cam, sky, statics, None, models, particles, lines, None).map(|s| s.draw_calls).unwrap_or(0);
+    let calls_per_mesh = r.render_with(cam, sky, statics, strips, None, models, particles, lines, None).map(|s| s.draw_calls).unwrap_or(0);
     let a1 = r.capture();
-    let _ = r.render_with(cam, sky, statics, None, models, particles, lines, None);
+    let _ = r.render_with(cam, sky, statics, strips, None, models, particles, lines, None);
     let a2 = r.capture();
-    let calls_batched = r.render_with(cam, sky, statics, Some(batched), models, particles, lines, None).map(|s| s.draw_calls).unwrap_or(0);
+    let calls_batched = r.render_with(cam, sky, statics, strips, Some(batched), models, particles, lines, None).map(|s| s.draw_calls).unwrap_or(0);
     let b = r.capture();
     match (a1, a2, b) {
         (Ok(a1), Ok(a2), Ok(b)) if a1.width == b.width && a1.height == b.height && a2.width == b.width && a2.height == b.height => {
@@ -10468,7 +10597,10 @@ fn new_app(root: std::path::PathBuf, args: Vec<String>) -> Result<Option<App>> {
         online_mode: None,
         setup_clock: None,
         actor_cache: Default::default(),
-        fighter_preload: Preloader::new(),
+        fighter_preload: Preloader::with_workers(default_workers()),
+        preload_gate: WaitGate::new(Duration::from_secs(20)),
+        started: Instant::now(),
+        failed: HashSet::new(),
         signal: online::DEFAULT_SIGNAL.to_string(),
         online_back: None,
         hash_every: None,

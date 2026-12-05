@@ -509,6 +509,10 @@ pub struct StaticMesh {
     /// A floor-cell mesh (a vertex's `cell.w`, the floor's count of levels, over a half): the shader moves its
     /// vertices by whole windows into the window, so its bounds do not say where it is drawn — never culled.
     cells: bool,
+    /// Its floor-cell vertices summarised (round 25, [`cell_cull::CellSpan`]): `None` if no
+    /// vertex is a floor cell. The CPU cell cull (measure-first only, for now) reads this;
+    /// `cells` is `cell_span.is_some()`.
+    cell_span: Option<cell_cull::CellSpan>,
     /// A sky mesh moved each frame by one rigid transform (a stage's turning part, the Bowl's ball and pins,
     /// an ending's held props): the transform, and the uniform buffer + bind group carrying it to `vs_sky`.
     /// None: the mesh never moves, and the shader turns its vertices by the identity.
@@ -677,6 +681,33 @@ pub fn off_screen_guarded([lo, hi]: [Vec3; 2], place: Mat4, view_proj: Mat4, gua
 fn statics_visible<'a>(meshes: impl Iterator<Item = (&'a [Vec3; 2], bool)>, floor: Mat4, view_proj: Mat4, out: &mut Vec<bool>) {
     out.clear();
     out.extend(meshes.map(|(bounds, cells)| cells || !off_screen(*bounds, floor, view_proj)));
+}
+
+/// The strips pass's list (round 25, DeepSeek reply #2 §3): the stage's added, multiplying
+/// and blended strips, in draw order — (the pipeline's base, whether the mesh is one of the
+/// sky's, its index in its list). The exact chain the frame built per frame before, kept
+/// verbatim: the statics' non-4 blends then 4s, then the sky's, then the late meshes,
+/// opaque with the stage's depth, then their own strips. The first filter is deliberately
+/// `blend != 4 && matches!(blend, 1..=4)` (blend 0 is excluded by both halves, so the
+/// chain is blends 1-3 then 4 — do not simplify it). Built once at stage load and cached
+/// on the scene; the frame passes a subset when the sky is hidden. Returns how many of
+/// the entries are statics (the first chains, before the sky's): the frame passes that
+/// prefix when the sky is hidden, and the whole list otherwise.
+pub fn build_strips(statics: &[StaticMesh], sky: &[StaticMesh], strips: &mut Vec<(usize, bool, usize)>) -> usize {
+    strips.clear();
+    strips.extend(
+        statics
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| m.blend != 4 && matches!(m.blend, 1..=4) && !m.late)
+            .map(|(i, _)| (0, false, i))
+            .chain(statics.iter().enumerate().filter(|(_, m)| m.blend == 4 && !m.late).map(|(i, _)| (0, false, i)))
+            .chain(sky.iter().enumerate().filter(|(_, m)| matches!(m.blend, 1..=4) && !m.late).map(|(i, _)| (3, true, i)))
+            .chain(sky.iter().enumerate().filter(|(_, m)| m.late && matches!(m.blend, 0 | 4)).map(|(i, _)| (usize::MAX, true, i)))
+            .chain(sky.iter().enumerate().filter(|(_, m)| m.late && matches!(m.blend, 1..=3)).map(|(i, _)| (3, true, i))),
+    );
+    // the statics part is a prefix (chains 1-2, all `false`): the first sky entry's index
+    strips.iter().position(|(_, is_sky, _)| *is_sky).unwrap_or(strips.len())
 }
 
 /// Whether the points lie level ([`StaticMesh::flat`]).
@@ -860,6 +891,10 @@ pub struct Renderer {
     /// call count is made of. Logged with the profiler report; the overlay's `draw_calls`
     /// is unchanged (the glow passes never counted in it — see the breakdown's `glow`).
     last_calls: diag::CallBreakdown,
+    /// How many of this frame's statics the CPU cell cull WOULD have culled (round 25,
+    /// measure-first only): (culled, total). Logged with the profiler report; the cull
+    /// itself is not enabled, so the frame still draws them all.
+    last_would_cull: (u32, u32),
     scene: Option<SceneTarget>,
     /// The 3D pass's pipelines: drawing in the frame's linear colour, and (Tekken Tag's) in its sRGB bytes, so that
     /// blending and modulation happen on them as on the PS2's GS ([`Camera::gamma`]).
@@ -888,11 +923,6 @@ pub struct Renderer {
     /// wall clock here, so the meter still accumulates there but nothing logs it).
     #[cfg(not(target_arch = "wasm32"))]
     sort_skip_log: Option<std::time::Instant>,
-    /// Scratch for the stage strips list (reused across frames, grown as needed): the stage's added,
-    /// multiplying and blended strips, in draw order — (the pipeline's base, whether the mesh is one
-    /// of the sky's, its index in its list). Indices, not references: the lists are borrowed for the
-    /// frame, so they cannot live in the renderer.
-    strips: Vec<(usize, bool, usize)>,
     /// Scratch for the statics the camera can see this frame (reused across frames, grown as
     /// needed): one entry per static, in the statics list's order — `cells || !off_screen(...)`,
     /// the predicate the main, strips, floor-shadow and glow passes all share, computed once in
@@ -1430,6 +1460,7 @@ impl Renderer {
             profiler: None,
             watchdog,
             last_calls: diag::CallBreakdown::default(),
+            last_would_cull: (0, 0),
             scene: None,
             pipes,
             make_pipes: Box::new(make_pipes),
@@ -1445,7 +1476,6 @@ impl Renderer {
             sort_indices: Vec::new(),
             #[cfg(not(target_arch = "wasm32"))]
             sort_skip_log: None,
-            strips: Vec::new(),
             visible: Vec::new(),
             scratch: Default::default(),
             backdrop: Vec::new(),
@@ -1945,6 +1975,7 @@ impl Renderer {
             flat: level(vertices),
             bounds: bounds(vertices),
             cells: vertices.iter().any(|v| v.cell[3] > 0.5),
+            cell_span: cell_cull::CellSpan::of(vertices.iter().map(|v| v.cell)),
             spin: None,
             generation: 0,
             sort_meter: std::cell::RefCell::new(crate::sort_cache::SortSkipMeter::default()),
@@ -1969,6 +2000,7 @@ impl Renderer {
             flat: level(vertices),
             bounds: bounds(vertices),
             cells: vertices.iter().any(|v| v.cell[3] > 0.5),
+            cell_span: cell_cull::CellSpan::of(vertices.iter().map(|v| v.cell)),
             spin: None,
             generation: 0,
             sort_meter: std::cell::RefCell::new(crate::sort_cache::SortSkipMeter::default()),
@@ -2094,6 +2126,9 @@ impl Renderer {
         cam: &Camera,
         sky: &[&StaticMesh],
         statics: &[&StaticMesh],
+        // the stage's strips, built once at stage load and cached on the scene (round 25):
+        // (the pipeline's base, whether the mesh is one of the sky's, its index in its list)
+        strips: &[(usize, bool, usize)],
         // the stage's merged statics, when batching is on (None: every static draws per-mesh)
         batched: Option<&batched_statics::BatchedStatics>,
         models: &[&SkinnedModel],
@@ -2141,26 +2176,10 @@ impl Renderer {
                 }
             }
         }
+        // (round 25: the strips list arrives prebuilt — `build_strips` at stage load, cached on
+        // the scene — so the frame no longer rebuilds it from 5616 meshes. The mark stays: the
+        // profiler's prep-strips phase now reads ~0, which is the point.)
         diag::mark(&mut self.profiler, "prep-strips");
-        // (the strips in draw order, in the scratch: the stage's meshes, non-4 then 4s, then the sky's;
-        // then the late meshes, opaque with the stage's depth, then their own strips — two fresh Vecs
-        // over the whole list per frame before. Filled here, before the closures below borrow `self`,
-        // and read where the strips are drawn)
-        {
-            let strips = &mut self.strips;
-            strips.clear();
-            strips.extend(
-                statics
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, m)| m.blend != 4 && matches!(m.blend, 1..=4) && !m.late)
-                    .map(|(i, _)| (0, false, i))
-                    .chain(statics.iter().enumerate().filter(|(_, m)| m.blend == 4 && !m.late).map(|(i, _)| (0, false, i)))
-                    .chain(sky.iter().enumerate().filter(|(_, m)| matches!(m.blend, 1..=4) && !m.late).map(|(i, _)| (3, true, i)))
-                    .chain(sky.iter().enumerate().filter(|(_, m)| m.late && matches!(m.blend, 0 | 4)).map(|(i, _)| (usize::MAX, true, i)))
-                    .chain(sky.iter().enumerate().filter(|(_, m)| m.late && matches!(m.blend, 1..=3)).map(|(i, _)| (3, true, i))),
-            );
-        }
         // (the statics the camera can see, once per frame: the main, strips, floor-shadow and glow
         // passes all test the same bounds through the same floor and view_proj — one off_screen per
         // static per frame instead of one per pass; `no_cull` marks every static visible, so the
@@ -2244,6 +2263,31 @@ impl Renderer {
             floor_grid: cam.floor_shades.map_or([0.0; 4], |f| [f.centre[0], f.centre[1], f.tile, (self.config.height as f32 * self.settings.scale).round().max(1.0) / 480.0]),
             floor_shades: std::array::from_fn(|i| std::array::from_fn(|k| cam.floor_shades.and_then(|f| f.shades.get(4 * i + k).copied()).map_or(0.0, f32::from))),
         };
+        // (round 25: the CPU cell cull, MEASURE-FIRST ONLY — count how many statics it
+        // would cull, and log the count with the profiler report, but keep the old
+        // behaviour (the mesh stays visible). The window is built from the same vectors
+        // the Globals above are built from. The grass pad is per mesh: the lattice's
+        // largest vector plus the mesh's own max height — `grass_move` moves a vertex by
+        // a lattice vector (at most L) and down by up to its own height (its second term
+        // is `y * (1 - h)`, `h` in [0,1]), so L + max(hi.y, 0) bounds it; when there is
+        // no grass the pad is exactly 0. `cam.floor` is a pure translation (the app sets
+        // it from one, the default is the identity), so the local pad maps 1:1 to world
+        // space. The shader's cell-LEVEL drop is not modelled — it only drops more, so
+        // ignoring it keeps the count conservative. Runs only while profiling, so the
+        // measurement costs nothing when logging is off.)
+        if self.profiler.is_some() {
+            let grass_lattice = cam.grass.map(|g| g.moves.iter().map(|m| (m[0] * m[0] + m[1] * m[1] + m[2] * m[2]).sqrt()).fold(0.0, f32::max));
+            let win = cell_cull::CellWindow::from_globals(g.floor_cell, g.floor_window, g.floor_centre, 0.0);
+            let mut would_cull = 0u32;
+            for m in statics {
+                let mut w = win;
+                w.grass_pad = grass_lattice.map_or(0.0, |l| l + m.bounds[1].y.max(0.0));
+                if cell_cull::cell_mesh_off(m.bounds, m.cell_span, &w, cam.floor, view_proj) {
+                    would_cull += 1;
+                }
+            }
+            self.last_would_cull = (would_cull, statics.len() as u32);
+        }
         self.queue.write_buffer(&self.globals, 0, bytemuck::bytes_of(&g));
 
         diag::mark(&mut self.profiler, "surface");
@@ -2528,7 +2572,7 @@ impl Renderer {
         // (the grass's blended texels after the floor's strips: the PS2 draws every cell's ground, its overlay and its
         // painted shadow (ALPHA 0x89) before any cell's grass)
         diag::mark(&mut self.profiler, "strips");
-        if !tog.strips && !self.strips.is_empty() {
+        if !tog.strips && !strips.is_empty() {
             let mut pass = begin(&mut enc, ("stage strips", wgpu::LoadOp::Load, wgpu::LoadOp::Load));
             pass.set_bind_group(0, &self.globals_group, &[]);
             // (round 14: the strips repeat pipelines — a stage_blends entry is shared by
@@ -2536,7 +2580,7 @@ impl Renderer {
             // The groups are still set raw every strip, so the state's group cache is
             // never consulted; only its pipeline cache is used.)
             let mut state = crate::draw_state::DrawState::default();
-            for &(base, is_sky, i) in self.strips.iter() {
+            for &(base, is_sky, i) in strips.iter() {
                 let m = if is_sky { &sky[i] } else { &statics[i] };
                 // (a stage strip the camera cannot see is not drawn either: base 0 is the stage's meshes,
                 // and `visible[i]` is that mesh's bit — base 0 is always a static, so `i` is its index)
@@ -2920,6 +2964,8 @@ impl Renderer {
         if let Some(report) = diag::end_frame(&mut self.profiler) {
             log::info!("frame profile:\n{report}");
             log::info!("{}", self.last_calls.summary(stats.draw_calls));
+            let (culled, total) = self.last_would_cull;
+            log::info!("would cull {culled} of {total} statics (cell cull, measure only — the cull is not enabled)");
         }
         if let Some((buf, padded)) = readback {
             self.captured = Some(self.read_back(&buf, padded));
@@ -3053,6 +3099,7 @@ fn make_depth(device: &wgpu::Device, config: &wgpu::SurfaceConfiguration) -> wgp
 }
 
 pub mod batched_statics;
+pub mod cell_cull;
 pub mod diag;
 pub mod draw_state;
 pub mod pass_ops;

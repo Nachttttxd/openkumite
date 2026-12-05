@@ -20,8 +20,12 @@ fn off_screen_meshes_add_no_draw_calls_with_glow_on() {
     let far_wall = r.static_mesh(&quad([[50.0, 0.0, -1.0], [52.0, 0.0, -1.0], [52.0, 2.0, -1.0], [50.0, 2.0, -1.0]]), &idx, white.clone());
     let far_lamp = r.static_mesh(&quad([[53.0, 0.0, -1.0], [54.0, 0.0, -1.0], [54.0, 2.0, -1.0], [53.0, 2.0, -1.0]]), &idx, white.clone()).blended(1);
     let cam = Camera::new(Vec3::new(0.0, 1.0, 5.0), Vec3::new(0.0, 1.0, 0.0), 0.8);
-    let near = r.render_with(&cam, &[], &[&wall, &lamp], None, &[], None, &[], None).unwrap();
-    let far = r.render_with(&cam, &[], &[&wall, &lamp, &far_wall, &far_lamp], None, &[], None, &[], None).unwrap();
+    // (round 25: the strips the frame used to build per frame — the lamp is the statics'
+    // index 1, blend 1, so it is chain 1's (0, false, 1); the far lamp is index 3. The
+    // test's point is that the off-screen meshes add no draws in ANY pass, so the strips
+    // are passed explicitly instead of left empty.)
+    let near = r.render_with(&cam, &[], &[&wall, &lamp], &[(0, false, 1)], None, &[], None, &[], None).unwrap();
+    let far = r.render_with(&cam, &[], &[&wall, &lamp, &far_wall, &far_lamp], &[(0, false, 1), (0, false, 3)], None, &[], None, &[], None).unwrap();
     assert!(near.draw_calls > 0, "the on-screen meshes are drawn");
     assert_eq!(near.draw_calls, far.draw_calls, "off-screen meshes must add no draws (main, strips, glow depth, glow colour)");
 }

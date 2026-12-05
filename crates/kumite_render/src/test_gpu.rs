@@ -87,7 +87,7 @@ mod gpu_tests {
             return;
         };
         let cam = crate::Camera::new(glam::Vec3::new(0.0, 1.0, 5.0), glam::Vec3::new(0.0, 1.0, 0.0), 0.8);
-        let rendered = renderer.render_with(&cam, &[], &[], None, &[], None, &[], None).is_ok();
+        let rendered = renderer.render_with(&cam, &[], &[], &[], None, &[], None, &[], None).is_ok();
         assert!(rendered, "a trivial frame renders on the headless device");
         let device = renderer.device();
         let _ = device.poll(wgpu::PollType::wait_indefinitely());
@@ -115,11 +115,11 @@ mod gpu_tests {
         let mesh = renderer.static_mesh(&quad, &[0, 1, 2, 0, 2, 3], tex);
         let cam = crate::Camera::new(glam::Vec3::new(0.0, 1.0, 5.0), glam::Vec3::new(0.0, 1.0, 0.0), 0.8);
         let statics = [&mesh];
-        let off = renderer.render_with(&cam, &[], &statics, None, &[], None, &[], None);
+        let off = renderer.render_with(&cam, &[], &statics, &[], None, &[], None, &[], None);
         assert!(off.is_ok(), "a frame with one static mesh renders");
         assert_eq!(off.map_or(0, |s| s.draw_calls), 1, "the on-screen mesh draws once with the toggles off");
         renderer.set_toggles(crate::diag::PassToggles { statics: true, ..Default::default() });
-        let on = renderer.render_with(&cam, &[], &statics, None, &[], None, &[], None);
+        let on = renderer.render_with(&cam, &[], &statics, &[], None, &[], None, &[], None);
         assert!(on.is_ok(), "a frame with statics skipped renders");
         assert_eq!(on.map_or(0, |s| s.draw_calls), 0, "the mesh draws nothing with statics skipped");
         let device = renderer.device();
@@ -148,11 +148,11 @@ mod gpu_tests {
         let mesh = renderer.static_mesh(&quad, &[0, 1, 2, 0, 2, 3], tex);
         let cam = crate::Camera::new(glam::Vec3::new(0.0, 1.0, 5.0), glam::Vec3::new(0.0, 1.0, 0.0), 0.8);
         let statics = [&mesh];
-        let off = renderer.render_with(&cam, &[], &statics, None, &[], None, &[], None);
+        let off = renderer.render_with(&cam, &[], &statics, &[], None, &[], None, &[], None);
         assert!(off.is_ok(), "a frame with one off-screen mesh renders");
         assert_eq!(off.map_or(0, |s| s.draw_calls), 0, "the off-screen mesh draws nothing with culling on");
         renderer.set_toggles(crate::diag::PassToggles { no_cull: true, ..Default::default() });
-        let on = renderer.render_with(&cam, &[], &statics, None, &[], None, &[], None);
+        let on = renderer.render_with(&cam, &[], &statics, &[], None, &[], None, &[], None);
         assert!(on.is_ok(), "a frame with culling off renders");
         assert_eq!(on.map_or(0, |s| s.draw_calls), 1, "the off-screen mesh draws once with no_cull");
         let device = renderer.device();
@@ -197,13 +197,13 @@ mod gpu_tests {
         let cam = crate::Camera::new(glam::Vec3::new(0.0, 1.0, 5.0), glam::Vec3::new(0.0, 1.0, 0.0), 0.8);
         let statics = [&ma, &mb];
         // per-mesh first, before the `batched` flags are set: the two quads draw twice
-        let plain = renderer.render_with(&cam, &[], &statics, None, &[], None, &[], None);
+        let plain = renderer.render_with(&cam, &[], &statics, &[], None, &[], None, &[], None);
         assert!(plain.is_ok(), "a frame without the batches renders");
         assert_eq!(plain.map_or(0, |s| s.draw_calls), 2, "the two quads draw twice per-mesh");
         ma.set_batched(bs.batched[0]);
         mb.set_batched(bs.batched[1]);
         let statics = [&ma, &mb];
-        let batched = renderer.render_with(&cam, &[], &statics, Some(&bs), &[], None, &[], None);
+        let batched = renderer.render_with(&cam, &[], &statics, &[], Some(&bs), &[], None, &[], None);
         assert!(batched.is_ok(), "a frame with batched statics renders");
         assert_eq!(batched.map_or(0, |s| s.draw_calls), 1, "the two quads draw once as one batch");
         let device = renderer.device();
@@ -257,7 +257,7 @@ mod gpu_tests {
         ma.set_batched(bs.batched[0]);
         mb.set_batched(bs.batched[1]);
         let statics = [&ma, &mb];
-        let drawn = renderer.render_with(&cam, &[], &statics, Some(&bs), &[], None, &[], None);
+        let drawn = renderer.render_with(&cam, &[], &statics, &[], Some(&bs), &[], None, &[], None);
         assert!(drawn.is_ok(), "a frame with the floor-cell batch renders");
         assert_eq!(drawn.map_or(0, |s| s.draw_calls), 1, "the off-screen floor-cell batch still draws (never culled)");
         // the control: the same quads as non-floor-cell batch, but the batch IS culled off-screen
@@ -274,7 +274,7 @@ mod gpu_tests {
         mc.set_batched(plain.batched[0]);
         md.set_batched(plain.batched[1]);
         let statics = [&mc, &md];
-        let culled = renderer.render_with(&cam, &[], &statics, Some(&plain), &[], None, &[], None);
+        let culled = renderer.render_with(&cam, &[], &statics, &[], Some(&plain), &[], None, &[], None);
         assert!(culled.is_ok(), "a frame with the plain batch renders");
         assert_eq!(culled.map_or(0, |s| s.draw_calls), 0, "the off-screen plain batch is culled");
         let device = renderer.device();
@@ -310,7 +310,7 @@ mod gpu_tests {
         cam.sky_first = false;
         let statics = [&mesh];
         let sky = [&sky_mesh];
-        let rendered = renderer.render_with(&cam, &sky, &statics, None, &[], None, &[], None);
+        let rendered = renderer.render_with(&cam, &sky, &statics, &[], None, &[], None, &[], None);
         assert!(rendered.is_ok(), "a frame with a static and a sky mesh renders");
         assert_eq!(rendered.map_or(0, |s| s.draw_calls), 2, "the static and the sky mesh each draw once");
         let device = renderer.device();
@@ -373,7 +373,7 @@ mod gpu_tests {
         let sky = [&sky_mesh];
         let statics = [&mesh];
         let models = [&model];
-        let rendered = renderer.render_with(&cam, &sky, &statics, None, &models, Some(&particles), &[], None);
+        let rendered = renderer.render_with(&cam, &sky, &statics, &[], None, &models, Some(&particles), &[], None);
         assert!(rendered.is_ok(), "a frame with every draw class renders");
         let device = renderer.device();
         let _ = device.poll(wgpu::PollType::wait_indefinitely());
@@ -415,12 +415,12 @@ mod gpu_tests {
         let sky = [&sky_mesh];
         // (the same two renders the A/B does: per-mesh, then batched)
         let per_mesh = [&mesh];
-        let rendered = renderer.render_with(&cam, &sky, &per_mesh, None, &[], None, &[], None);
+        let rendered = renderer.render_with(&cam, &sky, &per_mesh, &[], None, &[], None, &[], None);
         assert!(rendered.is_ok(), "the per-mesh frame renders");
         let a = renderer.capture().expect("the per-mesh frame reads back");
         mesh.set_batched(true);
         let batched_statics = [&mesh];
-        let rendered = renderer.render_with(&cam, &sky, &batched_statics, Some(&batched), &[], None, &[], None);
+        let rendered = renderer.render_with(&cam, &sky, &batched_statics, &[], Some(&batched), &[], None, &[], None);
         assert!(rendered.is_ok(), "the batched frame renders");
         let b = renderer.capture().expect("the batched frame reads back");
         assert!(a.width > 0 && a.height > 0 && b.width == a.width && b.height == a.height, "both captures are the headless frame size");
@@ -462,12 +462,12 @@ mod gpu_tests {
         // two backdrop pictures, then one: the second frame reuses both slots at the same
         // length, the third reuses the first slot with a smaller list
         renderer.backdrop = vec![(tex.clone(), tri(0.0, 1.0).to_vec()), (tex.clone(), tri(1.0, 2.0).to_vec())];
-        let first = renderer.render_with(&cam, &[], &[], None, &[], None, &[], None);
+        let first = renderer.render_with(&cam, &[], &[], &[], None, &[], None, &[], None);
         assert!(first.is_ok(), "the first frame with a backdrop renders");
-        let second = renderer.render_with(&cam, &[], &[], None, &[], None, &[], None);
+        let second = renderer.render_with(&cam, &[], &[], &[], None, &[], None, &[], None);
         assert!(second.is_ok(), "the second frame with the same backdrop renders");
         renderer.backdrop = vec![(tex.clone(), tri(0.0, 1.0).to_vec())];
-        let third = renderer.render_with(&cam, &[], &[], None, &[], None, &[], None);
+        let third = renderer.render_with(&cam, &[], &[], &[], None, &[], None, &[], None);
         assert!(third.is_ok(), "a frame with a smaller backdrop renders");
         let device = renderer.device();
         let _ = device.poll(wgpu::PollType::wait_indefinitely());
@@ -485,5 +485,108 @@ mod gpu_tests {
         assert_eq!(entries[0].binding, 1);
         assert!(matches!(entries[0].visibility, wgpu::ShaderStages::VERTEX));
         assert!(matches!(entries[0].ty, wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None }));
+    }
+
+    /// The cached strips list is the per-frame list (round 25, DeepSeek reply #2 §3): a
+    /// stage-like spread of blends and late flags, built once by `build_strips`, equals the
+    /// chain the frame used to build every frame — statics' blends 1-3 then 4, the sky's,
+    /// the late meshes opaque then their strips — and the statics prefix is its first
+    /// chains. (Skips with no adapter: the meshes need a real renderer.)
+    #[test]
+    fn build_strips_matches_the_per_frame_list() {
+        let Some((renderer, _)) = pollster::block_on(capture_validation()) else {
+            eprintln!("no adapter: skipping the strips cache test");
+            return;
+        };
+        let tex = renderer.texture(2, 2, &[255, 0, 0, 255, 0, 255, 0, 255, 255, 0, 0, 255, 0, 0, 255, 255]);
+        let quad = [
+            crate::StaticVertex { pos: [-1.0, 0.0, 0.0], uv: [0.0, 0.0], color: [1.0; 4], cell: [0.0; 4], normal: [0.0, 0.0, 1.0, 0.0] },
+            crate::StaticVertex { pos: [1.0, 0.0, 0.0], uv: [1.0, 0.0], color: [1.0; 4], cell: [0.0; 4], normal: [0.0, 0.0, 1.0, 0.0] },
+            crate::StaticVertex { pos: [1.0, 2.0, 0.0], uv: [1.0, 1.0], color: [1.0; 4], cell: [0.0; 4], normal: [0.0, 0.0, 1.0, 0.0] },
+            crate::StaticVertex { pos: [-1.0, 2.0, 0.0], uv: [0.0, 1.0], color: [1.0; 4], cell: [0.0; 4], normal: [0.0, 0.0, 1.0, 0.0] },
+        ];
+        let idx = [0, 1, 2, 0, 2, 3];
+        let statics = vec![
+            renderer.static_mesh(&quad, &idx, tex.clone()),
+            renderer.static_mesh(&quad, &idx, tex.clone()).blended(1),
+            renderer.static_mesh(&quad, &idx, tex.clone()).blended(2),
+            renderer.static_mesh(&quad, &idx, tex.clone()).blended(3),
+            renderer.static_mesh(&quad, &idx, tex.clone()).blended(4),
+            renderer.static_mesh(&quad, &idx, tex.clone()).blended(4).late(),
+        ];
+        let sky = vec![
+            renderer.sorted_mesh(&quad, &idx, tex.clone()),
+            renderer.sorted_mesh(&quad, &idx, tex.clone()).blended(1),
+            renderer.sorted_mesh(&quad, &idx, tex.clone()).blended(2),
+            renderer.sorted_mesh(&quad, &idx, tex.clone()).blended(3),
+            renderer.sorted_mesh(&quad, &idx, tex.clone()).blended(4),
+            renderer.sorted_mesh(&quad, &idx, tex.clone()).late(),
+            renderer.sorted_mesh(&quad, &idx, tex.clone()).blended(4).late(),
+            renderer.sorted_mesh(&quad, &idx, tex.clone()).blended(1).late(),
+            renderer.sorted_mesh(&quad, &idx, tex.clone()).blended(2).late(),
+            renderer.sorted_mesh(&quad, &idx, tex.clone()).blended(3).late(),
+        ];
+        let mut strips = Vec::new();
+        let statics_len = crate::build_strips(&statics, &sky, &mut strips);
+        assert_eq!(statics_len, 4, "the statics part is chains 1-2 (blends 1, 2, 3, 4)");
+        assert_eq!(
+            strips,
+            vec![
+                (0, false, 1),
+                (0, false, 2),
+                (0, false, 3),
+                (0, false, 4),
+                (3, true, 1),
+                (3, true, 2),
+                (3, true, 3),
+                (3, true, 4),
+                (usize::MAX, true, 5),
+                (usize::MAX, true, 6),
+                (3, true, 7),
+                (3, true, 8),
+                (3, true, 9),
+            ],
+            "the cached list is the per-frame chain, in order (blend 0 and the late static are in no chain)"
+        );
+        drop(renderer);
+    }
+
+    /// A frame drawn with the cached strips draws the strips (round 25): one blend-1
+    /// static, one blend-4 static (main + fringe), one blend-2 sky mesh, one late blend-4
+    /// sky mesh (opaque) and one late blend-1 sky mesh — six draws, no validation error.
+    /// (Skips with no adapter.)
+    #[test]
+    fn a_frame_with_the_cached_strips_draws_them() {
+        let Some((mut renderer, log)) = pollster::block_on(capture_validation()) else {
+            eprintln!("no adapter: skipping the cached strips frame test");
+            return;
+        };
+        let tex = renderer.texture(2, 2, &[255, 0, 0, 255, 0, 255, 0, 255, 255, 0, 0, 255, 0, 0, 255, 255]);
+        let quad = [
+            crate::StaticVertex { pos: [-1.0, 0.0, 0.0], uv: [0.0, 0.0], color: [1.0; 4], cell: [0.0; 4], normal: [0.0, 0.0, 1.0, 0.0] },
+            crate::StaticVertex { pos: [1.0, 0.0, 0.0], uv: [1.0, 0.0], color: [1.0; 4], cell: [0.0; 4], normal: [0.0, 0.0, 1.0, 0.0] },
+            crate::StaticVertex { pos: [1.0, 2.0, 0.0], uv: [1.0, 1.0], color: [1.0; 4], cell: [0.0; 4], normal: [0.0, 0.0, 1.0, 0.0] },
+            crate::StaticVertex { pos: [-1.0, 2.0, 0.0], uv: [0.0, 1.0], color: [1.0; 4], cell: [0.0; 4], normal: [0.0, 0.0, 1.0, 0.0] },
+        ];
+        let idx = [0, 1, 2, 0, 2, 3];
+        let statics = vec![renderer.static_mesh(&quad, &idx, tex.clone()).blended(1), renderer.static_mesh(&quad, &idx, tex.clone()).blended(4)];
+        let sky = vec![
+            renderer.sorted_mesh(&quad, &idx, tex.clone()).blended(2),
+            renderer.sorted_mesh(&quad, &idx, tex.clone()).blended(4).late(),
+            renderer.sorted_mesh(&quad, &idx, tex.clone()).blended(1).late(),
+        ];
+        let mut strips = Vec::new();
+        assert_eq!(crate::build_strips(&statics, &sky, &mut strips), 2);
+        let cam = crate::Camera::new(glam::Vec3::new(0.0, 1.0, 5.0), glam::Vec3::new(0.0, 1.0, 0.0), 0.8);
+        let sky_refs: Vec<_> = sky.iter().collect();
+        let statics_refs: Vec<_> = statics.iter().collect();
+        let rendered = renderer.render_with(&cam, &sky_refs, &statics_refs, &strips, None, &[], None, &[], None);
+        assert!(rendered.is_ok(), "a frame with the cached strips renders");
+        assert_eq!(rendered.map_or(0, |s| s.draw_calls), 6, "one main draw (the blend-4 static) plus five strips");
+        let device = renderer.device();
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        let errors = log.take();
+        assert!(errors.is_empty(), "validation errors on the headless device: {errors:?}");
+        drop(renderer);
     }
 }

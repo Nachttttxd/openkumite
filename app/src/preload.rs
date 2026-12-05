@@ -15,10 +15,17 @@
 // and its result is dropped), `retain` drops every pending key a predicate rejects,
 // and a key requested again after a cancel gets a new id, so only the new job's
 // result counts. `poll_one` skips cancelled or superseded results.)
+// (Round 25, from Claude's code reply #8: two workers — one worker takes ~8 s against
+// the 4 s VS window, two take ~4 s, the active pair finishing at ~2 s. `with_workers`
+// shares the job Receiver behind a Mutex, locked only while a worker waits for the
+// next job; `new` stays one worker so the "in order" test stays valid. `WaitGate` is
+// the 20 s deadline for waiting on fight preloads, and `evict_over_cap` caps the
+// actor cache.)
 use std::collections::HashMap;
 use std::hash::Hash;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use web_time::Duration; // (std::time::Duration on native; the app's `started` epoch is a web_time::Instant, so the gate takes this type on both targets)
 
 type Job<V> = Box<dyn FnOnce() -> V + Send>;
 
@@ -47,21 +54,49 @@ impl<K: Eq + Hash + Clone + Send + 'static, V: Send + 'static> Default for Prelo
 impl<K: Eq + Hash + Clone + Send + 'static, V: Send + 'static> Preloader<K, V> {
     #[cfg(not(target_arch = "wasm32"))]
     pub fn new() -> Self {
+        Self::with_workers(1)
+    }
+
+    /// One worker per `workers` (round 25, Claude reply #8 §2): the workers share the job
+    /// Receiver behind a Mutex, locked only while a worker waits for the next job — the
+    /// job itself runs unlocked, so two workers parse two fighters at once. When the
+    /// Preloader is dropped the sender goes away and every worker's `recv` fails, so
+    /// they all exit.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn with_workers(workers: usize) -> Self {
         let (jobs, jobs_rx) = std::sync::mpsc::channel::<(K, u64, Arc<AtomicBool>, Job<V>)>();
         let (done_tx, done) = std::sync::mpsc::channel::<(K, u64, Option<V>)>();
-        let spawned = std::thread::Builder::new().name("preload".into()).spawn(move || {
-            for (key, id, cancelled, job) in jobs_rx {
-                // a job cancelled before it starts never runs; a panicking job reports None
-                let value = if cancelled.load(Ordering::Relaxed) { None } else { std::panic::catch_unwind(std::panic::AssertUnwindSafe(job)).ok() };
-                if done_tx.send((key, id, value)).is_err() {
-                    break;
+        let jobs_rx = Arc::new(std::sync::Mutex::new(jobs_rx));
+        for _ in 0..workers.max(1) {
+            let jobs_rx = Arc::clone(&jobs_rx);
+            let done_tx = done_tx.clone();
+            let spawned = std::thread::Builder::new().name("preload".into()).spawn(move || loop {
+                let next = {
+                    let rx = jobs_rx.lock().unwrap_or_else(|e| e.into_inner());
+                    rx.recv()
+                };
+                match next {
+                    Ok((key, id, cancelled, job)) => {
+                        // a job cancelled before it starts never runs; a panicking job reports None
+                        let value = if cancelled.load(Ordering::Relaxed) { None } else { std::panic::catch_unwind(std::panic::AssertUnwindSafe(job)).ok() };
+                        if done_tx.send((key, id, value)).is_err() {
+                            break;
+                        }
+                    }
+                    Err(_) => break, // the sender is gone
                 }
+            });
+            if let Err(e) = spawned {
+                log::warn!("preload: cannot start a worker thread: {e}");
             }
-        });
-        if let Err(e) = spawned {
-            log::warn!("preload: cannot start the worker thread: {e}");
         }
         Self { pending: HashMap::new(), next_id: 0, jobs, done }
+    }
+
+    /// No threads on wasm: the worker count is ignored and jobs run inside `poll_one`.
+    #[cfg(target_arch = "wasm32")]
+    pub fn with_workers(_workers: usize) -> Self {
+        Self::new()
     }
 
     #[cfg(target_arch = "wasm32")]
@@ -137,6 +172,70 @@ impl<K: Eq + Hash + Clone + Send + 'static, V: Send + 'static> Preloader<K, V> {
             self.pending.remove(&key);
             return Some((key, value));
         }
+    }
+}
+
+/// How many preload workers to run (round 25, Claude reply #8 §2): one less than the
+/// cores, clamped to 1..=2 — two workers take ~4 s against the 4 s VS window, where one
+/// takes ~8 s. A free function, not an associated one: `Preloader::default_workers()`
+/// cannot infer its `K`/`V` (it takes no argument), so the call site would need a
+/// turbofish. On wasm there are no threads, so 1.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn default_workers() -> usize {
+    std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).saturating_sub(1).clamp(1, 2)
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn default_workers() -> usize {
+    1
+}
+
+/// How long a loading screen waits for background jobs (round 25, Claude reply #8 §1b):
+/// waits while `pending`, gives up after `limit` (the caller then cancels the pending
+/// jobs and loads synchronously), and re-arms once nothing is pending. `now` is an elapsed
+/// time from the caller's epoch (the App's `started`); it must never go backwards.
+#[derive(Debug, Clone, Copy)]
+pub struct WaitGate {
+    since: Option<Duration>,
+    gave_up: bool,
+    limit: Duration,
+}
+
+impl WaitGate {
+    pub fn new(limit: Duration) -> Self {
+        Self { since: None, gave_up: false, limit }
+    }
+
+    /// True = keep waiting.
+    pub fn should_wait(&mut self, now: Duration, pending: bool) -> bool {
+        if !pending {
+            self.since = None;
+            self.gave_up = false;
+            return false;
+        }
+        if self.gave_up {
+            return false;
+        }
+        let start = *self.since.get_or_insert(now);
+        if now.saturating_sub(start) >= self.limit {
+            self.gave_up = true;
+            return false;
+        }
+        true
+    }
+}
+
+/// Drop cached actors until at most `cap` remain (round 25, Claude reply #8 §3),
+/// never touching `keep`. Smallest keys first, so the eviction is deterministic. The
+/// cap is picked without data — the next device log's memory numbers will size it.
+pub fn evict_over_cap<K: Ord + Clone + Hash, V>(cache: &mut HashMap<K, V>, keep: &[K], cap: usize) {
+    if cache.len() <= cap {
+        return;
+    }
+    let mut keys: Vec<K> = cache.keys().filter(|k| !keep.contains(k)).cloned().collect();
+    keys.sort();
+    for k in keys.into_iter().take(cache.len() - cap) {
+        cache.remove(&k);
     }
 }
 
@@ -267,5 +366,50 @@ mod tests {
         assert_eq!(p.retain(|k| k % 2 == 0), 2);
         assert!(p.is_pending(&2) && p.is_pending(&4));
         assert!(!p.is_pending(&1) && !p.is_pending(&3));
+    }
+
+    // (Round 25, from Claude's reply #8 §2: two workers run two jobs at the same time.
+    // With one worker the barrier never trips — the drain times out and the assert fails
+    // instead of hanging. Meaningless on wasm, where there are no threads.)
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn two_workers_run_two_jobs_at_the_same_time() {
+        use std::sync::Barrier;
+        let barrier = Arc::new(Barrier::new(2));
+        let mut p = Preloader::with_workers(2);
+        for k in 1..=2u32 {
+            let b = Arc::clone(&barrier);
+            assert!(p.request(k, move || {
+                b.wait();
+                k
+            }));
+        }
+        assert_eq!(drain(&mut p, 2).len(), 2);
+    }
+
+    // (Round 25, from Claude's reply #8 §1b: the gate gives up once at the limit, stays
+    // given up while still pending, and re-arms when nothing is pending.)
+    #[test]
+    fn the_wait_gate_gives_up_once_and_rearms_when_nothing_is_pending() {
+        let s = Duration::from_secs;
+        let mut g = WaitGate::new(s(20));
+        assert!(g.should_wait(s(100), true));
+        assert!(g.should_wait(s(119), true));
+        assert!(!g.should_wait(s(120), true)); // the limit
+        assert!(!g.should_wait(s(121), true)); // stays given up while still pending
+        assert!(!g.should_wait(s(122), false)); // nothing pending: re-armed
+        assert!(g.should_wait(s(123), true)); // a new wait gets a fresh window
+        assert!(!g.should_wait(s(150), false));
+    }
+
+    // (Round 25, from Claude's reply #8 §3: eviction keeps the fight and drops the
+    // smallest keys first.)
+    #[test]
+    fn evict_over_cap_keeps_the_fight_and_drops_the_smallest_first() {
+        let mut cache: HashMap<usize, usize> = (0..5).map(|k| (k, k * 10)).collect();
+        evict_over_cap(&mut cache, &[3], 2);
+        assert_eq!(cache.len(), 2);
+        assert!(cache.contains_key(&3));
+        assert!(cache.contains_key(&4)); // largest non-kept key survives
     }
 }

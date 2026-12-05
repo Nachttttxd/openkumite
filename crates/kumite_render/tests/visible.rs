@@ -23,8 +23,8 @@ fn off_screen_but_on_picture_meshes_add_no_draw_calls_with_shadows() {
     let edge = r.static_mesh(&quad([[2.2, 0.0, 1.5], [2.7, 0.0, 1.5], [2.7, 1.0, 2.0], [2.2, 1.0, 2.0]]), &idx, white.clone());
     let mut cam = Camera::new(Vec3::new(0.0, 1.0, 5.0), Vec3::new(0.0, 1.0, 0.0), 0.8);
     cam.shadow = Some(Shadow { toward: Vec3::new(0.0, 1.0, 0.0), floor: 0.0, colour: Vec3::ZERO, alpha: Some(0.5), around: None });
-    let near = r.render_with(&cam, &[], &[&wall], None, &[], None, &[], None).unwrap();
-    let far = r.render_with(&cam, &[], &[&wall, &edge], None, &[], None, &[], None).unwrap();
+    let near = r.render_with(&cam, &[], &[&wall], &[], None, &[], None, &[], None).unwrap();
+    let far = r.render_with(&cam, &[], &[&wall, &edge], &[], None, &[], None, &[], None).unwrap();
     assert!(near.draw_calls > 0, "the on-screen wall is drawn");
     assert_eq!(near.draw_calls, far.draw_calls, "the off-screen mesh must add no draws (main or floor-shadow)");
 }

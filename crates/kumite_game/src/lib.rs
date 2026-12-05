@@ -629,14 +629,24 @@ pub struct Actor {
 
 impl Actor {
     pub fn load(assets: &Assets, record: usize) -> Result<Self> {
+        // (round 25: timing the shared re-reads against the body, to decide LoadShared —
+        // whether parsing rules/index/moves/roster once per session is worth building.
+        // Four jobs repeat them four times, where the old Game::load did them once for
+        // two models. The device log's load-fighters line times the whole load; these
+        // lines split it. `web_time` because std::time::Instant panics on wasm.)
+        let start = web_time::Instant::now();
         let gd = assets.root.join("gamedata");
         let rules: serde_json::Value = kumite_sim::data::load(&gd.join("rules.json"))?;
         let index: MovesetIndex = kumite_sim::data::load(&gd.join("movesets/index.json"))?;
         // (Tekken Tag: the whole move table is the common set)
         let common = kumite_sim::data::move_count(&gd.join(if rules["dialect"] == "ttt" { "moves.json" } else { "movesets/common.json" }))?;
+        let shared = start.elapsed();
         let (body, moveset) = load_body(assets, record, &rules, &index, common)?;
+        let body_elapsed = start.elapsed() - shared;
         let roster: serde_json::Value = kumite_sim::data::load(&gd.join("roster.json")).unwrap_or_default();
+        let roster_elapsed = start.elapsed() - shared - body_elapsed;
         let character = roster["selections"]["entries"].as_array().into_iter().flatten().find(|e| e["model_record"].as_u64() == Some(record as u64)).and_then(|e| e["character"].as_i64());
+        log::info!("Actor::load record {record}: shared reads {shared:?}, body {body_elapsed:?}, roster {roster_elapsed:?}");
         Ok(Self { body: Arc::new(body), moveset, character })
     }
 }
