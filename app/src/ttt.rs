@@ -3227,6 +3227,88 @@ pub struct Posers {
     /// scale and hands file). `None` = not read yet; `Some(None)` = read and
     /// missing/unparsable (an older pack's: the defaults apply).
     moveset_index: Option<Option<Arc<kumite_sim::data::MovesetIndex>>>,
+    /// The background loader for characters the cursor is about to reach (round 23): one
+    /// worker thread parses them while the user is still on the select, so moving to one
+    /// does not stall the frame for 1.0-1.8 s (the select-load phase, all Phase 1 CPU parse
+    /// — select-gpu is ~0 ms, so only Phase 1 is preloaded). Keyed by model record; a
+    /// finished body is moved into `loaded` by `step`.
+    preload: crate::preload::Preloader<usize, anyhow::Result<Body>>,
+}
+
+/// The per-character values `load_body` reads from the select JSON, owned so a background
+/// job can load the body without borrowing `Data` (round 23: the select Preloader).
+#[derive(Clone, Debug)]
+struct SelectLoad {
+    /// `select.models.motions[id]` (the motion names; the copier's stand-in resolved).
+    names: Value,
+    /// `motions[id]` was null and `id` is the copier (Mokujin stands as another fighter).
+    copier: bool,
+    /// `select.models.heights[id]`.
+    height: Option<f32>,
+    /// `select.models.scales[id]` / 4096.
+    scale: f32,
+    /// `select.models.ops[id]` (the two clips' timed ops).
+    ops: [Vec<[u32; 3]>; 2],
+    /// The moveset entry for `record` (its motion scale and hands file), if the index has it.
+    entry: Option<kumite_sim::data::ModelEntry>,
+}
+
+/// The per-character select values, extracted from the select JSON (`d.raw["select"]`) and
+/// the moveset index. The caller resolves the moveset once (it is cached in `Posers`), so
+/// a background job gets everything it needs as owned values.
+fn select_load(select: &Value, moveset: Option<&kumite_sim::data::MovesetIndex>, record: usize, id: usize) -> SelectLoad {
+    let motions = &select["models"]["motions"];
+    let copier = motions[id].is_null() && id as i64 == kumite_game::COPIER;
+    let names = if copier { motions[kumite_game::COPY_DEFAULT as usize].clone() } else { motions[id].clone() };
+    let height = select["models"]["heights"][id].as_f64().map(|h| h as f32);
+    let scale = select["models"]["scales"][id].as_f64().map_or(1.0, |s| s as f32 / 4096.0);
+    let ops = &select["models"]["ops"][id];
+    let ops: [Vec<[u32; 3]>; 2] = std::array::from_fn(|k| serde_json::from_value(ops[k].clone()).unwrap_or_default());
+    let entry = moveset.and_then(|i| i.models.iter().find(|m| m.model_record == record).cloned());
+    SelectLoad { names, copier, height, scale, ops, entry }
+}
+
+/// Load one select body: the character GLB, its two select motion GLBs, the lift sweep, the
+/// room and the hands. Pure (no `Posers` state): the caller resolves the select values and
+/// the moveset entry, so a background Preloader job can call it with owned inputs. (Round 23:
+/// this is `Posers::load`'s body, moved out verbatim — the synchronous path calls it too.)
+fn load_body(assets: &kumite_assets::Assets, inputs: SelectLoad, record: usize, id: usize) -> anyhow::Result<Body> {
+    let SelectLoad { names, copier, height, scale, ops, entry } = inputs;
+    // (Mokujin has none: the PS2 never stands him on the select, FRONTEND.md 3; here he stands as the fighter he
+    // is until his fight's first draw, 0x8002A40C)
+    let mut ch = assets.character(record)?;
+    ch.select_look();
+    let mut clip = |k: usize| -> anyhow::Result<usize> {
+        let name = names[k].as_str().ok_or_else(|| anyhow::anyhow!("no select motions for character {id}"))?;
+        if ch.clip(name).is_none() {
+            // (a plain clip name only: one with a folder in it would read outside `motions/`)
+            anyhow::ensure!(std::path::Path::new(name).file_name() == Some(name.as_ref()), "a motion that is not a plain name: {name:?}");
+            ch.add_motions(&kumite_fs::read(&assets.root.join("motions").join(format!("{name}.glb")))?)?;
+        }
+        ch.clip(name).ok_or_else(|| anyhow::anyhow!("motions/{name}.glb holds no clip {name}"))
+    };
+    let clips = [clip(0)?, clip(1)?];
+    // (a third value, the Tekken 3 crossover's: the height its standing clip's top is lifted to, so a body shorter
+    // than Tekken Tag's (Gon) is in the picture; Tekken Tag's own stand on the floor)
+    let lift = names[2].as_f64().map_or(0.0, |h| {
+        let frames = ch.clips.get(clips[0]).map_or(0, |c| c.frames);
+        let top = (0..frames).flat_map(|f| ch.pose(clips[0], f, false)).map(|m| m.w_axis.y * 1000.0).fold(0.0, f32::max);
+        (h as f32 - top).max(0.0)
+    });
+    // (the body's height on the select by character, 0x437DE8)
+    // (its model's motion scale, player +0x500, and the select's scale by character, 0x437DA0; an older pack's: 1)
+    let motion = entry.as_ref().and_then(|e| e.motion_scale).unwrap_or(4096);
+    let size = [motion as f32 / 4096.0, scale];
+    let room = Arc::new(room(&ch, clips, size));
+    // (the hands' poses and the clips' timed ops; an older pack's: the fingers as bound)
+    let fingers = entry.and_then(|e| {
+        let h = e.hands.as_ref()?;
+        ch.add_motions(&kumite_fs::read(&assets.root.join("characters").join(&h.file)).ok()?).ok()?;
+        Some((Arc::new(kumite_game::hands::Poses::new(&ch, h)?), Arc::new(ops)))
+    });
+    // (Mokujin's stick and blades as in his fight as that fighter)
+    let hidden = Arc::new(if copier { kumite_game::copy_hidden(&ch, kumite_game::COPY_DEFAULT) } else { Vec::new() });
+    Ok((record, Arc::new(ch), clips, lift, height, size, room, fingers, hidden))
 }
 
 /// The cells (metres) a body's room is counted in.
@@ -3244,6 +3326,19 @@ impl Posers {
     /// One frame of the select `s`: who stands where (a new one, or one just picked, from its first frame), then a frame
     /// on.
     pub fn step(&mut self, assets: &kumite_assets::Assets, d: &Data, roster: &Roster, s: &Select) {
+        // (Round 23: take the finished preloads first — a body the worker parsed while the user
+        // was still on the select joins `loaded`, so moving to it does not stall the frame.)
+        while let Some((record, body)) = self.preload.poll_one() {
+            match body {
+                Some(Ok(body)) => {
+                    if !self.loaded.iter().any(|l| l.0 == record) {
+                        self.loaded.push(body);
+                    }
+                }
+                Some(Err(e)) => log::warn!("select model {record}: the preload failed: {e:#}"),
+                None => log::warn!("select model {record}: the preload panicked"),
+            }
+        }
         let progress = &if s.online.is_some() { Progress::online() } else { progress() };
         let wanted = if d.raw["select"]["models"].is_object() && !quick_select(d, progress) { s.posers(d, roster, progress) } else { vec![] };
         let before = self.shown.len();
@@ -3266,6 +3361,10 @@ impl Posers {
                 }
             }
         }
+        // (Round 23: preload the neighbours of each side's cursor — the characters the next
+        // move can reach — so the next move finds them already parsed. The first visit to a
+        // character still loads synchronously; the win is every move after the first.)
+        self.preload_neighbours(assets, d, roster, s);
         if moved {
             self.keep_apart(d, s.mode);
         }
@@ -3313,53 +3412,41 @@ impl Posers {
     }
 
     /// Model `record` (character `id`) with its select clips (`select.models.motions[id]`), lift and room, loaded once.
+    /// (Round 23: the body moved to `load_body`, so a background Preloader job can load it with
+    /// owned inputs; this keeps the `loaded` cache and the once-per-visit moveset index.)
     fn load(&mut self, assets: &kumite_assets::Assets, d: &Data, record: usize, id: usize) -> anyhow::Result<Body> {
         if let Some(l) = self.loaded.iter().find(|l| l.0 == record) {
             return Ok(l.clone());
         }
-        // (Mokujin has none: the PS2 never stands him on the select, FRONTEND.md 3; here he stands as the fighter he
-        // is until his fight's first draw, 0x8002A40C)
-        let motions = &d.raw["select"]["models"]["motions"];
-        let names = if motions[id].is_null() && id as i64 == kumite_game::COPIER { &motions[kumite_game::COPY_DEFAULT as usize] } else { &motions[id] };
-        let mut ch = assets.character(record)?;
-        ch.select_look();
-        let mut clip = |k: usize| -> anyhow::Result<usize> {
-            let name = names[k].as_str().ok_or_else(|| anyhow::anyhow!("no select motions for character {id}"))?;
-            if ch.clip(name).is_none() {
-                // (a plain clip name only: one with a folder in it would read outside `motions/`)
-                anyhow::ensure!(std::path::Path::new(name).file_name() == Some(name.as_ref()), "a motion that is not a plain name: {name:?}");
-                ch.add_motions(&kumite_fs::read(&assets.root.join("motions").join(format!("{name}.glb")))?)?;
-            }
-            ch.clip(name).ok_or_else(|| anyhow::anyhow!("motions/{name}.glb holds no clip {name}"))
-        };
-        let clips = [clip(0)?, clip(1)?];
-        // (a third value, the Tekken 3 crossover's: the height its standing clip's top is lifted to, so a body shorter
-        // than Tekken Tag's (Gon) is in the picture; Tekken Tag's own stand on the floor)
-        let lift = names[2].as_f64().map_or(0.0, |h| {
-            let frames = ch.clips.get(clips[0]).map_or(0, |c| c.frames);
-            let top = (0..frames).flat_map(|f| ch.pose(clips[0], f, false)).map(|m| m.w_axis.y * 1000.0).fold(0.0, f32::max);
-            (h as f32 - top).max(0.0)
-        });
-        // (the body's height on the select by character, 0x437DE8)
-        let height = d.raw["select"]["models"]["heights"][id].as_f64().map(|h| h as f32);
-        // (its model's motion scale, player +0x500, and the select's scale by character, 0x437DA0; an older pack's: 1)
-        let entry = self.moveset_index(assets).and_then(|i| i.models.iter().find(|m| m.model_record == record).cloned());
-        let motion = entry.as_ref().and_then(|e| e.motion_scale).unwrap_or(4096);
-        let size = [motion as f32 / 4096.0, d.raw["select"]["models"]["scales"][id].as_f64().map_or(1.0, |s| s as f32 / 4096.0)];
-        let room = Arc::new(room(&ch, clips, size));
-        // (the hands' poses and the clips' timed ops; an older pack's: the fingers as bound)
-        let ops = &d.raw["select"]["models"]["ops"][id];
-        let ops: [Vec<[u32; 3]>; 2] = std::array::from_fn(|k| serde_json::from_value(ops[k].clone()).unwrap_or_default());
-        let fingers = entry.and_then(|e| {
-            let h = e.hands.as_ref()?;
-            ch.add_motions(&kumite_fs::read(&assets.root.join("characters").join(&h.file)).ok()?).ok()?;
-            Some((Arc::new(kumite_game::hands::Poses::new(&ch, h)?), Arc::new(ops)))
-        });
-        // (Mokujin's stick and blades as in his fight as that fighter)
-        let hidden = Arc::new(if motions[id].is_null() && id as i64 == kumite_game::COPIER { kumite_game::copy_hidden(&ch, kumite_game::COPY_DEFAULT) } else { Vec::new() });
-        let body = (record, Arc::new(ch), clips, lift, height, size, room, fingers, hidden);
+        let moveset = self.moveset_index(assets);
+        let body = load_body(assets, select_load(&d.raw["select"], moveset.as_deref(), record, id), record, id)?;
         self.loaded.push(body.clone());
         Ok(body)
+    }
+
+    /// Ask the background loader for the characters each side's cursor can reach next (round 23).
+    /// A side's cursor is a slot in `d.slots` (the grid; `Slot.next` is Up/Down/Left/Right), and a
+    /// hovered character is shown as its first costume — the same mapping `posers` uses — so the
+    /// preload is for the record the next move would want. Skipped: records already loaded or
+    /// pending, RANDOM/None slots, and sides that are done (their picks are fixed).
+    fn preload_neighbours(&mut self, assets: &kumite_assets::Assets, d: &Data, roster: &Roster, s: &Select) {
+        let moveset = self.moveset_index(assets);
+        for side in s.sides.iter().filter(|side| side.player.is_some() && !side.done) {
+            let Some(cursor) = d.slots.get(side.cursor) else { continue };
+            for &next in cursor.next.iter().flatten() {
+                let Some(slot) = d.slots.get(next) else { continue };
+                let Some(c) = slot.character else { continue };
+                let Some(id) = roster.index_of(c) else { continue };
+                // (the hovered character: the first costume, as `posers` maps a hover)
+                let Some(record) = roster.by_id(c).and_then(|ch| ch.costumes.first().copied()) else { continue };
+                if self.loaded.iter().any(|l| l.0 == record) || self.preload.is_pending(&record) {
+                    continue;
+                }
+                let inputs = select_load(&d.raw["select"], moveset.as_deref(), record, id);
+                let owned_assets = assets.clone();
+                self.preload.request(record, move || load_body(&owned_assets, inputs, record, id));
+            }
+        }
     }
 
     /// Each one's node matrices and placement (metres): a pick's pose (alias 3) once, then alias 0 over and over, at
@@ -7156,5 +7243,53 @@ mod tests {
         assert!(empty.moveset_index(&bare_assets).is_none());
         assert!(empty.moveset_index.is_some(), "the miss is cached");
         let _ = std::fs::remove_dir_all(&bare);
+    }
+
+    /// `select_load` extracts the per-character values the background job needs: the motion
+    /// names, height, scale and ops from the select JSON, and the moveset entry for the record
+    /// (or the defaults when the index has none).
+    #[test]
+    fn select_load_extracts_the_per_character_values() {
+        let select = serde_json::json!({
+            "models": {
+                "motions": [["stand.glb", "pick.glb", 0.0], ["other.glb", "pick2.glb", 1.5]],
+                "heights": [null, 1.75],
+                "scales": [4096, 2048],
+                "ops": [[[], []], [[[1, 2, 3]], []]],
+            }
+        });
+        let moveset = kumite_sim::data::MovesetIndex {
+            models: vec![kumite_sim::data::ModelEntry {
+                model_record: 7,
+                glb: "m.glb".to_string(),
+                moveset_file: "s.json".to_string(),
+                moveset_id: 1,
+                hands: None,
+                face: None,
+                motion_scale: Some(2048),
+            }],
+        };
+        let got = select_load(&select, Some(&moveset), 7, 1);
+        assert_eq!(got.names, serde_json::json!(["other.glb", "pick2.glb", 1.5]));
+        assert!(!got.copier, "not the copier");
+        assert_eq!(got.height, Some(1.75));
+        assert_eq!(got.scale, 0.5, "2048 / 4096");
+        assert_eq!(got.ops, [vec![[1, 2, 3]], vec![]]);
+        assert_eq!(got.entry.as_ref().and_then(|e| e.motion_scale), Some(2048));
+        // (a character the index has no entry for: the defaults apply, no entry)
+        let plain = select_load(&select, Some(&moveset), 99, 0);
+        assert_eq!(plain.names, serde_json::json!(["stand.glb", "pick.glb", 0.0]));
+        assert_eq!(plain.height, None);
+        assert_eq!(plain.scale, 1.0, "4096 / 4096");
+        assert!(plain.entry.is_none());
+        // (the copier: no motions of his own, so he stands as the fighter he is — COPY_DEFAULT's names)
+        let mut motions = vec![serde_json::json!(["stand.glb", "pick.glb", 0.0]); 16];
+        motions[kumite_game::COPY_DEFAULT as usize] = serde_json::json!(["stand9.glb", "pick9.glb", 0.0]);
+        motions[kumite_game::COPIER as usize] = serde_json::Value::Null;
+        let copier = serde_json::json!({ "models": { "motions": motions, "heights": [], "scales": [], "ops": [] } });
+        let got = select_load(&copier, None, 7, kumite_game::COPIER as usize);
+        assert!(got.copier, "the copier");
+        assert_eq!(got.names, serde_json::json!(["stand9.glb", "pick9.glb", 0.0]));
+        assert!(got.entry.is_none(), "no moveset: no entry");
     }
 }

@@ -186,8 +186,8 @@ mod gpu_tests {
         let mut ma = renderer.static_mesh(&qa, &idx, tex.clone());
         let mut mb = renderer.static_mesh(&qb, &idx, tex.clone());
         let inputs = [
-            crate::batched_statics::BatchInput { texture: &tex, blend: 0, flags: 0, bounds: ma.bounds(), vertices: &qa, indices: Some(&idx) },
-            crate::batched_statics::BatchInput { texture: &tex, blend: 0, flags: 0, bounds: mb.bounds(), vertices: &qb, indices: Some(&idx) },
+            crate::batched_statics::BatchInput { texture: &tex, blend: 0, flags: 0, cells: false, bounds: ma.bounds(), vertices: &qa, indices: Some(&idx) },
+            crate::batched_statics::BatchInput { texture: &tex, blend: 0, flags: 0, cells: false, bounds: mb.bounds(), vertices: &qb, indices: Some(&idx) },
         ];
         let limits = crate::static_batch::BatchLimits { cell_size: 10.0, max_vertices: 65_535, max_indices: 600_000 };
         let bs = renderer.build_batches(&inputs, limits, true).expect("two same-material quads batch");
@@ -206,6 +206,77 @@ mod gpu_tests {
         let batched = renderer.render_with(&cam, &[], &statics, Some(&bs), &[], None, &[], None);
         assert!(batched.is_ok(), "a frame with batched statics renders");
         assert_eq!(batched.map_or(0, |s| s.draw_calls), 1, "the two quads draw once as one batch");
+        let device = renderer.device();
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        let errors = log.take();
+        assert!(errors.is_empty(), "validation errors on the headless device: {errors:?}");
+        drop(renderer);
+    }
+
+    /// Regression (round 23): floor-cell statics batch, and their batch is never culled. Every
+    /// stage mesh on device has `cell.w > 0.5`, so the old input filter (which excluded
+    /// floor-cell meshes) gave the batcher 0 meshes and 0 batches on every stage while the
+    /// stage held thousands of meshes — the "batching never engaged" the device log proved.
+    /// Two off-screen floor-cell quads merge into one batch (marked `cells`), and the batch
+    /// still draws when its bounds are off-screen (the shader moves its vertices by whole
+    /// windows, so its bounds do not say where it is drawn — the per-mesh `cells` flag's
+    /// treatment); the same quads as non-floor-cell batch into a batch that IS culled
+    /// off-screen. (Skips with no adapter.)
+    #[test]
+    fn floor_cell_statics_batch_and_are_never_culled() {
+        let Some((mut renderer, log)) = pollster::block_on(capture_validation()) else {
+            eprintln!("no adapter: skipping the floor-cell batch test");
+            return;
+        };
+        let tex = renderer.texture(2, 2, &[255, 0, 0, 255, 0, 255, 0, 255, 255, 0, 0, 255, 0, 0, 255, 255]);
+        // past the right edge, as the no_cull test: at 5 m ahead the half-width is 2.11 m
+        let quad = |x0: f32, x1: f32, w: f32| {
+            [
+                crate::StaticVertex { pos: [x0, 0.0, 0.0], uv: [0.0, 0.0], color: [1.0; 4], cell: [0.0, 0.0, 0.0, w], normal: [0.0, 0.0, 1.0, 0.0] },
+                crate::StaticVertex { pos: [x1, 0.0, 0.0], uv: [1.0, 0.0], color: [1.0; 4], cell: [0.0, 0.0, 0.0, w], normal: [0.0, 0.0, 1.0, 0.0] },
+                crate::StaticVertex { pos: [x1, 2.0, 0.0], uv: [1.0, 1.0], color: [1.0; 4], cell: [0.0, 0.0, 0.0, w], normal: [0.0, 0.0, 1.0, 0.0] },
+                crate::StaticVertex { pos: [x0, 2.0, 0.0], uv: [0.0, 1.0], color: [1.0; 4], cell: [0.0, 0.0, 0.0, w], normal: [0.0, 0.0, 1.0, 0.0] },
+            ]
+        };
+        let idx = [0, 1, 2, 0, 2, 3];
+        let limits = crate::static_batch::BatchLimits { cell_size: 10.0, max_vertices: 65_535, max_indices: 600_000 };
+        let cam = crate::Camera::new(glam::Vec3::new(0.0, 1.0, 5.0), glam::Vec3::new(0.0, 1.0, 0.0), 0.8);
+        // floor-cell (cell.w = 1): they batch, the batch is marked cells, and it draws off-screen
+        let (qa, qb) = (quad(4.0, 5.0, 1.0), quad(5.0, 6.0, 1.0));
+        let mut ma = renderer.static_mesh(&qa, &idx, tex.clone());
+        let mut mb = renderer.static_mesh(&qb, &idx, tex.clone());
+        let inputs = [
+            crate::batched_statics::BatchInput { texture: &tex, blend: 0, flags: 0, cells: true, bounds: ma.bounds(), vertices: &qa, indices: Some(&idx) },
+            crate::batched_statics::BatchInput { texture: &tex, blend: 0, flags: 0, cells: true, bounds: mb.bounds(), vertices: &qb, indices: Some(&idx) },
+        ];
+        let bs = renderer.build_batches(&inputs, limits, true).expect("two floor-cell quads batch");
+        assert_eq!(bs.stats.batches, 1, "the two floor-cell quads merge into one batch");
+        assert_eq!(bs.batched, vec![true, true], "both floor-cell meshes are drawn by the batch");
+        assert_eq!(bs.batches.len(), 1, "one batch");
+        assert!(bs.batches[0].cells, "the batch holding floor-cell meshes is marked cells");
+        ma.set_batched(bs.batched[0]);
+        mb.set_batched(bs.batched[1]);
+        let statics = [&ma, &mb];
+        let drawn = renderer.render_with(&cam, &[], &statics, Some(&bs), &[], None, &[], None);
+        assert!(drawn.is_ok(), "a frame with the floor-cell batch renders");
+        assert_eq!(drawn.map_or(0, |s| s.draw_calls), 1, "the off-screen floor-cell batch still draws (never culled)");
+        // the control: the same quads as non-floor-cell batch, but the batch IS culled off-screen
+        let (qc, qd) = (quad(4.0, 5.0, 0.0), quad(5.0, 6.0, 0.0));
+        let mut mc = renderer.static_mesh(&qc, &idx, tex.clone());
+        let mut md = renderer.static_mesh(&qd, &idx, tex.clone());
+        let inputs = [
+            crate::batched_statics::BatchInput { texture: &tex, blend: 0, flags: 0, cells: false, bounds: mc.bounds(), vertices: &qc, indices: Some(&idx) },
+            crate::batched_statics::BatchInput { texture: &tex, blend: 0, flags: 0, cells: false, bounds: md.bounds(), vertices: &qd, indices: Some(&idx) },
+        ];
+        let plain = renderer.build_batches(&inputs, limits, true).expect("two plain quads batch");
+        assert_eq!(plain.stats.batches, 1, "the two plain quads merge into one batch");
+        assert!(!plain.batches[0].cells, "the plain batch is not marked cells");
+        mc.set_batched(plain.batched[0]);
+        md.set_batched(plain.batched[1]);
+        let statics = [&mc, &md];
+        let culled = renderer.render_with(&cam, &[], &statics, Some(&plain), &[], None, &[], None);
+        assert!(culled.is_ok(), "a frame with the plain batch renders");
+        assert_eq!(culled.map_or(0, |s| s.draw_calls), 0, "the off-screen plain batch is culled");
         let device = renderer.device();
         let _ = device.poll(wgpu::PollType::wait_indefinitely());
         let errors = log.take();
@@ -334,7 +405,7 @@ mod gpu_tests {
         let bounds = [glam::Vec3::new(-1.0, 0.0, 0.0), glam::Vec3::new(1.0, 2.0, 0.0)];
         let batched = renderer
             .build_batches(
-                &[crate::batched_statics::BatchInput { texture: &tex, blend: 0, flags: 0, bounds, vertices: &quad, indices: Some(&indices) }],
+                &[crate::batched_statics::BatchInput { texture: &tex, blend: 0, flags: 0, cells: false, bounds, vertices: &quad, indices: Some(&indices) }],
                 cfg.limits(crate::static_batch::auto_cell_size(&[bounds], cfg.tiles)),
                 cfg.hazards,
             )

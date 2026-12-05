@@ -1657,6 +1657,21 @@ impl App {
         self.roster.ttt.as_ref().and_then(|_| ttt::arcade_file(stage))
     }
 
+    /// Whether a stage mesh of `blend` with these converted vertices goes into the batcher, and
+    /// whether it is a floor-cell mesh. Only blend 0 (opaque) and 4 (cut-out) batch
+    /// (`static_batch::batchable`); a floor-cell mesh (any vertex's `cell.w > 0.5`) batches too
+    /// and its batch is never culled — the shader moves its vertices by whole windows, so a
+    /// batch's bounds would misjudge it (the same cell test `static_mesh` uses). Round 23: every
+    /// stage mesh on device has `cell.w > 0.5`, so excluding floor-cell meshes emptied the
+    /// batcher entirely (0 meshes in, 0 batches out, on every stage) while the stage held
+    /// thousands of meshes.
+    fn batch_cells(blend: u8, vertices: &[kumite_render::StaticVertex]) -> Option<bool> {
+        if !kumite_render::static_batch::batchable(blend, false, false, false) {
+            return None;
+        }
+        Some(vertices.iter().any(|v| v.cell[3] > 0.5))
+    }
+
     /// A stage's meshes and the effect atlas (no fighters yet).
     fn stage_scene(&self, r: &Renderer, stage: usize) -> Scene {
         self.stage_scene_with(r, stage, false, false, &|p| p)
@@ -1876,21 +1891,18 @@ impl App {
                             for (i, ((m, v), s)) in st.meshes.iter().zip(&convs).zip(&scene.statics).enumerate() {
                                 // statics only: static_mesh sets sorted=None, spin=None, late=false,
                                 // first=false by construction (sky meshes use sorted_mesh, and only
-                                // they ever move) — so only blend and cells decide here. A floor-cell
-                                // mesh is never batchable: its vertices are moved by whole windows, so
-                                // a batch's bounds would misjudge it (the same cell test static_mesh
-                                // uses). Flat is fine: it only gates the glow colour pass, which never
-                                // sees blend 0/4.
-                                if !kumite_render::static_batch::batchable(m.blend, false, false, false) {
-                                    continue;
-                                }
-                                if v.iter().any(|x| x.cell[3] > 0.5) {
-                                    continue;
-                                }
+                                // they ever move) — so only blend decides here. A floor-cell mesh
+                                // batches too (round 23: every stage mesh on device has cell.w > 0.5,
+                                // so excluding them emptied the batcher entirely); its batch is never
+                                // culled, because its vertices are moved by whole windows and a batch's
+                                // bounds would misjudge it. Flat is fine: it only gates the glow colour
+                                // pass, which never sees blend 0/4.
+                                let Some(cells) = Self::batch_cells(m.blend, v) else { continue };
                                 inputs.push(kumite_render::batched_statics::BatchInput {
                                     texture: &tex[m.texture],
                                     blend: m.blend,
                                     flags: 0,
+                                    cells,
                                     bounds: s.bounds(),
                                     vertices: v,
                                     indices: Some(&m.indices),
@@ -9873,7 +9885,13 @@ fn log_menu(ctx: &egui::Context, open: &mut bool, export_msg: &mut Option<String
                 *export_msg = Some(match std::fs::read(crate::filelog::log_path()) {
                     Ok(bytes) => match crate::android::save_to_downloads(crate::filelog::LOG_FILE, &bytes) {
                         Some(path) => format!("saved to {path}"),
-                        None => format!("could not save to Downloads — the log is at {}", crate::filelog::log_path().display()),
+                        None => {
+                            // (round 23: the save's failure used to leave nothing in the log file —
+                            // the JNI error above names the cause, but nothing tied it to this tap.
+                            // Log the tap, so the next failure is diagnosable from the file.)
+                            log::error!("log export: save to Downloads failed (see the JNI error above, if any); the log is at {}", crate::filelog::log_path().display());
+                            format!("could not save to Downloads — the log is at {}", crate::filelog::log_path().display())
+                        }
                     },
                     Err(e) => format!("no log file yet ({e}) — turn logging on first"),
                 });
@@ -10816,5 +10834,27 @@ mod tests {
         }
         assert_eq!(format!("{:?}", fresh.state), format!("{:?}", hud.state));
         assert_ne!(format!("{:?}", reset.state), format!("{:?}", hud.state), "a reset HUD shows other bars");
+    }
+
+    /// Round 23: a floor-cell mesh batches (and its batch is never culled). Every stage mesh
+    /// on device has `cell.w > 0.5`, so the old filter (which excluded floor-cell meshes)
+    /// gave the batcher 0 meshes on every stage — this test fails if that exclusion comes
+    /// back. Blend 1/2/3/5 never batch; blend 0/4 do, floor-cell or not.
+    #[test]
+    fn floor_cell_meshes_batch() {
+        let v = |w: f32| vec![kumite_render::StaticVertex { pos: [0.0; 3], uv: [0.0; 2], color: [1.0; 4], cell: [0.0, 0.0, 0.0, w], normal: [0.0, 0.0, 1.0, 0.0] }];
+        // a floor-cell mesh (cell.w = 1) batches, and is marked as one
+        assert_eq!(super::App::batch_cells(0, &v(1.0)), Some(true), "blend 0 + floor-cell batches");
+        assert_eq!(super::App::batch_cells(4, &v(1.0)), Some(true), "blend 4 + floor-cell batches");
+        // a plain mesh batches too, and is not marked as floor-cell
+        assert_eq!(super::App::batch_cells(0, &v(0.0)), Some(false), "blend 0 + plain batches");
+        assert_eq!(super::App::batch_cells(4, &v(0.0)), Some(false), "blend 4 + plain batches");
+        // the blended kinds never batch, floor-cell or not
+        for blend in [1, 2, 3, 5] {
+            assert_eq!(super::App::batch_cells(blend, &v(1.0)), None, "blend {blend} never batches");
+            assert_eq!(super::App::batch_cells(blend, &v(0.0)), None, "blend {blend} never batches");
+        }
+        // no vertices: not a floor-cell mesh (no vertex has cell.w > 0.5)
+        assert_eq!(super::App::batch_cells(0, &[]), Some(false), "no vertices: not floor-cell");
     }
 }

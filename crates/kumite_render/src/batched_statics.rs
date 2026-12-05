@@ -8,9 +8,10 @@
 //! static meshes are already in world space; `Texture` and `StaticVertex` are `crate::Texture`
 //! and `crate::StaticVertex`; the static pipeline's layout includes group 2 (the spin layout,
 //! lib.rs:1104), so the shared identity spin group binds there, though `vs_static` never reads
-//! it; a batch's vertices keep their `cell.w`, so a floor-cell mesh would still be moved by
-//! whole windows — but such a mesh is never passed (its bounds do not cover where it is drawn,
-//! so a batch's bounds cull would misjudge it).
+//! it; a batch's vertices keep their `cell.w`, so a floor-cell mesh is still moved by whole
+//! windows — and a batch holding one is never culled (its bounds do not cover where it is
+//! drawn, so a batch's bounds cull would misjudge it; round 23 — every stage mesh on device
+//! has `cell.w > 0.5`, so excluding floor-cell meshes emptied the batcher entirely).
 //!
 //! What the draw loops branch on, and where it lands: `blend` is in the key (0 or 4 only);
 //! `late`/`first` are always false for statics (only `sorted_mesh` sky meshes set them, via
@@ -27,14 +28,17 @@ use std::sync::Arc;
 use wgpu::util::DeviceExt as _;
 
 /// What the stage loader already has for one batchable mesh. Only pass meshes for which
-/// `static_batch::batchable(..)` is true, and never a floor-cell mesh (any vertex with
-/// `cell.w > 0.5`: its bounds do not cover where the shader moves it). Everything else the
-/// draw loops branch on (`first`, `late`, `flat`, ...) must be encoded in `flags`, or the mesh
-/// must not be passed.
+/// `static_batch::batchable(..)` is true. `cells` marks a floor-cell mesh (any vertex with
+/// `cell.w > 0.5`): its bounds do not cover where the shader moves it, so a batch holding
+/// one is never culled — the same treatment the per-mesh `cells` flag gets. Everything else
+/// the draw loops branch on (`first`, `late`, `flat`, ...) must be encoded in `flags`, or the
+/// mesh must not be passed.
 pub struct BatchInput<'a> {
     pub texture: &'a Arc<Texture>,
     pub blend: u8,
     pub flags: u8,
+    /// A floor-cell mesh (any vertex's `cell.w > 0.5`): its batch is never culled.
+    pub cells: bool,
     pub bounds: [Vec3; 2],
     pub vertices: &'a [StaticVertex],
     pub indices: Option<&'a [u32]>,
@@ -49,6 +53,9 @@ pub struct GpuBatch {
     pub format: wgpu::IndexFormat,
     pub count: u32,
     pub bounds: [Vec3; 2],
+    /// A floor-cell mesh is in this batch (round 23): its bounds do not cover where the shader
+    /// moves it, so the batch is never culled — the per-mesh `cells` flag's treatment.
+    pub cells: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -124,6 +131,9 @@ impl BatchedStatics {
             let vbuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("static batch vertices"), contents: &b.vertices, usage: wgpu::BufferUsages::VERTEX });
             let ibuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("static batch indices"), contents: packed.bytes(), usage: wgpu::BufferUsages::INDEX });
             vertex_bytes += b.vertices.len() as u64;
+            // (round 23: a batch holding a floor-cell mesh is never culled — its bounds do not
+            // cover where the shader moves it. The members are input indices, as `batched` above.)
+            let cells = b.members.iter().any(|&m| inputs.get(m).is_some_and(|i| i.cells));
             batches.push(GpuBatch {
                 key: b.key,
                 blend: static_batch::blend_of(b.key),
@@ -133,6 +143,7 @@ impl BatchedStatics {
                 format,
                 count: u32::try_from(packed.len()).unwrap_or(u32::MAX),
                 bounds: b.bounds,
+                cells,
             });
         }
         loose.sort_unstable();
@@ -162,7 +173,9 @@ impl BatchedStatics {
         }
         let mut counts = DrawCounts::default();
         for b in self.batches.iter().filter(|b| b.blend == blend) {
-            if cull && crate::off_screen(b.bounds, Mat4::IDENTITY, view_proj) {
+            // (round 23: a batch holding a floor-cell mesh is never culled — its bounds do not
+            // cover where the shader moves it, the per-mesh `cells` flag's treatment.)
+            if cull && !b.cells && crate::off_screen(b.bounds, Mat4::IDENTITY, view_proj) {
                 counts.culled += 1;
                 continue;
             }
@@ -178,10 +191,12 @@ impl BatchedStatics {
     /// General form of `draw` for any pass that draws opaque / cut-out statics with the static
     /// vertex layout (round 14, from Claude's code reply #4). `keep` decides per batch (cull
     /// against the picture this pass renders to); `texture` is Some for passes that bind
-    /// group 1 (main, glow depth) and None for passes that do not (floor shadow). Does not
-    /// touch group 2: no static pipeline the callers use declares it (round 20's layout split),
-    /// so there is nothing to bind — the floor-shadow and glow-depth passes bind no spin group
-    /// at their start any more.
+    /// group 1 (main, glow depth) and None for passes that do not (floor shadow). A batch
+    /// holding a floor-cell mesh is always kept (round 23: its bounds do not cover where the
+    /// shader moves it, so neither the picture cull nor the off-screen cull can judge it —
+    /// the per-mesh `cells` flag's treatment). Does not touch group 2: no static pipeline
+    /// the callers use declares it (round 20's layout split), so there is nothing to bind —
+    /// the floor-shadow and glow-depth passes bind no spin group at their start any more.
     pub fn draw_with(
         &self,
         pass: &mut wgpu::RenderPass<'_>,
@@ -192,7 +207,7 @@ impl BatchedStatics {
         let mut state = DrawState::default(); // fresh: the caller has just set the pipeline
         let mut counts = DrawCounts::default();
         for b in self.batches.iter().filter(|b| blend_ok(b.blend)) {
-            if !keep(b) {
+            if !b.cells && !keep(b) {
                 counts.culled += 1;
                 continue;
             }

@@ -508,7 +508,12 @@ fn java<T>(android: &AndroidApp, f: impl FnOnce(&mut jni::Env, &JObject) -> jni:
 /// and the `java()` pattern above, and every failure is logged, never a panic.
 #[cfg(target_os = "android")]
 pub fn save_to_downloads(name: &str, bytes: &[u8]) -> Option<String> {
-    let android = ANDROID_APP.get()?;
+    // (round 23: a missing app used to fail silently — the menu showed "could not save"
+    // with nothing in the log file. Log it, so the next failure names its cause.)
+    let Some(android) = ANDROID_APP.get() else {
+        log::error!("log export: save to Downloads failed: the Android app was never registered");
+        return None;
+    };
     java(android, |env, activity| {
         // the ContentResolver, to insert and write with
         let resolver = env.call_method(activity, jni_str!("getContentResolver"), jni_sig!("()Landroid/content/ContentResolver;"), &[])?.l()?;
@@ -519,7 +524,7 @@ pub fn save_to_downloads(name: &str, bytes: &[u8]) -> Option<String> {
         let put = |env: &mut jni::Env, key: &str, value: &str| -> jni::errors::Result<()> {
             let key = env.new_string(key)?;
             let value = env.new_string(value)?;
-            env.call_method(&values, jni_str!("put"), jni_sig!("(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;"), &[JValue::Object(key.as_ref()), JValue::Object(value.as_ref())])?;
+            env.call_method(&values, jni_str!("put"), jni_sig!("(Ljava/lang/String;Ljava/lang/String;)V"), &[JValue::Object(key.as_ref()), JValue::Object(value.as_ref())])?;
             Ok(())
         };
         put(env, "_display_name", name)?;

@@ -2086,10 +2086,15 @@ impl Renderer {
         let view = cam.view();
         let view_proj = proj * view;
         let sky_view_proj = proj * Mat4::from_scale(Vec3::new(1.0, cam.sky_y_scale, 1.0)) * view * cam.sky;
+        // (round 23: prep is the slow phase on device — 45.7 ms of a 98.9 ms frame on the
+        // 10 fps arcade fight — so it is split here: the sort, the strips list, and the
+        // visible cull each get their own span, and the next log names the culprit.)
+        diag::mark(&mut self.profiler, "prep-sort");
         // the drum's panels in the order the game's ordering table draws them: far first
         for m in sky {
             self.sort_mesh(m, sky_view_proj, cam.sky_cull);
         }
+        diag::mark(&mut self.profiler, "prep-strips");
         // (the strips in draw order, in the scratch: the stage's meshes, non-4 then 4s, then the sky's;
         // then the late meshes, opaque with the stage's depth, then their own strips — two fresh Vecs
         // over the whole list per frame before. Filled here, before the closures below borrow `self`,
@@ -2113,6 +2118,7 @@ impl Renderer {
         // passes all test the same bounds through the same floor and view_proj — one off_screen per
         // static per frame instead of one per pass; `no_cull` marks every static visible, so the
         // passes all draw it — the culling A/B)
+        diag::mark(&mut self.profiler, "prep-visible");
         if tog.no_cull {
             self.visible.clear();
             self.visible.resize(statics.len(), true);
