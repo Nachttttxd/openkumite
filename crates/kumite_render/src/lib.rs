@@ -526,6 +526,17 @@ pub struct StaticMesh {
     /// to the previous call's. A `RefCell` because `sort_mesh` takes the mesh by shared
     /// reference; the render thread is the only reader, so no lock is needed.
     sort_meter: std::cell::RefCell<crate::sort_cache::SortSkipMeter>,
+    /// Per-triangle vertex sums, cached by generation (round 26): the centroid depth key
+    /// needs `p_a + p_b + p_c` per triangle, computed once per generation instead of once
+    /// per frame. `None` until the first cull-off sort.
+    centroids: std::cell::RefCell<Option<(u64, Vec<Vec3>)>>,
+    /// What `ibuf` holds (round 26): the last index list written, so the write is skipped
+    /// when the order is unchanged.
+    last_indices: std::cell::RefCell<Vec<u32>>,
+    /// How many `sort_mesh` calls left the index order unchanged (write skipped) / rewrote
+    /// it (round 26): logged once a second with the sort-skip line.
+    order_same: std::cell::Cell<u64>,
+    order_changed: std::cell::Cell<u64>,
     /// Drawn by a [`batched_statics::BatchedStatics`] batch instead of the per-mesh loop (round 13):
     /// set at stage load for batchable meshes, when batching is enabled. The mesh's own buffers
     /// stay — the floor-shadow and glow passes still draw it individually.
@@ -709,6 +720,17 @@ pub fn build_strips(statics: &[StaticMesh], sky: &[StaticMesh], strips: &mut Vec
     // the statics part is a prefix (chains 1-2, all `false`): the first sky entry's index
     strips.iter().position(|(_, is_sky, _)| *is_sky).unwrap_or(strips.len())
 }
+
+/// Whether a static mesh's strip is off-screen under the CPU cell cull (round 26,
+/// DeepSeek reply #2, MEASURE-FIRST): the same predicate the would-cull count uses, run
+/// per strip inside the strips pass. The cull itself is gated behind `STRIP_CELL_CULL`
+/// below — `false` until the device log shows a material count, so this is a probe only.
+fn strip_cell_culled(m: &StaticMesh, win: &cell_cull::CellWindow, floor: Mat4, view_proj: Mat4) -> bool {
+    cell_cull::cell_mesh_off(m.bounds, m.cell_span, win, floor, view_proj)
+}
+
+/// Measure-first. Flip to `true` only after the probe log shows a material count.
+const STRIP_CELL_CULL: bool = false;
 
 /// Whether the points lie level ([`StaticMesh::flat`]).
 fn level(vertices: &[StaticVertex]) -> bool {
@@ -914,10 +936,10 @@ pub struct Renderer {
     shadow_map_pipelines: Vec<wgpu::RenderPipeline>,
     /// This frame's blob shadows ([`Renderer::set_blob_shadows`]).
     blobs: Vec<StaticVertex>,
-    /// Scratch for [`Renderer::sort_mesh`] (reused across frames, grown as needed): a sky mesh's clip
-    /// positions, its far-to-near triangle order, and the rebuilt indices.
-    sort_clip: Vec<glam::Vec4>,
-    sort_order: Vec<(f32, [u32; 3])>,
+    /// Scratch for [`Renderer::sort_mesh`] (round 26, [`sort_order::SortScratch`]: reused
+    /// across frames, grown as needed): a sky mesh's clip positions, its far-to-near
+    /// triangle order, and the radix sort's temporary pairs.
+    sort_scratch: crate::sort_order::SortScratch,
     sort_indices: Vec<u32>,
     /// When the sort-skip hit rate was last logged (round 24; native only — wasm has no
     /// wall clock here, so the meter still accumulates there but nothing logs it).
@@ -1471,8 +1493,7 @@ impl Renderer {
             shadow_map_group,
             shadow_map_pipelines,
             blobs: Vec::new(),
-            sort_clip: Vec::new(),
-            sort_order: Vec::new(),
+            sort_scratch: Default::default(),
             sort_indices: Vec::new(),
             #[cfg(not(target_arch = "wasm32"))]
             sort_skip_log: None,
@@ -1979,6 +2000,10 @@ impl Renderer {
             spin: None,
             generation: 0,
             sort_meter: std::cell::RefCell::new(crate::sort_cache::SortSkipMeter::default()),
+            centroids: Default::default(),
+            last_indices: Default::default(),
+            order_same: Default::default(),
+            order_changed: Default::default(),
             batched: false,
         }
     }
@@ -2004,6 +2029,10 @@ impl Renderer {
             spin: None,
             generation: 0,
             sort_meter: std::cell::RefCell::new(crate::sort_cache::SortSkipMeter::default()),
+            centroids: Default::default(),
+            last_indices: Default::default(),
+            order_same: Default::default(),
+            order_changed: Default::default(),
             batched: false,
         }
     }
@@ -2051,42 +2080,50 @@ impl Renderer {
     }
 
     /// A sorted mesh's triangles far to near under `view_proj` (stable: ties keep their order).
+    /// The index buffer is rewritten only when the order changed.
     fn sort_mesh(&mut self, m: &StaticMesh, view_proj: Mat4, cull: bool) {
+        /// Per-triangle vertex sums give the depth key with one dot product when no facing test is needed.
+        /// Not bit-equal to the per-vertex keys (reassociated sums): set to `false` for the exact old keys.
+        const CENTROID_DEPTH: bool = true;
         let Some((pos, tris)) = &m.sorted else { return };
+        // (round 26, Manus Job 3: the sort-skip — when this call's inputs repeat the previous
+        // call's exactly, the previous sort's index order is still valid, so return without
+        // re-sorting or rewriting the index buffer. The meter still observes the key, so a
+        // skipped sort counts as `same`. This is a Bowl/static-camera win only: during active
+        // fighting the camera moves every frame and the skip never fires.)
         // (round 24: the sort-skip meter — record whether this call's inputs repeat the
-        // previous call's exactly. The sort itself always runs, as now; the meter only
-        // measures, so the picture cannot change. The key is the view-projection matrix,
-        // the mesh's spin matrix (identity when it never moves), the generation `move_mesh`
-        // bumps on a vertex rewrite, and the cull flag.)
+        // previous call's exactly. The key is the view-projection matrix, the mesh's spin
+        // matrix (identity when it never moves), the generation `move_mesh` bumps on a vertex
+        // rewrite, and the cull flag.)
         let key = crate::sort_cache::SortKey::new(view_proj, m.spin.as_ref().map_or(Mat4::IDENTITY, |s| s.matrix), m.generation, cull);
-        m.sort_meter.borrow_mut().observe(key);
+        let same = {
+            let mut meter = m.sort_meter.borrow_mut();
+            let same = meter.last_key() == Some(key);
+            meter.observe(key);
+            same
+        };
+        if same {
+            return;
+        }
         // (a turning part's positions as made, turned by its frame's matrix here: the same transform the
         // shader applies to its vertices, so the order is the turned mesh's — one matrix multiply, not one
         // per vertex)
         let view = m.spin.as_ref().map_or(view_proj, |s| view_proj * s.matrix);
-        // (the scratch is reused across frames: three fresh Vecs per sky mesh per frame before)
-        let clip = &mut self.sort_clip;
-        clip.clear();
-        clip.extend(pos.iter().map(|p| view * p.extend(1.0)));
-        // the original hardware's NCLIP: a panel seen from behind (reversed on screen) is not drawn, so from outside
-        // the drum its near side does not cover the far one
-        let facing = |t: &[u32; 3]| {
-            let [a, b, c] = t.map(|i| clip[i as usize]);
-            if !cull || a.w <= 0.0 || b.w <= 0.0 || c.w <= 0.0 {
-                return true;
-            }
-            let (a, b, c) = (a.truncate().truncate() / a.w, b.truncate().truncate() / b.w, c.truncate().truncate() / c.w);
-            (b - a).perp_dot(c - a) >= 0.0
-        };
-        let order = &mut self.sort_order;
-        order.clear();
-        order.extend(tris.iter().filter(|t| facing(t)).map(|t| (t.iter().map(|&i| clip[i as usize].w).sum::<f32>(), *t)));
-        order.sort_by(|a, b| b.0.total_cmp(&a.0));
+        let use_sums = CENTROID_DEPTH && !cull;
+        let mut cache = m.centroids.borrow_mut();
+        if use_sums && !cache.as_ref().is_some_and(|(g, v)| *g == m.generation && v.len() == tris.len()) {
+            *cache = Some((m.generation, crate::sort_order::centroid_sums(pos, tris)));
+        }
+        let sums = cache.as_ref().filter(|_| use_sums).map(|(_, v)| v.as_slice());
+        crate::sort_order::triangle_order(pos, tris, sums, view, cull, &mut self.sort_scratch, &mut self.sort_indices);
         let indices = &mut self.sort_indices;
-        indices.clear();
-        indices.extend(order.iter().flat_map(|(_, t)| t));
         // (culled ones: degenerate triangles in their places)
         indices.resize(m.count as usize, 0);
+        if !crate::sort_order::needs_write(&mut m.last_indices.borrow_mut(), indices.as_slice()) {
+            m.order_same.set(m.order_same.get() + 1);
+            return;
+        }
+        m.order_changed.set(m.order_changed.get() + 1);
         self.queue.write_buffer(&m.ibuf, 0, bytemuck::cast_slice(indices));
     }
 
@@ -2174,6 +2211,15 @@ impl Renderer {
                 if n > 0 {
                     log::info!("sort-skip: {same} of {n} sort_mesh calls repeated their inputs exactly ({:.1}% hit rate)", 100.0 * same as f64 / n as f64);
                 }
+                // (round 26: the order log — how often a sort left the index order unchanged,
+                // so the index buffer was not rewritten, and the per-frame sky cost)
+                let (kept, rewritten) = sky.iter().fold((0u64, 0u64), |(s, c), m| (s + m.order_same.get(), c + m.order_changed.get()));
+                let (tris, bytes) = sky.iter().filter_map(|m| m.sorted.as_ref().map(|(_, t)| (t.len(), u64::from(m.count) * 4))).fold((0usize, 0u64), |(a, b), (t, y)| (a + t, b + y));
+                log::info!(
+                    "sort-order: {kept} of {} sort_mesh calls left the index order unchanged (write skipped); sky triangles {tris}, index bytes {bytes} per frame, cull-off meshes {}",
+                    kept + rewritten,
+                    sky.iter().filter(|_| !cam.sky_cull).count()
+                );
             }
         }
         // (round 25: the strips list arrives prebuilt — `build_strips` at stage load, cached on
@@ -2573,6 +2619,16 @@ impl Renderer {
         // painted shadow (ALPHA 0x89) before any cell's grass)
         diag::mark(&mut self.profiler, "strips");
         if !tog.strips && !strips.is_empty() {
+            // (round 26, DeepSeek reply #2: the strip-cell-cull probe, MEASURE-FIRST ONLY — count
+            // how many static strips the CPU cell cull would drop, and log the count, but keep the
+            // old behaviour (`STRIP_CELL_CULL` is false, so nothing is skipped). The window is
+            // built from the same Globals vectors as the round-25 would-cull count, and the grass
+            // pad is per mesh like that count (lattice + the mesh's own max height) — a pad of 0
+            // would over-count grass strips whose displaced vertices are still on screen. Enable
+            // only after the device log shows a material count.)
+            let cell_window = cell_cull::CellWindow::from_globals(g.floor_cell, g.floor_window, g.floor_centre, 0.0);
+            let grass_lattice = cam.grass.map(|gr| gr.moves.iter().map(|mv| (mv[0] * mv[0] + mv[1] * mv[1] + mv[2] * mv[2]).sqrt()).fold(0.0, f32::max));
+            let mut strip_cull_probe = (0usize, 0usize); // (would_cull, static_strips)
             let mut pass = begin(&mut enc, ("stage strips", wgpu::LoadOp::Load, wgpu::LoadOp::Load));
             pass.set_bind_group(0, &self.globals_group, &[]);
             // (round 14: the strips repeat pipelines — a stage_blends entry is shared by
@@ -2586,6 +2642,20 @@ impl Renderer {
                 // and `visible[i]` is that mesh's bit — base 0 is always a static, so `i` is its index)
                 if base == 0 && !visible[i] {
                     continue;
+                }
+                // (round 26, DeepSeek reply #2: the probe — `visible[i]` only guards statics
+                // (base == 0), so the count below is the static strips only; sky blend-4 strips
+                // are skipped by the pipeline match below and are never passed here.)
+                if base == 0 {
+                    strip_cull_probe.1 += 1;
+                    let mut w = cell_window;
+                    w.grass_pad = grass_lattice.map_or(0.0, |l| l + m.bounds[1].y.max(0.0));
+                    if strip_cell_culled(m, &w, cam.floor, view_proj) {
+                        strip_cull_probe.0 += 1;
+                        if STRIP_CELL_CULL {
+                            continue;
+                        }
+                    }
                 }
                 let opaque = if sky_depth { &pipes.sky_depth_pipeline } else { &pipes.sky_pipeline };
                 let pipeline = match (base, m.blend) {
@@ -2608,6 +2678,13 @@ impl Renderer {
                 stats.draw_calls += 1;
                 calls.strips += 1;
                 stats.triangles += m.count / 3;
+            }
+            // (round 26, DeepSeek reply #2: the probe line — logged at info level, because the
+            // Android tee logger's max level is Info (`app/src/filelog.rs:81`) and a debug line
+            // would be filtered out and invisible on device. Only when at least one static
+            // strip would be culled, so a silent log means the count is zero.)
+            if strip_cull_probe.0 > 0 {
+                log::info!("strip-cell-cull: {} of {} static strips would be culled", strip_cull_probe.0, strip_cull_probe.1);
             }
         }
         // the characters' opaque primitives, then their blended layers
@@ -3104,6 +3181,7 @@ pub mod diag;
 pub mod draw_state;
 pub mod pass_ops;
 pub mod sort_cache;
+pub mod sort_order;
 pub mod static_batch;
 pub mod vertex_stats;
 pub mod watchdog;

@@ -589,4 +589,79 @@ mod gpu_tests {
         assert!(errors.is_empty(), "validation errors on the headless device: {errors:?}");
         drop(renderer);
     }
+
+    /// The sort-skip meter's counts for a mesh (round 26): a plain function, not a closure,
+    /// so it does not hold an immutable borrow of the mesh across a `move_mesh` call.
+    fn sort_meter_counts(mesh: &crate::StaticMesh) -> (u64, u64) {
+        let m = mesh.sort_meter.borrow();
+        (m.same, m.changed)
+    }
+
+    /// The sort-skip (round 26, Manus Job 3): a mesh sorted twice with identical inputs
+    /// skips the second sort entirely — the meter's `same` count rises, the index order is
+    /// not recomputed and the index buffer is not rewritten (`order_changed` stays put) —
+    /// and any input change (view, cull flag, or a `move_mesh` generation bump) re-sorts.
+    /// (Skips with no adapter: `sort_mesh` writes to a real index buffer.)
+    #[test]
+    fn a_second_sort_with_identical_inputs_skips_the_sort() {
+        let Some((mut renderer, log)) = pollster::block_on(capture_validation()) else {
+            eprintln!("no adapter: skipping the sort-skip test");
+            return;
+        };
+        let tex = renderer.texture(2, 2, &[255, 0, 0, 255, 0, 255, 0, 255, 255, 0, 0, 255, 0, 0, 255, 255]);
+        let quad = [
+            crate::StaticVertex { pos: [-1.0, 0.0, 0.0], uv: [0.0, 0.0], color: [1.0; 4], cell: [0.0; 4], normal: [0.0, 0.0, 1.0, 0.0] },
+            crate::StaticVertex { pos: [1.0, 0.0, 0.0], uv: [1.0, 0.0], color: [1.0; 4], cell: [0.0; 4], normal: [0.0, 0.0, 1.0, 0.0] },
+            crate::StaticVertex { pos: [1.0, 2.0, 0.0], uv: [1.0, 1.0], color: [1.0; 4], cell: [0.0; 4], normal: [0.0, 0.0, 1.0, 0.0] },
+            crate::StaticVertex { pos: [-1.0, 2.0, 0.0], uv: [0.0, 1.0], color: [1.0; 4], cell: [0.0; 4], normal: [0.0, 0.0, 1.0, 0.0] },
+        ];
+        let mut mesh = renderer.sorted_mesh(&quad, &[0, 1, 2, 0, 2, 3], tex);
+        let view = glam::Mat4::IDENTITY;
+        // First sort: a real sort, and the first write of the index buffer.
+        renderer.sort_mesh(&mesh, view, true);
+        assert_eq!(sort_meter_counts(&mesh), (0, 1), "the first sort counts as changed");
+        assert_eq!(mesh.order_changed.get(), 1, "the first sort writes the index buffer");
+        assert_eq!(mesh.order_same.get(), 0);
+        // Identical inputs: the skip returns early — no re-sort, no write.
+        renderer.sort_mesh(&mesh, view, true);
+        assert_eq!(sort_meter_counts(&mesh), (1, 1), "the identical second sort counts as same");
+        assert_eq!(mesh.order_changed.get(), 1, "the skipped sort must not reach the write check");
+        assert_eq!(mesh.order_same.get(), 0, "the skipped sort must not reach the write check either");
+        // A changed view re-sorts (through the sort path, not the early return).
+        renderer.sort_mesh(&mesh, glam::Mat4::from_rotation_y(0.1), true);
+        assert_eq!(sort_meter_counts(&mesh), (1, 2));
+        assert_eq!(mesh.order_same.get() + mesh.order_changed.get(), 2, "a changed input goes through the sort");
+        // The cull flag is part of the key too.
+        renderer.sort_mesh(&mesh, view, false);
+        assert_eq!(sort_meter_counts(&mesh), (1, 3));
+        // A move bumps the generation, so the same view re-sorts again.
+        renderer.move_mesh(&mut mesh, &quad);
+        renderer.sort_mesh(&mesh, view, true);
+        assert_eq!(sort_meter_counts(&mesh), (1, 4));
+        let device = renderer.device();
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        let errors = log.take();
+        assert!(errors.is_empty(), "validation errors on the headless device: {errors:?}");
+        drop(renderer);
+    }
+
+    /// `build_strips` clears before it builds (round 26, DeepSeek reply #2): a stale list
+    /// is replaced, and empty inputs give an empty list with a zero statics prefix.
+    #[test]
+    fn build_strips_clears_and_handles_empty() {
+        let mut strips = vec![(0, false, 0), (3, true, 0)];
+        assert_eq!(crate::build_strips(&[], &[], &mut strips), 0);
+        assert!(strips.is_empty(), "build_strips must clear the old list");
+    }
+
+    /// An unbounded cell span is never culled (round 26, DeepSeek reply #2): the probe's
+    /// predicate only drops a strip when the mesh has a finite span (a real floor cell) and
+    /// the window is active; a mesh with no floor-cell window survives.
+    #[test]
+    fn unbounded_cell_span_is_never_culled() {
+        use crate::cell_cull::{cell_mesh_off, CellSpan, CellWindow};
+        let win = CellWindow { active: true, span: [10.0, 10.0], centre: [0.0, 0.0], reach: 0.0, grass_pad: 0.0 };
+        assert!(!cell_mesh_off([glam::Vec3::ZERO, glam::Vec3::ONE], Some(CellSpan::UNBOUNDED), &win, glam::Mat4::IDENTITY, glam::Mat4::IDENTITY));
+        assert!(!cell_mesh_off([glam::Vec3::ZERO, glam::Vec3::ONE], None, &win, glam::Mat4::IDENTITY, glam::Mat4::IDENTITY));
+    }
 }

@@ -46,6 +46,12 @@ impl SortSkipMeter {
         let n = self.same + self.changed;
         (n > 0).then(|| self.same as f64 / n as f64)
     }
+
+    /// The last observed key, if any. The sort-skip round reads this to decide
+    /// whether the previous sort's index order is still valid.
+    pub fn last_key(&self) -> Option<SortKey> {
+        self.last
+    }
 }
 
 #[cfg(test)]
@@ -65,5 +71,15 @@ mod tests {
         assert_eq!((m.same, m.changed), (1, 5));
         assert_eq!(m.hit_rate(), Some(1.0 / 6.0));
         assert_eq!(SortSkipMeter::default().hit_rate(), None);
+    }
+
+    #[test]
+    fn last_key_returns_latest_observation_or_none() {
+        let mut meter = SortSkipMeter::default();
+        assert_eq!(meter.last_key(), None);
+
+        let key = SortKey::new(Mat4::IDENTITY, Mat4::IDENTITY, 0, true);
+        meter.observe(key);
+        assert_eq!(meter.last_key(), Some(key));
     }
 }
