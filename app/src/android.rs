@@ -4,7 +4,8 @@
 //! an SD card or a USB drive; the activity copies what is needed into the app's files folder (assets.part), the game
 //! converts it there (packs.rs: into `/sdcard/Android/data/io.github.openkumite/files/assets`, where `adb push` puts a
 //! converted folder too) and removes the copy. A folder kumite_converter wrote is still taken as it is. The save is in
-//! the app's internal folder; the log in logcat (tag `openkumite`).
+//! the app's internal folder; the log in logcat (tag `openkumite`) and, when logging is on, in the file
+//! `openkumite-log.txt` in the app's files folder (filelog.rs), which the LOG button's menu can copy to Downloads.
 
 use crate::dataui::Jobs;
 use crate::debug::EguiLayer;
@@ -16,6 +17,7 @@ use jni::{jni_sig, jni_str, JValue};
 use kumite_render::Renderer;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::OnceLock;
 use winit::application::ApplicationHandler;
 use winit::event::{ElementState, KeyEvent, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
@@ -24,6 +26,12 @@ use winit::platform::android::activity::{AndroidApp, WindowManagerFlags};
 use winit::platform::android::EventLoopBuilderExtAndroid;
 use winit::window::{Window, WindowId};
 
+/// The `AndroidApp` from startup (round 22, Job 0): the MediaStore export
+/// needs the Activity to call `getContentResolver()` on, and there is no
+/// other handle to it. `AndroidApp` is `Send + Sync` (android-activity
+/// asserts it), so a static is sound; it is set once in `android_main`.
+static ANDROID_APP: OnceLock<AndroidApp> = OnceLock::new();
+
 /// Android's back (the gesture or the button).
 pub const BACK: PhysicalKey = PhysicalKey::Unidentified(NativeKeyCode::Android(4));
 
@@ -31,7 +39,10 @@ pub const BACK: PhysicalKey = PhysicalKey::Unidentified(NativeKeyCode::Android(4
 #[allow(unsafe_code)] // (no_mangle: the name android-activity calls)
 #[no_mangle]
 fn android_main(android: AndroidApp) {
-    android_logger::init_once(android_logger::Config::default().with_tag("openkumite").with_max_level(log::LevelFilter::Info));
+    // (the diagnostic log file: the tee logger, then the file in the
+    // external files dir once it is known, below; round 22, Job 0)
+    crate::filelog::init();
+    let _ = ANDROID_APP.set(android.clone());
     // (a panic the game does not catch would otherwise say nothing)
     std::panic::set_hook(Box::new(|p| log::error!("{p}")));
     android.set_window_flags(WindowManagerFlags::KEEP_SCREEN_ON | WindowManagerFlags::FULLSCREEN, WindowManagerFlags::empty());
@@ -39,6 +50,7 @@ fn android_main(android: AndroidApp) {
         std::env::set_var("OPENKUMITE_SAVE_DIR", dir);
     }
     let files = android.external_data_path().unwrap_or_default();
+    crate::filelog::start(&files);
     // (a copy cut off when the process ended: nothing copies it now)
     let _ = std::fs::remove_dir_all(files.join("assets.part"));
     let _ = std::fs::remove_dir_all(files.join("import.part"));
@@ -483,4 +495,47 @@ fn java<T>(android: &AndroidApp, f: impl FnOnce(&mut jni::Env, &JObject) -> jni:
         f(env, &activity)
     });
     out.map_err(|e| log::error!("JNI: {e}")).ok()
+}
+
+/// Save `bytes` as `name` in the public Downloads folder (round 22, Job 0):
+/// MediaStore, no permission — the file is the app's own, and
+/// `MediaStore.Downloads` is the no-permission route to Downloads on
+/// Android 10+. Returns the path as the user sees it (`Downloads/<name>`).
+/// None when it could not be written (the log menu shows the app's own
+/// files-dir path instead, which needs no export at all). The JNI here is
+/// Android-only and is NOT compiled by the local gate — only the CI APK
+/// build compiles it — so it is written against the verified jni 0.22 API
+/// and the `java()` pattern above, and every failure is logged, never a panic.
+#[cfg(target_os = "android")]
+pub fn save_to_downloads(name: &str, bytes: &[u8]) -> Option<String> {
+    let android = ANDROID_APP.get()?;
+    java(android, |env, activity| {
+        // the ContentResolver, to insert and write with
+        let resolver = env.call_method(activity, jni_str!("getContentResolver"), jni_sig!("()Landroid/content/ContentResolver;"), &[])?.l()?;
+        // MediaStore.Downloads.EXTERNAL_CONTENT_URI (the Downloads collection)
+        let uri = env.get_static_field("android/provider/MediaStore$Downloads", jni_str!("EXTERNAL_CONTENT_URI"), jni_sig!("Landroid/net/Uri;"))?.l()?;
+        // the values: the name, a text file, into Downloads
+        let values = env.new_object("android/content/ContentValues", jni_sig!("()V"), &[])?;
+        let put = |env: &mut jni::Env, key: &str, value: &str| -> jni::errors::Result<()> {
+            let key = env.new_string(key)?;
+            let value = env.new_string(value)?;
+            env.call_method(&values, jni_str!("put"), jni_sig!("(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;"), &[JValue::Object(key.as_ref()), JValue::Object(value.as_ref())])?;
+            Ok(())
+        };
+        put(env, "_display_name", name)?;
+        put(env, "mime_type", "text/plain")?;
+        put(env, "relative_path", "Download")?;
+        // insert it, then write the bytes through the returned Uri
+        let file_uri =
+            env.call_method(&resolver, jni_str!("insert"), jni_sig!("(Landroid/net/Uri;Landroid/content/ContentValues;)Landroid/net/Uri;"), &[JValue::Object(&uri), JValue::Object(&values)])?.l()?;
+        if file_uri.is_null() {
+            return Err(jni::errors::Error::NullPtr("MediaStore insert returned null"));
+        }
+        let stream = env.call_method(&resolver, jni_str!("openOutputStream"), jni_sig!("(Landroid/net/Uri;)Ljava/io/OutputStream;"), &[JValue::Object(&file_uri)])?.l()?;
+        let data = env.byte_array_from_slice(bytes)?;
+        env.call_method(&stream, jni_str!("write"), jni_sig!("([B)V"), &[JValue::Object(data.as_ref())])?;
+        env.call_method(&stream, jni_str!("flush"), jni_sig!("()V"), &[])?;
+        env.call_method(&stream, jni_str!("close"), jni_sig!("()V"), &[])?;
+        Ok(format!("Downloads/{name}"))
+    })
 }

@@ -58,6 +58,10 @@ mod debug;
 mod demo;
 #[cfg(not(target_arch = "wasm32"))]
 mod direct;
+// (the log file is Android/desktop only — nothing calls this module on the
+// web, so its items would warn as dead there, as `mod touchpad`)
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+mod filelog;
 mod files;
 mod forcerun;
 mod gamedata;
@@ -698,6 +702,14 @@ struct App {
     script: Vec<Pad>,
     p2_script: Vec<Pad>,
     debug: Debug,
+    /// The diagnostic log's menu open (the LOG button on the touchpad;
+    /// round 22, Job 0). Android-only (the menu is Android-only); the
+    /// `allow` keeps the non-Android build warning-free, as `mod touchpad`.
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    log_menu_open: bool,
+    /// The log menu's last export result (shown until the next export).
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    log_export_msg: Option<String>,
     egui: Option<EguiLayer>,
     catalog: Catalog,
     ai: Arc<kumite_sim::ai::AiData>,
@@ -2510,7 +2522,12 @@ impl App {
                         if let Some(r) = self.renderer.as_mut() {
                             r.mark_phase("select-load");
                         }
-                        self.posers.step(&self.assets, d, &self.roster, s);
+                        // (round 22: the watchdog names this phase too — the select
+                        // stutter's Phase 1 (model + motion GLB parses, lift sweep,
+                        // room) is synchronous here, and the scope logs it when it
+                        // costs 100 ms+, the same evidence the select-gpu scope gives
+                        // for Phase 2. The mark above stays: the profiler's phase.)
+                        kumite_render::watchdog::scope("select-load", || self.posers.step(&self.assets, d, &self.roster, s));
                         if let Some(r) = self.renderer.as_mut() {
                             r.mark_phase("step");
                         }
@@ -7050,6 +7067,11 @@ impl App {
         }
         #[cfg(target_os = "android")]
         let mut touch = self.gamepads.as_ref().map(|g| g.touch.clone()).filter(|t| t.shown || t.edit.is_some());
+        // (round 22, Job 0: a tap on the LOG button toggles the diagnostic log's menu)
+        #[cfg(target_os = "android")]
+        if self.gamepads.as_mut().map(|g| g.touch.take_log_tap()).unwrap_or(false) {
+            self.log_menu_open = !self.log_menu_open;
+        }
         // (Tekken Tag Tournament's title and main menu too: the way back to the MAIN GAME row)
         let at_title = match &self.screen {
             Some(Screen::Title { .. } | Screen::Menu(_)) => true,
@@ -7085,6 +7107,9 @@ impl App {
                     self.art = Some(Art::load(&egui.ctx, &self.assets.root));
                 }
                 let (debug, hud, roster, catalog, frames) = (&mut self.debug, &self.hud, &self.roster, &self.catalog, self.frames);
+                // (round 22, Job 0: the diagnostic log's menu, toggled by the LOG button)
+                #[cfg(target_os = "android")]
+                let (log_menu_open, log_export_msg) = (&mut self.log_menu_open, &mut self.log_export_msg);
                 let net_status = self.net.as_ref().filter(|_| self.fight.is_some() || self.tag.is_some()).map(|n| n.status.clone());
                 // online on the VS select: who is who
                 // a fight's files still arriving (a browser): NOW LOADING and how much
@@ -7420,6 +7445,10 @@ impl App {
                         }
                         if touch.as_ref().is_none_or(|t| t.edit.is_none()) && (at_title || in_pause) {
                             top = android::top_buttons(ctx, at_title);
+                        }
+                        // (round 22, Job 0: the diagnostic log's menu, from the LOG button)
+                        if *log_menu_open {
+                            log_menu(ctx, log_menu_open, log_export_msg, &mut *r);
                         }
                     }
                 });
@@ -8723,7 +8752,11 @@ impl App {
                 }
             };
             renderer.set_toggles(toggles);
-            if toggles != kumite_render::diag::PassToggles::default() || std::env::var("KUMITE_PROFILE").is_ok() {
+            // (the diagnostic log turns the profiler on too: the
+            // CallBreakdown, the core histogram and the select-load/select-gpu
+            // lines only print when profiling, and Android cannot set
+            // KUMITE_PROFILE — logging on means profiling on; round 22, Job 0)
+            if toggles != kumite_render::diag::PassToggles::default() || std::env::var("KUMITE_PROFILE").is_ok() || crate::filelog::is_enabled() {
                 renderer.set_profiler(60);
             }
             self.start(event_loop, window, renderer);
@@ -9803,12 +9836,65 @@ fn netplay_ready(net: &mut netplay::NetPlay, room: &mut room::Room) {
     net.peers_loading = !room.all_ready();
 }
 
+/// The diagnostic log's menu (round 22, Job 0; Android only): the LOG
+/// button's panel. Logging on/off, the log file's path, and "Save to
+/// Downloads" (MediaStore). Turning logging on also turns the profiler on,
+/// so the CallBreakdown, the core histogram and the select-load/select-gpu
+/// lines land in the file — Android cannot set KUMITE_PROFILE, so logging on
+/// means profiling on. The on/off choice is persisted in the flag file
+/// (`kumite_log.txt` in the save dir: `off` means off; absent means on).
+#[cfg(target_os = "android")]
+fn log_menu(ctx: &egui::Context, open: &mut bool, export_msg: &mut Option<String>, renderer: &mut Renderer) {
+    egui::Area::new(egui::Id::unique("diagnostic_log_menu")).anchor(egui::Align2::LEFT_TOP, [8.0, 76.0]).order(egui::Order::Foreground).show(ctx, |ui| {
+        egui::Frame::popup(ui.style()).show(ui, |ui| {
+            ui.set_max_width(420.0);
+            ui.vertical_centered(|ui| {
+                ui.strong("Diagnostic log");
+            });
+            let on = crate::filelog::is_enabled();
+            ui.label(if on { "Logging: ON" } else { "Logging: OFF" });
+            ui.label(format!("Log file: {}", crate::filelog::log_path().display()));
+            if ui.button(if on { "Turn logging off" } else { "Turn logging on" }).clicked() {
+                if on {
+                    crate::filelog::disable();
+                    let _ = std::fs::write(crate::filelog::flag_path(), "off\n");
+                } else {
+                    let _ = std::fs::remove_file(crate::filelog::flag_path());
+                    if let Err(e) = crate::filelog::enable() {
+                        *export_msg = Some(format!("could not open the log file: {e}"));
+                    } else {
+                        renderer.set_profiler(60);
+                        *export_msg = None;
+                    }
+                }
+            }
+            if ui.button("Save to Downloads").clicked() {
+                crate::filelog::flush();
+                *export_msg = Some(match std::fs::read(crate::filelog::log_path()) {
+                    Ok(bytes) => match crate::android::save_to_downloads(crate::filelog::LOG_FILE, &bytes) {
+                        Some(path) => format!("saved to {path}"),
+                        None => format!("could not save to Downloads — the log is at {}", crate::filelog::log_path().display()),
+                    },
+                    Err(e) => format!("no log file yet ({e}) — turn logging on first"),
+                });
+            }
+            if let Some(msg) = export_msg.as_deref() {
+                ui.label(msg);
+            }
+            ui.label("Turn logging on before a fight to capture the stage lines.");
+            if ui.button("Close").clicked() {
+                *open = false;
+            }
+        });
+    });
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 pub fn main() -> Result<()> {
-    env_logger::Builder::from_env(
-        env_logger::Env::default().default_filter_or("info,wgpu=warn,naga=warn,webrtc=error,webrtc_ice=error,webrtc_mdns=error,webrtc_sctp=error,webrtc_dtls=error,matchbox_socket=warn"),
-    )
-    .init();
+    // (the diagnostic log file: the tee logger, then the file in the save
+    // dir; Android takes the same path through android_main; round 22, Job 0)
+    filelog::init();
+    filelog::start(&save::save_dir());
     let args: Vec<String> = std::env::args().collect();
     // (--help needs no assets)
     let help = args.iter().skip(1).any(|a| a == "--help" || a == "-h");
@@ -10239,6 +10325,8 @@ fn new_app(root: std::path::PathBuf, args: Vec<String>) -> Result<Option<App>> {
         audio: None,
         suspended: false,
         game_data: false,
+        log_menu_open: false,
+        log_export_msg: None,
         data_message: None,
         assets,
         models,
