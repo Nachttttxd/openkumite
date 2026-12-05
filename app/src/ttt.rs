@@ -3429,8 +3429,13 @@ impl Posers {
     /// hovered character is shown as its first costume — the same mapping `posers` uses — so the
     /// preload is for the record the next move would want. Skipped: records already loaded or
     /// pending, RANDOM/None slots, and sides that are done (their picks are fixed).
+    /// (Round 24, from Claude's reply #7: the Preloader now cancels. The wanted records are
+    /// collected first and every pending job that is not one of them is dropped — a flick
+    /// through characters used to queue a stale neighbour job per move, and the character the
+    /// user lands on waited behind them all.)
     fn preload_neighbours(&mut self, assets: &kumite_assets::Assets, d: &Data, roster: &Roster, s: &Select) {
         let moveset = self.moveset_index(assets);
+        let mut wanted: Vec<(usize, usize)> = Vec::new();
         for side in s.sides.iter().filter(|side| side.player.is_some() && !side.done) {
             let Some(cursor) = d.slots.get(side.cursor) else { continue };
             for &next in cursor.next.iter().flatten() {
@@ -3439,13 +3444,19 @@ impl Posers {
                 let Some(id) = roster.index_of(c) else { continue };
                 // (the hovered character: the first costume, as `posers` maps a hover)
                 let Some(record) = roster.by_id(c).and_then(|ch| ch.costumes.first().copied()) else { continue };
-                if self.loaded.iter().any(|l| l.0 == record) || self.preload.is_pending(&record) {
-                    continue;
+                if !wanted.iter().any(|w| w.0 == record) {
+                    wanted.push((record, id));
                 }
-                let inputs = select_load(&d.raw["select"], moveset.as_deref(), record, id);
-                let owned_assets = assets.clone();
-                self.preload.request(record, move || load_body(&owned_assets, inputs, record, id));
             }
+        }
+        self.preload.retain(|k| wanted.iter().any(|w| w.0 == *k));
+        for (record, id) in wanted {
+            if self.loaded.iter().any(|l| l.0 == record) || self.preload.is_pending(&record) {
+                continue;
+            }
+            let inputs = select_load(&d.raw["select"], moveset.as_deref(), record, id);
+            let owned_assets = assets.clone();
+            self.preload.request(record, move || load_body(&owned_assets, inputs, record, id));
         }
     }
 

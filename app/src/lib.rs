@@ -123,6 +123,7 @@ use kumite_game::Game;
 use kumite_render::{off_screen, Camera, Renderer, SkinVertex, SkinnedModel, StaticMesh, StaticVertex};
 use kumite_sim::input::Pad;
 use menu::{FightSetup, Key, Mode, Outcome, Roster, Screen};
+use preload::Preloader;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
@@ -787,6 +788,13 @@ struct App {
     setup_clock: Option<u32>,
     /// Force's bosses as loaded (by model record).
     actor_cache: std::cell::RefCell<HashMap<usize, kumite_game::Actor>>,
+    /// The fight preload (round 24, Design 2): the next fight's fighters, parsed on the
+    /// worker from the VS screen on, so the loading screen does not pay the 4-7 s
+    /// `Actor::load` cost. The results drain into `actor_cache` on the main thread (the
+    /// RefCell never crosses threads); `load_inner` uses the cache and falls back to a
+    /// synchronous load for fighters that are not ready yet. One worker, so the four
+    /// fighters run serially — the active pair is requested first, the bench second.
+    fighter_preload: Preloader<usize, anyhow::Result<kumite_game::Actor>>,
     /// The signalling server for rooms (`--signal`, else the default).
     signal: String,
     /// ONLINE's screen as it was when the match began: where the match (or a disconnect) comes back to.
@@ -1032,7 +1040,11 @@ impl App {
             None => (self.models, self.stage),
         };
         let t = Instant::now();
-        let mut game = kumite_render::watchdog::scope("load-fighters", || Game::load(&self.assets, models))?;
+        // (round 24, Design 2: the fighters the worker finished go in preloaded; the rest
+        // load synchronously, as before — `load_fight` already waited for the pending ones,
+        // so a synchronous load here is only a fighter that failed or was never requested)
+        let preloaded = [self.cached_actor(models[0]), self.cached_actor(models[1])];
+        let mut game = kumite_render::watchdog::scope("load-fighters", || Game::load_with(&self.assets, models, preloaded))?;
         // (an arcade arena or Tekken Ball's court in Tekken Tag: the camera row and floor sounds of the arena it stands in)
         let court = self.roster.ttt.as_ref().is_some_and(|d| d.ball == Some(stage));
         let arena = if self.ttt_arcade(stage).is_some() || court { ttt::ARCADE_STAND_IN } else { stage };
@@ -1051,7 +1063,7 @@ impl App {
                 game = game.with_intro(v, true);
             }
             if let Some(p) = self.tag_models {
-                game.start_tag([kumite_game::Actor::load(&self.assets, p[0])?, kumite_game::Actor::load(&self.assets, p[1])?]);
+                game.start_tag([self.load_actor(p[0])?, self.load_actor(p[1])?]);
             }
         }
         // Tekken Tag's front end: the run's tag partners, its rules (OPTIONS' FIGHT COUNT and ROUND TIME), the health
@@ -1062,7 +1074,7 @@ impl App {
             let model = |(c, k): (usize, usize)| self.roster.characters.get(c).and_then(|ch| ch.costumes.get(k).or(ch.costumes.first())).copied().unwrap_or(0);
             if let Some(b) = run.bench() {
                 (game.tag_carry, game.solo) = (run.carry, run.solo());
-                game.start_tag([kumite_game::Actor::load(&self.assets, model(b[0]))?, kumite_game::Actor::load(&self.assets, model(b[1]))?]);
+                game.start_tag([self.load_actor(model(b[0]))?, self.load_actor(model(b[1]))?]);
             }
             let (r, clock) = run.rules(&d.round_frames);
             game.round_frames = clock.unwrap_or(u32::MAX / 2);
@@ -1141,8 +1153,8 @@ impl App {
                     let ch = &self.roster.characters[p.0.min(self.roster.characters.len() - 1)];
                     ch.costumes[p.1.min(ch.costumes.len() - 1)]
                 };
-                let partner = kumite_game::Actor::load(&self.assets, record(partners.partners[0]))?;
-                let extra = kumite_game::Actor::load(&self.assets, record(partners.partners[1]))?;
+                let partner = self.load_actor(record(partners.partners[0]))?;
+                let extra = self.load_actor(record(partners.partners[1]))?;
                 game.ball_team = Some([partner, extra]);
                 game.ball_team_human = [partners.seats[3].is_some(), partners.seats[2].is_some()];
             }
@@ -1672,6 +1684,22 @@ impl App {
         Some(vertices.iter().any(|v| v.cell[3] > 0.5))
     }
 
+    /// The batch grid cell size for a stage load (round 24, from Claude's reply #7): a batch
+    /// holding a floor-cell mesh is never culled — its bounds do not cover where the shader
+    /// moves it — so spatial tiles buy nothing and only add draw calls. When every input is a
+    /// floor-cell mesh (every stage on device: all 5616 of stage 0's meshes have cells == true),
+    /// use one tile (a huge finite cell size), so each material key becomes one batch per
+    /// 65,535 vertices instead of one per tile. (A huge size still splits a key in two when
+    /// its meshes straddle x/z = 0 — floor(-ε) is -1 — so "one tile" is at most two cells
+    /// per key; that is ~74 batches for stage 0, not thousands.)
+    fn batch_cell_size(all_cells: bool, bounds: &[[glam::Vec3; 2]], tiles: f32) -> f32 {
+        if all_cells {
+            1.0e9
+        } else {
+            kumite_render::static_batch::auto_cell_size(bounds, tiles)
+        }
+    }
+
     /// A stage's meshes and the effect atlas (no fighters yet).
     fn stage_scene(&self, r: &Renderer, stage: usize) -> Scene {
         self.stage_scene_with(r, stage, false, false, &|p| p)
@@ -1910,7 +1938,7 @@ impl App {
                                 input_statics.push(i);
                             }
                             let bounds: Vec<[glam::Vec3; 2]> = inputs.iter().map(|i| i.bounds).collect();
-                            let limits = cfg.limits(kumite_render::static_batch::auto_cell_size(&bounds, cfg.tiles));
+                            let limits = cfg.limits(Self::batch_cell_size(!inputs.is_empty() && inputs.iter().all(|i| i.cells), &bounds, cfg.tiles));
                             // (the build runs on the phone CPU during a load screen: time it, so a
                             // slow hazard sweep shows up in logcat; wasm has no Instant)
                             #[cfg(not(target_arch = "wasm32"))]
@@ -2312,6 +2340,10 @@ impl App {
         if let Some(why) = save::take_failure() {
             self.debug.say(why);
         }
+        // (round 24, Design 2: the fight preload, drained every frame — a finished fighter
+        // goes into `actor_cache` on the main thread, a failed one is logged and the fight
+        // falls back to a synchronous load for it, so a bad job never blocks the load)
+        self.drain_fighter_preload();
         // a fight whose files were still arriving: started once all are here
         if let Some(w) = self.waiting.take() {
             match w {
@@ -5203,7 +5235,76 @@ impl App {
         let bench = self.ttt_run.as_ref().and_then(|r| r.bench());
         let stage = self.ttt_run.as_ref().map(|r| r.card());
         let extra = Box::new(menu::VsExtra { humans, teams, force, bench, stage });
-        self.screen = Some(Screen::Versus { setup, ladder, frame: 0, number, extra });
+        self.screen = Some(Screen::Versus { setup: setup.clone(), ladder, frame: 0, number, extra });
+        // (round 24, Design 2: the fight's fighters, parsed on the worker from the VS
+        // screen on, so the loading screen does not pay the 4-7 s `Actor::load` cost. The
+        // active pair is requested first, the bench second — one worker runs them serially
+        // and the VS screen is 240 frames, so the active pair is the one that must finish.)
+        for record in self.fight_records(&setup) {
+            self.request_fighter(record);
+        }
+    }
+
+    /// The model records a fight will load (round 24, Design 2): the active pair from
+    /// the setup plus the run's tag bench, if any. The record mapping is `load_inner`'s,
+    /// for every valid pick (the select and the run guarantee costume < costumes.len(),
+    /// so the clamp and the or-first agree).
+    fn fight_records(&self, setup: &FightSetup) -> Vec<usize> {
+        let model = |(c, k): (usize, usize)| self.roster.characters.get(c).and_then(|ch| ch.costumes.get(k).or(ch.costumes.first())).copied().unwrap_or(0);
+        let mut records = vec![model(setup.players[0]), model(setup.players[1])];
+        if let Some(b) = self.ttt_run.as_ref().and_then(|r| r.bench()) {
+            records.push(model(b[0]));
+            records.push(model(b[1]));
+        }
+        records
+    }
+
+    /// Request one fighter's `Actor::load` on the worker (round 24, Design 2): a no-op
+    /// if the record is already in `actor_cache` or already requested. `Assets` is cheaply
+    /// Cloneable, so the worker owns its own copy; the `Actor` comes back over the channel
+    /// and is inserted into the cache on the main thread (the RefCell never crosses threads).
+    fn request_fighter(&mut self, record: usize) {
+        if self.actor_cache.borrow().contains_key(&record) || self.fighter_preload.is_pending(&record) {
+            return;
+        }
+        let assets = self.assets.clone();
+        self.fighter_preload.request(record, move || kumite_game::Actor::load(&assets, record));
+    }
+
+    /// Drain the finished fight preloads into `actor_cache` (round 24, Design 2): every
+    /// frame, on the VS and loading screens. A job that panicked or errored is logged and
+    /// dropped — the fight loads that fighter synchronously instead, so a bad job never
+    /// blocks the load.
+    fn drain_fighter_preload(&mut self) {
+        while let Some((record, result)) = self.fighter_preload.poll_one() {
+            match result {
+                Some(Ok(actor)) => {
+                    self.actor_cache.borrow_mut().insert(record, actor);
+                }
+                Some(Err(e)) => {
+                    log::warn!("fighter preload: record {record} failed: {e:#}");
+                }
+                None => {
+                    log::warn!("fighter preload: record {record}'s job panicked");
+                }
+            }
+        }
+    }
+
+    /// A fighter already parsed on the worker (round 24, Design 2): cloned out of
+    /// `actor_cache`, so the cache keeps it for later fights too.
+    fn cached_actor(&self, record: usize) -> Option<kumite_game::Actor> {
+        self.actor_cache.borrow().get(&record).cloned()
+    }
+
+    /// A fighter, preloaded if the worker finished it, else loaded synchronously
+    /// (round 24, Design 2): the fallback for a fighter that was not requested, not
+    /// ready yet, or whose job failed.
+    fn load_actor(&self, record: usize) -> Result<kumite_game::Actor> {
+        match self.cached_actor(record) {
+            Some(actor) => Ok(actor),
+            None => kumite_game::Actor::load(&self.assets, record),
+        }
     }
 
     /// Ball's CPU opponent (0x800B4DC8): from ball.json's pool, the least drawn first (up to 4 more draws
@@ -5716,6 +5817,24 @@ impl App {
     /// Load a Tag Brawl — the VS→fight transition for Tag Brawl, where the ~10 s ANR stall sits
     /// too. Same watchdog phases as [`App::load`]. (Round 21.)
     fn start_tag(&mut self, setup: tagrun::TagSetup) {
+        // (round 24, Design 2: the brawl's four fighters, parsed on the worker from here on,
+        // so the loading screen does not pay the 6-7 s `Actor::load` cost. `start_tag_inner`
+        // waits on the loading screen while any is still pending, and falls back to a
+        // synchronous load for fighters that failed.)
+        let records: Vec<usize> = {
+            let roster = &self.roster;
+            setup
+                .match_slots()
+                .iter()
+                .map(|s| {
+                    let c = &roster.characters[s.character];
+                    c.costumes[s.costume.min(c.costumes.len() - 1)]
+                })
+                .collect()
+        };
+        for record in records {
+            self.request_fighter(record);
+        }
         kumite_render::watchdog::scope("load-tag", || self.start_tag_inner(setup))
     }
 
@@ -5732,6 +5851,13 @@ impl App {
         files.push(self.assets.root.join(format!("stages/stage_{stage:02}.glb")));
         if !kumite_fs::ready(&files) {
             kumite_fs::prefetch(&files);
+            self.waiting = Some(Waiting::Tag(Box::new(setup)));
+            return;
+        }
+        // (round 24, Design 2: the brawl's four fighters are still being parsed on the worker —
+        // wait on the loading screen instead of blocking the main thread for them. A record that
+        // is not pending is either cached, failed, or never requested, so this cannot wait forever.)
+        if setup.match_slots().iter().any(|s| self.fighter_preload.is_pending(&model(s))) {
             self.waiting = Some(Waiting::Tag(Box::new(setup)));
             return;
         }
@@ -5753,7 +5879,13 @@ impl App {
         });
         let testing = self.round_time.filter(|_| self.room.is_none()).map(|t| t * 60);
         let round_frames = recorded.or(testing).or(option).unwrap_or(kumite_sim::ROUND_FRAMES);
-        match kumite_render::watchdog::scope("load-fighters", || kumite_game::tag::TagGame::load(&self.assets, slots, setup.mode.teams(), self.ai.clone(), self.roster.modes.rounds_to_win)) {
+        // (round 24, Design 2: the fighters the worker finished go in preloaded; the rest load
+        // synchronously, as before — `start_tag` already waited for the pending ones, so a
+        // synchronous load here is only a fighter that failed or was never requested)
+        let preloaded: [Option<kumite_game::Actor>; 4] = std::array::from_fn(|k| self.cached_actor(slots[k].record));
+        match kumite_render::watchdog::scope("load-fighters", || {
+            kumite_game::tag::TagGame::load_with(&self.assets, slots, setup.mode.teams(), self.ai.clone(), self.roster.modes.rounds_to_win, preloaded)
+        }) {
             Ok(game) => {
                 let mut game = game.with_round_frames(round_frames);
                 for (k, a) in seats.iter().enumerate() {
@@ -5968,6 +6100,15 @@ impl App {
         let files = self.fight_files(&setup);
         if !kumite_fs::ready(&files) {
             kumite_fs::prefetch(&files);
+            self.waiting = Some(Waiting::Fight(Box::new(setup), ladder));
+            return;
+        }
+        // (round 24, Design 2: the fight's fighters are still being parsed on the worker —
+        // wait on the loading screen instead of blocking the main thread for them. A record
+        // that is not pending is either cached, failed (logged by the drain, and the fight
+        // falls back to a synchronous load for it), or never requested — so this cannot wait
+        // forever. Force's fighters are not preloaded, so Force never waits here.)
+        if setup.mode != Mode::Force && self.fight_records(&setup).iter().any(|r| self.fighter_preload.is_pending(r)) {
             self.waiting = Some(Waiting::Fight(Box::new(setup), ladder));
             return;
         }
@@ -10327,6 +10468,7 @@ fn new_app(root: std::path::PathBuf, args: Vec<String>) -> Result<Option<App>> {
         online_mode: None,
         setup_clock: None,
         actor_cache: Default::default(),
+        fighter_preload: Preloader::new(),
         signal: online::DEFAULT_SIGNAL.to_string(),
         online_back: None,
         hash_every: None,
@@ -10856,5 +10998,20 @@ mod tests {
         }
         // no vertices: not a floor-cell mesh (no vertex has cell.w > 0.5)
         assert_eq!(super::App::batch_cells(0, &[]), Some(false), "no vertices: not floor-cell");
+    }
+
+    /// Round 24, from Claude's reply #7: when every batch input is a floor-cell mesh, the
+    /// grid is one tile (a huge cell size), so each material key becomes one batch per
+    /// 65,535 vertices instead of one per tile. Otherwise the size comes from the stage's
+    /// extent and the tile target, as before.
+    #[test]
+    fn all_floor_cell_inputs_use_one_tile() {
+        use glam::Vec3;
+        let b = |x: f32| [Vec3::new(x, 0.0, 0.0), Vec3::new(x, 0.0, 0.0)];
+        let bounds = [b(-17.0), b(17.0)];
+        assert_eq!(super::App::batch_cell_size(true, &bounds, 128.0), 1.0e9, "all cells: one tile");
+        let sized = super::App::batch_cell_size(false, &bounds, 128.0);
+        assert!((sized - kumite_render::static_batch::auto_cell_size(&bounds, 128.0)).abs() < f32::EPSILON, "not all cells: the extent-sized grid");
+        assert!(sized < 1.0e9, "the extent-sized grid is far smaller than one tile");
     }
 }

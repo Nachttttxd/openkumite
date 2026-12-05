@@ -492,7 +492,19 @@ fn java<T>(android: &AndroidApp, f: impl FnOnce(&mut jni::Env, &JObject) -> jni:
     let vm = unsafe { jni::JavaVM::from_raw(android.vm_as_ptr().cast()) };
     let out = vm.attach_current_thread(|env| {
         let activity = unsafe { JObject::from_raw(env, android.activity_as_ptr().cast()) };
-        f(env, &activity)
+        let result = f(env, &activity);
+        // (round 24: a Java method that threw leaves its exception pending — `call_method`
+        // only reports it as `Err(Error::JavaException)` and does NOT clear it, so the next
+        // JNI call on this thread would fail with the stale exception still pending. Clear
+        // it here, so a failed save does not poison the next one. `get_method_id` is the
+        // exception: it catches `JNoSuchMethodError` itself, which is why the round-23 log
+        // shows the same "Method not found: put" four times, each attempt reaching `put`
+        // cleanly. Both calls take `&self` and return nothing fallible (jni 0.22.4).)
+        if result.is_err() && env.exception_check() {
+            log::error!("JNI: clearing a pending Java exception after a failed call");
+            env.exception_clear();
+        }
+        result
     });
     out.map_err(|e| log::error!("JNI: {e}")).ok()
 }

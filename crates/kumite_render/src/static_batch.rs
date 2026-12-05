@@ -480,6 +480,23 @@ mod tests {
         assert_eq!(plan(&by_cell, 4, LIM).unwrap_or_default().batches.len(), 2);
     }
 
+    /// Round 24, from Claude's reply #7: a huge cell size is one tile — same-key meshes
+    /// across the whole stage merge into one batch (split only by the vertex cap), where
+    /// the tiled grid keeps them apart. (A key whose meshes straddle 0 still splits in
+    /// two — floor(-ε) is -1 — so "one tile" is at most two cells per key.)
+    #[test]
+    fn a_huge_cell_size_is_one_tile() {
+        let one_tile = BatchLimits { cell_size: 1.0e9, ..LIM };
+        let v = [0u8; 12];
+        let far = [mesh(7, 5.0, &v, None), mesh(7, 17.0, &v, None)];
+        assert_eq!(plan(&far, 4, LIM).unwrap_or_default().batches.len(), 2, "the tiled grid keeps distant same-key meshes apart");
+        assert_eq!(plan(&far, 4, one_tile).unwrap_or_default().batches.len(), 1, "one tile merges them");
+        let neg = [mesh(7, -17.0, &v, None), mesh(7, -5.0, &v, None)];
+        assert_eq!(plan(&neg, 4, one_tile).unwrap_or_default().batches.len(), 1, "one tile merges the negative side too");
+        let straddle = [mesh(7, -17.0, &v, None), mesh(7, 17.0, &v, None)];
+        assert_eq!(plan(&straddle, 4, one_tile).unwrap_or_default().batches.len(), 2, "straddling 0 is the one split a huge cell cannot remove");
+    }
+
     #[test]
     fn unindexed_meshes_get_a_sequential_index() {
         let v = [0u8; 24]; // 6 vertices

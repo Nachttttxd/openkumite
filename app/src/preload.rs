@@ -7,19 +7,35 @@
 //! waits on the select-load/select-gpu profiler numbers: which phase dominates decides
 //! whether the Preloader parses characters off-thread, paces GPU uploads, or both.)
 
-use std::collections::HashSet;
+// (Round 24, from Claude's code reply #7: the Preloader now cancels. The round-20
+// version had no cancellation — flicking through characters queued a stale neighbour
+// job per move (~1.4 s each) on the one worker, and the character the user lands on
+// waited behind them all. Each pending job now has an id and a cancel flag: `cancel`
+// forgets a key (a job that has not started never runs; one already running finishes
+// and its result is dropped), `retain` drops every pending key a predicate rejects,
+// and a key requested again after a cancel gets a new id, so only the new job's
+// result counts. `poll_one` skips cancelled or superseded results.)
+use std::collections::HashMap;
 use std::hash::Hash;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 type Job<V> = Box<dyn FnOnce() -> V + Send>;
 
+struct Entry {
+    id: u64,
+    cancelled: Arc<AtomicBool>,
+}
+
 pub struct Preloader<K, V> {
-    pending: HashSet<K>,
+    pending: HashMap<K, Entry>,
+    next_id: u64,
     #[cfg(not(target_arch = "wasm32"))]
-    jobs: std::sync::mpsc::Sender<(K, Job<V>)>,
+    jobs: std::sync::mpsc::Sender<(K, u64, Arc<AtomicBool>, Job<V>)>,
     #[cfg(not(target_arch = "wasm32"))]
-    done: std::sync::mpsc::Receiver<(K, Option<V>)>,
+    done: std::sync::mpsc::Receiver<(K, u64, Option<V>)>,
     #[cfg(target_arch = "wasm32")]
-    queue: std::collections::VecDeque<(K, Job<V>)>,
+    queue: std::collections::VecDeque<(K, u64, Arc<AtomicBool>, Job<V>)>,
 }
 
 impl<K: Eq + Hash + Clone + Send + 'static, V: Send + 'static> Default for Preloader<K, V> {
@@ -31,14 +47,13 @@ impl<K: Eq + Hash + Clone + Send + 'static, V: Send + 'static> Default for Prelo
 impl<K: Eq + Hash + Clone + Send + 'static, V: Send + 'static> Preloader<K, V> {
     #[cfg(not(target_arch = "wasm32"))]
     pub fn new() -> Self {
-        let (jobs, jobs_rx) = std::sync::mpsc::channel::<(K, Job<V>)>();
-        let (done_tx, done) = std::sync::mpsc::channel::<(K, Option<V>)>();
-        // Detached: when the Preloader drops, `jobs` closes and the worker ends after its current job.
+        let (jobs, jobs_rx) = std::sync::mpsc::channel::<(K, u64, Arc<AtomicBool>, Job<V>)>();
+        let (done_tx, done) = std::sync::mpsc::channel::<(K, u64, Option<V>)>();
         let spawned = std::thread::Builder::new().name("preload".into()).spawn(move || {
-            for (key, job) in jobs_rx {
-                // a job that panics (a corrupt file) reports None instead of wedging the queue
-                let value = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job)).ok();
-                if done_tx.send((key, value)).is_err() {
+            for (key, id, cancelled, job) in jobs_rx {
+                // a job cancelled before it starts never runs; a panicking job reports None
+                let value = if cancelled.load(Ordering::Relaxed) { None } else { std::panic::catch_unwind(std::panic::AssertUnwindSafe(job)).ok() };
+                if done_tx.send((key, id, value)).is_err() {
                     break;
                 }
             }
@@ -46,31 +61,52 @@ impl<K: Eq + Hash + Clone + Send + 'static, V: Send + 'static> Preloader<K, V> {
         if let Err(e) = spawned {
             log::warn!("preload: cannot start the worker thread: {e}");
         }
-        Self { pending: HashSet::new(), jobs, done }
+        Self { pending: HashMap::new(), next_id: 0, jobs, done }
     }
 
     #[cfg(target_arch = "wasm32")]
     pub fn new() -> Self {
-        Self { pending: HashSet::new(), queue: std::collections::VecDeque::new() }
+        Self { pending: HashMap::new(), next_id: 0, queue: std::collections::VecDeque::new() }
     }
 
-    /// Queue `job` under `key`. False (and nothing queued) if that key is already pending.
+    /// Queue `job` under `key`. False (nothing queued) if that key is already pending.
     pub fn request(&mut self, key: K, job: impl FnOnce() -> V + Send + 'static) -> bool {
-        if !self.pending.insert(key.clone()) {
+        if self.pending.contains_key(&key) {
             return false;
         }
+        let id = self.next_id;
+        self.next_id = self.next_id.wrapping_add(1);
+        let cancelled = Arc::new(AtomicBool::new(false));
         #[cfg(not(target_arch = "wasm32"))]
-        if self.jobs.send((key.clone(), Box::new(job))).is_err() {
-            self.pending.remove(&key); // the worker never started or has gone
-            return false;
+        if self.jobs.send((key.clone(), id, Arc::clone(&cancelled), Box::new(job))).is_err() {
+            return false; // the worker never started or has gone
         }
         #[cfg(target_arch = "wasm32")]
-        self.queue.push_back((key, Box::new(job)));
+        self.queue.push_back((key.clone(), id, Arc::clone(&cancelled), Box::new(job)));
+        self.pending.insert(key, Entry { id, cancelled });
         true
     }
 
+    /// Forget `key`. A job that has not started will not run; one already running finishes and its
+    /// result is dropped. The key can be requested again at once; only the new job's result counts.
+    pub fn cancel(&mut self, key: &K) -> bool {
+        match self.pending.remove(key) {
+            Some(e) => {
+                e.cancelled.store(true, Ordering::Relaxed);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Cancel every pending key `keep` rejects. Returns how many were cancelled.
+    pub fn retain(&mut self, keep: impl Fn(&K) -> bool) -> usize {
+        let stale: Vec<K> = self.pending.keys().filter(|k| !keep(k)).cloned().collect();
+        stale.iter().filter(|k| self.cancel(k)).count()
+    }
+
     pub fn is_pending(&self, key: &K) -> bool {
-        self.pending.contains(key)
+        self.pending.contains_key(key)
     }
 
     pub fn pending_len(&self) -> usize {
@@ -80,17 +116,27 @@ impl<K: Eq + Hash + Clone + Send + 'static, V: Send + 'static> Preloader<K, V> {
     /// At most one finished job per call. `None` inside means the job panicked.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn poll_one(&mut self) -> Option<(K, Option<V>)> {
-        let (key, value) = self.done.try_recv().ok()?;
-        self.pending.remove(&key);
-        Some((key, value))
+        loop {
+            let (key, id, value) = self.done.try_recv().ok()?;
+            if self.pending.get(&key).is_some_and(|e| e.id == id) {
+                self.pending.remove(&key);
+                return Some((key, value));
+            }
+            // a cancelled or superseded job: drop its result and look at the next
+        }
     }
 
     #[cfg(target_arch = "wasm32")]
     pub fn poll_one(&mut self) -> Option<(K, Option<V>)> {
-        let (key, job) = self.queue.pop_front()?;
-        let value = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job)).ok();
-        self.pending.remove(&key);
-        Some((key, value))
+        loop {
+            let (key, id, cancelled, job) = self.queue.pop_front()?;
+            if cancelled.load(Ordering::Relaxed) || !self.pending.get(&key).is_some_and(|e| e.id == id) {
+                continue;
+            }
+            let value = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job)).ok();
+            self.pending.remove(&key);
+            return Some((key, value));
+        }
     }
 }
 
@@ -169,5 +215,57 @@ mod tests {
         assert_eq!(neighbours(0, 3, 5, true), vec![1, 2]);
         assert!(neighbours(0, 0, 3, true).is_empty());
         assert!(neighbours(4, 4, 3, false).is_empty());
+    }
+
+    // (Round 24, from Claude's reply #7: cancellation — a job cancelled before it starts
+    // never runs, a re-requested key returns only the new result, and `retain` drops
+    // everything the predicate rejects.)
+    #[test]
+    fn a_cancelled_job_that_has_not_started_never_runs() {
+        use std::sync::atomic::AtomicUsize;
+        let ran = Arc::new(AtomicUsize::new(0));
+        let mut p = Preloader::new();
+        assert!(p.request(1u32, || {
+            std::thread::sleep(Duration::from_millis(150));
+            1u32
+        }));
+        let r = Arc::clone(&ran);
+        assert!(p.request(2, move || {
+            r.fetch_add(1, Ordering::Relaxed);
+            2
+        }));
+        assert!(p.cancel(&2));
+        assert!(!p.cancel(&2));
+        assert_eq!(drain(&mut p, 1), vec![(1, Some(1))]);
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(p.poll_one().is_none());
+        assert_eq!(ran.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn a_key_requested_again_after_cancel_returns_only_the_new_result() {
+        let mut p = Preloader::new();
+        assert!(p.request(1u32, || {
+            std::thread::sleep(Duration::from_millis(100));
+            1u32
+        }));
+        assert!(p.request(9, || 90));
+        assert!(p.cancel(&9));
+        assert!(p.request(9, || 91)); // a new request with a new id
+        assert_eq!(drain(&mut p, 2), vec![(1, Some(1)), (9, Some(91))]);
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(p.poll_one().is_none());
+        assert_eq!(p.pending_len(), 0);
+    }
+
+    #[test]
+    fn retain_cancels_everything_it_rejects() {
+        let mut p = Preloader::new();
+        for k in 1..=4u32 {
+            p.request(k, move || k);
+        }
+        assert_eq!(p.retain(|k| k % 2 == 0), 2);
+        assert!(p.is_pending(&2) && p.is_pending(&4));
+        assert!(!p.is_pending(&1) && !p.is_pending(&3));
     }
 }

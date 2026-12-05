@@ -513,6 +513,15 @@ pub struct StaticMesh {
     /// an ending's held props): the transform, and the uniform buffer + bind group carrying it to `vs_sky`.
     /// None: the mesh never moves, and the shader turns its vertices by the identity.
     spin: Option<Spin>,
+    /// How many times [`Renderer::move_mesh`] rewrote this mesh's positions (round 24): the
+    /// sort-skip meter's generation — a Track mesh's positions change, so a sort that
+    /// reuses the previous order must know. A Spin mesh's positions never change (only its
+    /// matrix does), so its generation stays 0.
+    generation: u64,
+    /// The sort-skip meter (round 24): how often `sort_mesh` is called with inputs identical
+    /// to the previous call's. A `RefCell` because `sort_mesh` takes the mesh by shared
+    /// reference; the render thread is the only reader, so no lock is needed.
+    sort_meter: std::cell::RefCell<crate::sort_cache::SortSkipMeter>,
     /// Drawn by a [`batched_statics::BatchedStatics`] batch instead of the per-mesh loop (round 13):
     /// set at stage load for batchable meshes, when batching is enabled. The mesh's own buffers
     /// stay — the floor-shadow and glow passes still draw it individually.
@@ -875,6 +884,10 @@ pub struct Renderer {
     sort_clip: Vec<glam::Vec4>,
     sort_order: Vec<(f32, [u32; 3])>,
     sort_indices: Vec<u32>,
+    /// When the sort-skip hit rate was last logged (round 24; native only — wasm has no
+    /// wall clock here, so the meter still accumulates there but nothing logs it).
+    #[cfg(not(target_arch = "wasm32"))]
+    sort_skip_log: Option<std::time::Instant>,
     /// Scratch for the stage strips list (reused across frames, grown as needed): the stage's added,
     /// multiplying and blended strips, in draw order — (the pipeline's base, whether the mesh is one
     /// of the sky's, its index in its list). Indices, not references: the lists are borrowed for the
@@ -1430,6 +1443,8 @@ impl Renderer {
             sort_clip: Vec::new(),
             sort_order: Vec::new(),
             sort_indices: Vec::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            sort_skip_log: None,
             strips: Vec::new(),
             visible: Vec::new(),
             scratch: Default::default(),
@@ -1931,6 +1946,8 @@ impl Renderer {
             bounds: bounds(vertices),
             cells: vertices.iter().any(|v| v.cell[3] > 0.5),
             spin: None,
+            generation: 0,
+            sort_meter: std::cell::RefCell::new(crate::sort_cache::SortSkipMeter::default()),
             batched: false,
         }
     }
@@ -1953,6 +1970,8 @@ impl Renderer {
             bounds: bounds(vertices),
             cells: vertices.iter().any(|v| v.cell[3] > 0.5),
             spin: None,
+            generation: 0,
+            sort_meter: std::cell::RefCell::new(crate::sort_cache::SortSkipMeter::default()),
             batched: false,
         }
     }
@@ -1963,6 +1982,11 @@ impl Renderer {
         // (the mesh's own positions, reused: a fresh Vec per moving mesh per frame before)
         positions.clear();
         positions.extend(vertices.iter().map(|v| Vec3::from_array(v.pos)));
+        // (round 24: the sort-skip meter's generation — the positions changed, so a sort
+        // that reuses the previous order must not treat this call as identical. This also
+        // settles Claude's question: `move_mesh` DOES update the CPU-side `m.sorted`
+        // positions, so sorting a Track mesh never uses stale positions.)
+        m.generation = m.generation.wrapping_add(1);
         self.queue.write_buffer(&m.vbuf, 0, bytemuck::cast_slice(vertices));
     }
 
@@ -1997,6 +2021,13 @@ impl Renderer {
     /// A sorted mesh's triangles far to near under `view_proj` (stable: ties keep their order).
     fn sort_mesh(&mut self, m: &StaticMesh, view_proj: Mat4, cull: bool) {
         let Some((pos, tris)) = &m.sorted else { return };
+        // (round 24: the sort-skip meter — record whether this call's inputs repeat the
+        // previous call's exactly. The sort itself always runs, as now; the meter only
+        // measures, so the picture cannot change. The key is the view-projection matrix,
+        // the mesh's spin matrix (identity when it never moves), the generation `move_mesh`
+        // bumps on a vertex rewrite, and the cull flag.)
+        let key = crate::sort_cache::SortKey::new(view_proj, m.spin.as_ref().map_or(Mat4::IDENTITY, |s| s.matrix), m.generation, cull);
+        m.sort_meter.borrow_mut().observe(key);
         // (a turning part's positions as made, turned by its frame's matrix here: the same transform the
         // shader applies to its vertices, so the order is the turned mesh's — one matrix multiply, not one
         // per vertex)
@@ -2093,6 +2124,22 @@ impl Renderer {
         // the drum's panels in the order the game's ordering table draws them: far first
         for m in sky {
             self.sort_mesh(m, sky_view_proj, cam.sky_cull);
+        }
+        // (round 24: the sort-skip hit rate, once a second — the meters are cumulative
+        // since the stage loaded, so the rate converges on how often a re-sort repeats
+        // its previous inputs exactly. Near 0, skipping is useless and the fix is a
+        // cheaper sort; high, skipping works for static-camera scenes.)
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let now = std::time::Instant::now();
+            if self.sort_skip_log.is_none_or(|t| now.duration_since(t).as_secs() >= 1) {
+                self.sort_skip_log = Some(now);
+                let (same, changed) = sky.iter().map(|m| m.sort_meter.borrow()).fold((0u64, 0u64), |(s, c), meter| (s + meter.same, c + meter.changed));
+                let n = same + changed;
+                if n > 0 {
+                    log::info!("sort-skip: {same} of {n} sort_mesh calls repeated their inputs exactly ({:.1}% hit rate)", 100.0 * same as f64 / n as f64);
+                }
+            }
         }
         diag::mark(&mut self.profiler, "prep-strips");
         // (the strips in draw order, in the scratch: the stage's meshes, non-4 then 4s, then the sky's;
@@ -3009,6 +3056,7 @@ pub mod batched_statics;
 pub mod diag;
 pub mod draw_state;
 pub mod pass_ops;
+pub mod sort_cache;
 pub mod static_batch;
 pub mod vertex_stats;
 pub mod watchdog;
