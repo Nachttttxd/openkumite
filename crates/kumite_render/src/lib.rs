@@ -840,6 +840,17 @@ pub struct Renderer {
     /// frame loop is unchanged.
     toggles: diag::PassToggles,
     profiler: Option<diag::FrameProfiler>,
+    /// The heartbeat watchdog (round 21): a side thread that names the phase the main thread
+    /// is stuck in, so a ~10 s stall shows up in logcat even if Android kills the app. Started
+    /// in [`Renderer::init`]; lives as long as the renderer. Wasm: a no-op stub.
+    /// Never read — the field's job is ownership: dropping it stops the thread, so its
+    /// presence is the use (the same keep-alive pattern as the staged `preload` module).
+    #[allow(dead_code)]
+    watchdog: watchdog::Watchdog,
+    /// This frame's draw calls by pass ([`diag::CallBreakdown`], round 21): what the frame's
+    /// call count is made of. Logged with the profiler report; the overlay's `draw_calls`
+    /// is unchanged (the glow passes never counted in it — see the breakdown's `glow`).
+    last_calls: diag::CallBreakdown,
     scene: Option<SceneTarget>,
     /// The 3D pass's pipelines: drawing in the frame's linear colour, and (Tekken Tag's) in its sRGB bytes, so that
     /// blending and modulation happen on them as on the PS2's GS ([`Camera::gamma`]).
@@ -951,6 +962,9 @@ impl Renderer {
     }
 
     async fn init(instance: wgpu::Instance, surface: Option<wgpu::Surface<'static>>, width: u32, height: u32) -> Result<Self> {
+        // (round 21: the heartbeat watchdog — start it first, so even a slow adapter request or
+        // pipeline compile shows up as a named phase in logcat. It lives in the renderer.)
+        let watchdog = watchdog::start(std::time::Duration::from_secs(2), |m| log::error!("watchdog: {m}"));
         let adapter = instance
             .request_adapter(&wgpu::RequestAdapterOptions {
                 power_preference: wgpu::PowerPreference::HighPerformance,
@@ -1355,7 +1369,9 @@ impl Renderer {
         // (the frame's linear colour; its sRGB bytes where it has a plain view, else the same)
         let plain = config.format.remove_srgb_suffix();
         let gamma = if plain == config.format || config.view_formats.contains(&plain) { plain } else { frame_format };
-        let pipes = [make_pipes(frame_format, 1), make_pipes(gamma, 1)];
+        // (round 21: the pipeline compile is a constant-cost ANR candidate — a large WGSL module
+        // across dozens of pipelines is slow on a Mali driver — so it runs inside a named phase)
+        let pipes = watchdog::scope("make-pipes", || [make_pipes(frame_format, 1), make_pipes(gamma, 1)]);
         let add = wgpu::BlendComponent { src_factor: wgpu::BlendFactor::One, dst_factor: wgpu::BlendFactor::One, operation: wgpu::BlendOperation::Add };
         let keep = wgpu::BlendComponent { src_factor: wgpu::BlendFactor::Zero, dst_factor: wgpu::BlendFactor::One, operation: wgpu::BlendOperation::Add };
         let glow_add = [frame_format, gamma].map(|f| post("fs_glow", f, Some(wgpu::BlendState { color: add, alpha: keep })));
@@ -1399,6 +1415,8 @@ impl Renderer {
             settings: RenderSettings::default(),
             toggles: Default::default(),
             profiler: None,
+            watchdog,
+            last_calls: diag::CallBreakdown::default(),
             scene: None,
             pipes,
             make_pipes: Box::new(make_pipes),
@@ -1564,7 +1582,8 @@ impl Renderer {
     /// The glow's pipelines and targets, made or remade for its size.
     fn glow_target(&mut self, size: [u32; 2]) {
         if self.glow_pipes.is_none() {
-            self.glow_pipes = Some((self.make_pipes)(GLOW, 1));
+            // (round 21: the glow's pipelines compile on the first glow frame — a named phase)
+            self.glow_pipes = Some(watchdog::scope("make-pipes-glow", || (self.make_pipes)(GLOW, 1)));
         }
         if self.glow.as_ref().is_some_and(|g| g.size == size) {
             return;
@@ -2052,6 +2071,9 @@ impl Renderer {
         mut overlay: Option<&mut dyn Overlay>,
     ) -> Result<RenderStats> {
         let mut stats = RenderStats::default();
+        // (round 21: the per-pass draw-call breakdown — what the frame's call count is made of.
+        // Stored in `self.last_calls` at the end of the frame and logged with the profiler report.)
+        let mut calls = crate::diag::CallBreakdown::default();
         // (a device bisect run: the passes to skip, read once; the profiler, inert unless enabled)
         let tog = self.toggles;
         diag::mark(&mut self.profiler, "prep");
@@ -2419,6 +2441,7 @@ impl Renderer {
                             // two-group one now, so no group-2 binding is passed)
                             let c = bs.draw(&mut pass, blend, view_proj, !tog.no_cull, None, |t| t.group(smooth));
                             stats.draw_calls += c.drawn;
+                            calls.main_batches += c.drawn;
                         }
                     }
                     for (_, m) in meshes.iter().enumerate().filter(|(i, m)| m.blend == blend && !m.late && !m.first && !m.batched && (!tog.statics || !is_statics) && (!is_statics || visible[*i])) {
@@ -2442,6 +2465,7 @@ impl Renderer {
                         pass.set_index_buffer(m.ibuf.slice(..), wgpu::IndexFormat::Uint32);
                         pass.draw_indexed(0..m.count, 0, 0..1);
                         stats.draw_calls += 1;
+                        calls.main_meshes += 1;
                         stats.triangles += m.count / 3;
                     }
                 }
@@ -2485,11 +2509,12 @@ impl Renderer {
                 pass.set_index_buffer(m.ibuf.slice(..), wgpu::IndexFormat::Uint32);
                 pass.draw_indexed(0..m.count, 0, 0..1);
                 stats.draw_calls += 1;
+                calls.strips += 1;
                 stats.triangles += m.count / 3;
             }
         }
         // the characters' opaque primitives, then their blended layers
-        let draw_skinned = |pass: &mut wgpu::RenderPass<'static>, models: &[&SkinnedModel], stats: &mut RenderStats| {
+        let draw_skinned = |pass: &mut wgpu::RenderPass<'static>, models: &[&SkinnedModel], stats: &mut RenderStats, calls: &mut crate::diag::CallBreakdown| {
             pass.set_pipeline(&pipes.skinned_pipeline);
             for m in models {
                 pass.set_bind_group(1, m.texture.group(smooth), &[]);
@@ -2498,6 +2523,7 @@ impl Renderer {
                 pass.set_index_buffer(m.ibuf.slice(..), wgpu::IndexFormat::Uint32);
                 pass.draw_indexed(0..m.blend_from, 0, 0..1);
                 stats.draw_calls += 1;
+                calls.fighters += 1;
                 stats.triangles += m.count / 3;
             }
             // (Law's satin: the environment-mapped opaque layer, multiplied by the next one's alpha, the third added)
@@ -2515,6 +2541,7 @@ impl Renderer {
                     pass.set_index_buffer(m.ibuf.slice(..), wgpu::IndexFormat::Uint32);
                     pass.draw_indexed(from..to, 0, 0..1);
                     stats.draw_calls += 1;
+                    calls.fighters += 1;
                 }
             }
         };
@@ -2523,7 +2550,7 @@ impl Renderer {
         if !tog.fighters && !early.is_empty() {
             let mut pass = begin(&mut enc, ("early models", wgpu::LoadOp::Load, wgpu::LoadOp::Load));
             pass.set_bind_group(0, &self.globals_group, &[]);
-            draw_skinned(&mut pass, &early, &mut stats);
+            draw_skinned(&mut pass, &early, &mut stats, &mut calls);
         }
         // the 2D drawn behind the fighters, then the fighters over it
         if let Some(o) = overlay.as_deref_mut() {
@@ -2592,7 +2619,7 @@ impl Renderer {
                 stats.draw_calls += 1;
             }
             if !tog.fighters {
-                draw_skinned(&mut pass, &front, &mut stats);
+                draw_skinned(&mut pass, &front, &mut stats, &mut calls);
             }
             // Tekken Tag's: the floor darkened under the shadow picture, after the fighters: its depth, a hair nearer
             // than the floor's, would hide their feet where they meet it
@@ -2612,7 +2639,9 @@ impl Renderer {
                 // blend, so both batchable blends (0 and 4) are covered. It does not honour
                 // tog.statics — pre-existing; the batched draw mirrors it.)
                 if let Some(bs) = batched {
-                    stats.draw_calls += bs.draw_with(&mut pass, |b| b == 0 || b == 4, |b| !shadow_cull.off(b.bounds) && (tog.no_cull || !off_screen(b.bounds, Mat4::IDENTITY, view_proj)), None).drawn;
+                    let c = bs.draw_with(&mut pass, |b| b == 0 || b == 4, |b| !shadow_cull.off(b.bounds) && (tog.no_cull || !off_screen(b.bounds, Mat4::IDENTITY, view_proj)), None);
+                    stats.draw_calls += c.drawn;
+                    calls.floor_shadow_batches += c.drawn;
                 }
                 // (a mesh wholly off the picture would only be multiplied by 1: #418, 5616 meshes on stage 0;
                 // and one the camera cannot see darkens nothing on screen — its `visible` bit)
@@ -2621,6 +2650,7 @@ impl Renderer {
                     pass.set_index_buffer(m.ibuf.slice(..), wgpu::IndexFormat::Uint32);
                     pass.draw_indexed(0..m.count, 0, 0..1);
                     stats.draw_calls += 1;
+                    calls.floor_shadow_meshes += 1;
                 }
             }
             if let (false, Some(white)) = (flat_bufs.is_empty(), self.white.as_ref()) {
@@ -2694,14 +2724,18 @@ impl Renderer {
                 // (round 14: the batched statics replace their per-mesh glow-depth draws too —
                 // the same `visible` keep test, on the batch bounds. The pipeline's two-group
                 // layout declares no group 2 (round 20), so draw_with need not bind one.)
+                // (round 21: the batched glow-depth draws never counted in `stats.draw_calls`
+                // (pre-existing — the glow passes don't increment it), but the breakdown counts
+                // them, so an engaged batcher does not make `glow` read 0.)
                 if let Some(bs) = batched {
-                    bs.draw_with(&mut pass, |b| b == 0 || b == 4, |b| tog.no_cull || !off_screen(b.bounds, Mat4::IDENTITY, view_proj), Some(&|t: &Texture| t.group(smooth)));
+                    calls.glow += bs.draw_with(&mut pass, |b| b == 0 || b == 4, |b| tog.no_cull || !off_screen(b.bounds, Mat4::IDENTITY, view_proj), Some(&|t: &Texture| t.group(smooth))).drawn;
                 }
                 for (_, m) in statics.iter().enumerate().filter(|(i, m)| !m.batched && matches!(m.blend, 0 | 4) && visible[*i]) {
                     pass.set_bind_group(1, m.texture.group(smooth), &[]);
                     pass.set_vertex_buffer(0, m.vbuf.slice(..));
                     pass.set_index_buffer(m.ibuf.slice(..), wgpu::IndexFormat::Uint32);
                     pass.draw_indexed(0..m.count, 0, 0..1);
+                    calls.glow += 1;
                 }
                 pass.set_pipeline(&gp.skinned_pipeline);
                 for m in models {
@@ -2710,6 +2744,7 @@ impl Renderer {
                     pass.set_vertex_buffer(0, m.vbuf.slice(..));
                     pass.set_index_buffer(m.ibuf.slice(..), wgpu::IndexFormat::Uint32);
                     pass.draw_indexed(0..m.blend_from, 0, 0..1);
+                    calls.glow += 1;
                 }
             }
             {
@@ -2745,6 +2780,7 @@ impl Renderer {
                     pass.set_vertex_buffer(0, m.vbuf.slice(..));
                     pass.set_index_buffer(m.ibuf.slice(..), wgpu::IndexFormat::Uint32);
                     pass.draw_indexed(0..m.count, 0, 0..1);
+                    calls.glow += 1;
                 }
                 // (the particles' added kinds, in the glow's pipelines)
                 let added = |pipe: &wgpu::RenderPipeline| [(&pipes.particle_add, &gp.particle_add), (&pipes.soft_add, &gp.soft_add)].into_iter().find(|(p, _)| std::ptr::eq(*p, pipe)).map(|(_, g)| g);
@@ -2755,6 +2791,7 @@ impl Renderer {
                         pass.set_pipeline(g);
                         pass.set_vertex_buffer(0, buf.slice(..));
                         pass.draw(0..*n, 0..1);
+                        calls.glow += 1;
                     }
                 }
                 for (texture, bufs) in &particle_bufs {
@@ -2764,6 +2801,7 @@ impl Renderer {
                         pass.set_pipeline(g);
                         pass.set_vertex_buffer(0, buf.slice(..));
                         pass.draw(0..*n, 0..1);
+                        calls.glow += 1;
                     }
                 }
             }
@@ -2823,9 +2861,12 @@ impl Renderer {
         if let Some(f) = frame {
             self.queue.present(f);
         }
-        // (a device bisect run: the per-phase timings, every 60 frames by default)
+        // (a device bisect run: the per-phase timings, every 60 frames by default; the
+        // per-pass call breakdown alongside it, so a frame's call count is explained)
+        self.last_calls = calls;
         if let Some(report) = diag::end_frame(&mut self.profiler) {
             log::info!("frame profile:\n{report}");
+            log::info!("{}", self.last_calls.summary(stats.draw_calls));
         }
         if let Some((buf, padded)) = readback {
             self.captured = Some(self.read_back(&buf, padded));
@@ -2964,6 +3005,7 @@ pub mod draw_state;
 pub mod pass_ops;
 pub mod static_batch;
 pub mod vertex_stats;
+pub mod watchdog;
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod test_gpu;

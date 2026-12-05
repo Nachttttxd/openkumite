@@ -48,7 +48,7 @@ jobs:
           set -euo pipefail
           apk=target/android/openkumite.apk
           apksigner="$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 | sort -V | tail -1)/apksigner"
-          actual=$("$apksigner" verify --print-certs "$apk" | sed -n 's/^Signer #1 certificate SHA-256 digest: //p' | tr 'A-F' 'a-f')
+          actual=$("$apksigner" verify --print-certs "$apk" | sed -n 's/^.*certificate SHA-256 digest: //p' | head -n 1 | tr -d '[:space:]' | tr 'A-F' 'a-f')
           [ -n "$actual" ] || { echo "::error::could not read the signing certificate"; exit 1; }
           expected=$(printf '%s' "${EXPECTED_SHA256:-}" | tr 'A-F' 'a-f')
           if [ -z "$expected" ]; then

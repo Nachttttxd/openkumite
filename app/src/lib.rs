@@ -998,7 +998,14 @@ impl App {
     }
 
     /// Load characters + stage and build the bout (sandbox when `setup` is None).
+    /// Load the fight (after the VS screen) — the VS→fight transition, where the ~10 s ANR stall
+    /// sits. The whole load runs inside a named watchdog phase; the sub-steps below name their
+    /// own phases, so logcat says which one the main thread was in. (Round 21.)
     fn load(&mut self, r: &Renderer, setup: Option<FightSetup>, ladder: Vec<usize>) -> Result<()> {
+        kumite_render::watchdog::scope("load-fight", || self.load_inner(r, setup, ladder))
+    }
+
+    fn load_inner(&mut self, r: &Renderer, setup: Option<FightSetup>, ladder: Vec<usize>) -> Result<()> {
         self.history.clear();
         let setup_partners = setup.as_ref().and_then(|s| s.partners);
         let (models, stage) = match &setup {
@@ -1013,7 +1020,7 @@ impl App {
             None => (self.models, self.stage),
         };
         let t = Instant::now();
-        let mut game = Game::load(&self.assets, models)?;
+        let mut game = kumite_render::watchdog::scope("load-fighters", || Game::load(&self.assets, models))?;
         // (an arcade arena or Tekken Ball's court in Tekken Tag: the camera row and floor sounds of the arena it stands in)
         let court = self.roster.ttt.as_ref().is_some_and(|d| d.ball == Some(stage));
         let arena = if self.ttt_arcade(stage).is_some() || court { ttt::ARCADE_STAND_IN } else { stage };
@@ -1060,10 +1067,14 @@ impl App {
             id as i64 == kumite_game::COPIER && s.stage == self.roster.home_stage(id, s.players[1].1)
         });
         let practice = self.roster.ttt.is_some() && setup.as_ref().is_some_and(|s| s.mode == Mode::Practice);
-        let mut scene = self.stage_scene_with(r, stage, hidden, practice, &|p| p);
+        let mut scene = kumite_render::watchdog::scope("stage-load", || self.stage_scene_with(r, stage, hidden, practice, &|p| p));
         game.fight.walls = scene.walls.clone();
-        scene.models = skinned_models(r, &game);
-        scene.bench = game.tag_bench.iter().flatten().map(|a| skinned_body(r, &a.body)).collect();
+        // (round 21: the skinned models are built inside the named phase, but the binding is
+        // `skinned`, not `models` — `models` is the [usize; 2] record ids the roster lookups
+        // and HudInfo below need, and rebinding it to the Vec<SkinnedModel> broke them)
+        let (skinned, bench) = kumite_render::watchdog::scope("skinned-models", || (skinned_models(r, &game), game.tag_bench.iter().flatten().map(|a| skinned_body(r, &a.body)).collect::<Vec<_>>()));
+        scene.models = skinned;
+        scene.bench = bench;
         // Ball 2 ON 2: the four drawn as Force's actors (a GPU model per actor's body)
         if setup.as_ref().is_some_and(|s| s.partners.is_some()) {
             scene.models.clear();
@@ -1880,7 +1891,7 @@ impl App {
                             // slow hazard sweep shows up in logcat; wasm has no Instant)
                             #[cfg(not(target_arch = "wasm32"))]
                             let t0 = std::time::Instant::now();
-                            match r.build_batches(&inputs, limits, cfg.hazards) {
+                            match kumite_render::watchdog::scope("build-batches", || r.build_batches(&inputs, limits, cfg.hazards)) {
                                 Ok(bs) => {
                                     for (k, &si) in input_statics.iter().enumerate() {
                                         if bs.batched[k] {
@@ -1913,30 +1924,33 @@ impl App {
                 if ab_file && scene.batched.is_none() {
                     log::warn!("kumite_batch_ab.txt exists but batching is off; the pixel A/B needs kumite_batch.txt too");
                 }
+                // (round 21: whether the live frame gets the batches — the stage-load line
+                // that decides the batching-engagement question)
+                log::info!("stage {stage}: live frames batched: {}", scene.batched.is_some());
                 // (round 14: the vertex ranges for the packing question — the normal meshes
                 // and the floor-cell meshes separately, so the cell cost does not hide in
                 // the first set. StaticVertex's fields are the analyser's inputs, verbatim.)
                 let (normal, cells): (Vec<_>, Vec<_>) = convs.iter().partition(|v| !v.iter().any(|x| x.cell[3] > 0.5));
                 log::info!(
                     "stage {stage}: {}",
-                    kumite_render::vertex_stats::analyze(normal.iter().flat_map(|v| v.iter()).map(|v| kumite_render::vertex_stats::VertexRef {
+                    kumite_render::watchdog::scope("vertex-stats", || kumite_render::vertex_stats::analyze(normal.iter().flat_map(|v| v.iter()).map(|v| kumite_render::vertex_stats::VertexRef {
                         pos: v.pos,
                         uv: v.uv,
                         color: v.color,
                         cell: v.cell,
                         normal: v.normal
-                    }))
+                    })))
                     .summary()
                 );
                 log::info!(
                     "stage {stage}: cells: {}",
-                    kumite_render::vertex_stats::analyze(cells.iter().flat_map(|v| v.iter()).map(|v| kumite_render::vertex_stats::VertexRef {
+                    kumite_render::watchdog::scope("vertex-stats", || kumite_render::vertex_stats::analyze(cells.iter().flat_map(|v| v.iter()).map(|v| kumite_render::vertex_stats::VertexRef {
                         pos: v.pos,
                         uv: v.uv,
                         color: v.color,
                         cell: v.cell,
                         normal: v.normal
-                    }))
+                    })))
                     .summary()
                 );
                 // (round 12: the material histogram for the batching question — if a stage shows thousands of
@@ -5214,7 +5228,13 @@ impl App {
 
     /// Load a Force stage (0x8002A508): the player, the stage's two soldier kinds in the two enemy slots
     /// (out of play until spawned), the stage logic; the final stage brings its character in at once.
+    /// Load a Force stage — the VS→fight transition for Force, where the ~10 s ANR stall sits
+    /// too. Same watchdog phases as [`App::load`]. (Round 21.)
     fn load_force(&mut self, r: &Renderer, setup: FightSetup) -> Result<()> {
+        kumite_render::watchdog::scope("load-force", || self.load_force_inner(r, setup))
+    }
+
+    fn load_force_inner(&mut self, r: &Renderer, setup: FightSetup) -> Result<()> {
         let seats = self.ai_seats();
         let run = self.force.as_mut().context("no Force run")?;
         // (the run as this stage begins: a replay of the stage starts from it)
@@ -5229,7 +5249,7 @@ impl App {
         let soldier = |k: usize| kumite_game::Actor::load(&self.assets, soldier_of(k)?.1);
         let soldiers = [soldier(0)?, soldier(1)?];
         let (soldier_char, soldier_record) = soldier_of(0)?;
-        let mut game = Game::load(&self.assets, [player_model, soldier_record])?;
+        let mut game = kumite_render::watchdog::scope("load-fighters", || Game::load(&self.assets, [player_model, soldier_record]))?;
         game.round_frames = run.clock;
         // Force co-op's balance (the game's own numbers for one player)
         if run.partner.is_some() {
@@ -5269,13 +5289,13 @@ impl App {
         // off); walls between the camera and the fighters cut away
         let mut scene = match &route {
             Some(route) => {
-                let mut scene = self.stage_scene_with(r, setup.stage, false, false, &|p| route.local(p));
+                let mut scene = kumite_render::watchdog::scope("stage-load", || self.stage_scene_with(r, setup.stage, false, false, &|p| route.local(p)));
                 (scene.walls, scene.camera_walls, scene.cutaway) = (None, None, true);
                 // the walls on the camera's side of the route: gone, so they never stand before the fight
                 scene.near_cut = Some(route.half_width + 0.5);
                 scene
             }
-            None => self.stage_scene(r, setup.stage),
+            None => kumite_render::watchdog::scope("stage-load", || self.stage_scene(r, setup.stage)),
         };
         scene.force_models = Some(Default::default());
         // Force casts no model shadows (0x8003AFCC skips them): blobs instead (0x800793B8), in the stage's
@@ -5664,7 +5684,13 @@ impl App {
     }
 
     /// TAG BRAWL: load the four fighters and the stage (team 2's first member's home), start the match.
+    /// Load a Tag Brawl — the VS→fight transition for Tag Brawl, where the ~10 s ANR stall sits
+    /// too. Same watchdog phases as [`App::load`]. (Round 21.)
     fn start_tag(&mut self, setup: tagrun::TagSetup) {
+        kumite_render::watchdog::scope("load-tag", || self.start_tag_inner(setup))
+    }
+
+    fn start_tag_inner(&mut self, setup: tagrun::TagSetup) {
         let roster = &self.roster;
         let model = |s: &tagrun::SlotPick| {
             let c = &roster.characters[s.character];
@@ -5698,7 +5724,7 @@ impl App {
         });
         let testing = self.round_time.filter(|_| self.room.is_none()).map(|t| t * 60);
         let round_frames = recorded.or(testing).or(option).unwrap_or(kumite_sim::ROUND_FRAMES);
-        match kumite_game::tag::TagGame::load(&self.assets, slots, setup.mode.teams(), self.ai.clone(), self.roster.modes.rounds_to_win) {
+        match kumite_render::watchdog::scope("load-fighters", || kumite_game::tag::TagGame::load(&self.assets, slots, setup.mode.teams(), self.ai.clone(), self.roster.modes.rounds_to_win)) {
             Ok(game) => {
                 let mut game = game.with_round_frames(round_frames);
                 for (k, a) in seats.iter().enumerate() {
@@ -5713,8 +5739,8 @@ impl App {
                 if roster.ttt.is_some() {
                     game.set_arena(if self.ttt_arcade(stage).is_some() { ttt::ARCADE_STAND_IN } else { stage });
                 }
-                let mut scene = self.stage_scene(&r, stage);
-                scene.models = game.bodies.iter().map(|b| skinned_body(&r, b)).collect();
+                let mut scene = kumite_render::watchdog::scope("stage-load", || self.stage_scene(&r, stage));
+                scene.models = kumite_render::watchdog::scope("skinned-models", || game.bodies.iter().map(|b| skinned_body(&r, b)).collect::<Vec<_>>());
                 self.scene = Some(scene);
                 self.vfx = Some(kumite_game::vfx::Vfx::new(&self.assets));
                 if let (Some(audio), Some(sound)) = (self.audio.as_mut(), self.sound.as_ref()) {
@@ -6516,9 +6542,13 @@ impl App {
         // + texture upload for a new character — no-op unless profiling)
         if !self.posers.shown.is_empty() {
             r.mark_phase("select-gpu");
-            for p in &self.posers.shown {
-                self.poser_models.entry(p.record).or_insert_with(|| skinned_character(r, &p.character, p.record, false));
-            }
+            // (round 21: the watchdog names this phase too — the first draw's GPU upload for a
+            // new character is a select-stutter suspect, and the scope logs it when it costs 100 ms+)
+            kumite_render::watchdog::scope("select-gpu", || {
+                for p in &self.posers.shown {
+                    self.poser_models.entry(p.record).or_insert_with(|| skinned_character(r, &p.character, p.record, false));
+                }
+            });
             r.mark_phase("draw");
         }
         // (the depth nearer than which the arena's people are hidden, in a fight)
@@ -7046,7 +7076,7 @@ impl App {
             // (one attempt: marked done below even when there is nothing to compare)
             ab_ran = true;
             if let Some(bs) = batched {
-                ab_msg = Some(batch_ab_once(r, &cam, &sky, &statics, bs, &models, particles.as_ref(), &lines));
+                ab_msg = Some(kumite_render::watchdog::scope("batch-ab", || batch_ab_once(r, &cam, &sky, &statics, bs, &models, particles.as_ref(), &lines)));
             }
         }
         let result = match self.egui.as_mut() {
@@ -7744,15 +7774,18 @@ fn batch_ab_once(
     // renders) says whether the harness is deterministic; without it a 0 diff could be luck and
     // a non-zero diff a false alarm. One more offscreen render at stage load; the A/B renders
     // offscreen, so nothing flickers on screen.)
-    let _ = r.render_with(cam, sky, statics, None, models, particles, lines, None);
+    // (round 21: the draw-call counts of the A and B renders — the 0-diff line is trivial when
+    // the batched render quietly used the per-mesh path, so the verdict now says whether
+    // batching actually drew fewer calls.)
+    let calls_per_mesh = r.render_with(cam, sky, statics, None, models, particles, lines, None).map(|s| s.draw_calls).unwrap_or(0);
     let a1 = r.capture();
     let _ = r.render_with(cam, sky, statics, None, models, particles, lines, None);
     let a2 = r.capture();
-    let _ = r.render_with(cam, sky, statics, Some(batched), models, particles, lines, None);
+    let calls_batched = r.render_with(cam, sky, statics, Some(batched), models, particles, lines, None).map(|s| s.draw_calls).unwrap_or(0);
     let b = r.capture();
     match (a1, a2, b) {
         (Ok(a1), Ok(a2), Ok(b)) if a1.width == b.width && a1.height == b.height && a2.width == b.width && a2.height == b.height => {
-            match kumite_render::diag::ab_report(&a1.rgba, &a2.rgba, &b.rgba, a1.width, 0) {
+            match kumite_render::diag::ab_report_with_calls(&a1.rgba, &a2.rgba, &b.rgba, a1.width, 0, calls_per_mesh, calls_batched) {
                 Ok(report) => {
                     let m = report.summary();
                     if report.verdict == kumite_render::diag::AbVerdict::Identical {

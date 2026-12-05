@@ -120,6 +120,82 @@ pub fn plan(meshes: &[MeshSrc<'_>], stride: usize, limits: BatchLimits) -> Resul
     Ok(Plan { batches, loose })
 }
 
+/// What a draw list holds after `plan_runs`, in draw order.
+/// (Round 21, from Claude's code reply #6. HELD: not wired into the live path — Claude said
+/// hold it until the CallBreakdown says blended meshes matter. Functions + tests only.)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DrawItem {
+    Batch(usize),
+    Loose(usize),
+}
+
+/// Draw order of a plan: batches (by their first member) and loose meshes, sorted by original index.
+pub fn draw_order(plan: &Plan) -> Vec<DrawItem> {
+    let mut items: Vec<(usize, DrawItem)> =
+        plan.batches.iter().enumerate().filter_map(|(b, batch)| batch.members.first().map(|&m| (m, DrawItem::Batch(b)))).chain(plan.loose.iter().map(|&l| (l, DrawItem::Loose(l)))).collect();
+    items.sort_by_key(|(m, _)| *m);
+    items.into_iter().map(|(_, d)| d).collect()
+}
+
+/// Order-preserving batching: merges only meshes that are neighbours in draw order and share
+/// `key`, so drawing `draw_order(&plan)` equals drawing the input in order. A run ends at a limit,
+/// at a loose mesh, or when its bounds would grow past `max_extent` on any axis (keeps culling useful).
+pub fn plan_runs(meshes: &[MeshSrc<'_>], stride: usize, limits: BatchLimits, max_extent: f32) -> Result<Plan, BatchError> {
+    if stride == 0 {
+        return Err(BatchError::ZeroStride);
+    }
+    let mut plan = Plan::default();
+    let mut current: Option<Batch> = None;
+    for (i, m) in meshes.iter().enumerate() {
+        if m.vertices.len() % stride != 0 {
+            return Err(BatchError::Misaligned { mesh: i });
+        }
+        let n = m.vertices.len() / stride;
+        if let Some(idx) = m.indices {
+            if idx.iter().any(|&v| v as usize >= n) {
+                return Err(BatchError::IndexOutOfRange { mesh: i });
+            }
+        }
+        let count = m.indices.map_or(n, <[u32]>::len);
+        if n == 0 || count == 0 {
+            continue; // draws nothing, so it does not break a run
+        }
+        let [lo, hi] = m.bounds;
+        let too_big = n > limits.max_vertices as usize || count > limits.max_indices as usize;
+        if !(lo.is_finite() && hi.is_finite()) || too_big {
+            if let Some(b) = current.take() {
+                plan.batches.push(b);
+            }
+            plan.loose.push(i);
+            continue;
+        }
+        let fits = current.as_ref().is_some_and(|b| {
+            let extent = b.bounds[1].max(hi) - b.bounds[0].min(lo);
+            b.key == m.key && b.vertices.len() / stride + n <= limits.max_vertices as usize && b.indices.len() + count <= limits.max_indices as usize && extent.max_element() <= max_extent
+            // false for NaN: such a mesh starts its own run
+        });
+        if !fits {
+            if let Some(b) = current.take() {
+                plan.batches.push(b);
+            }
+            current = Some(Batch { key: m.key, cell: glam::IVec3::ZERO, bounds: m.bounds, vertices: Vec::new(), indices: Vec::new(), members: Vec::new() });
+        }
+        let Some(b) = current.as_mut() else { continue };
+        let base = u32::try_from(b.vertices.len() / stride).unwrap_or(u32::MAX);
+        b.vertices.extend_from_slice(m.vertices);
+        match m.indices {
+            Some(idx) => b.indices.extend(idx.iter().map(|&v| base + v)),
+            None => b.indices.extend(base..base + u32::try_from(n).unwrap_or(u32::MAX)),
+        }
+        b.bounds = [b.bounds[0].min(lo), b.bounds[1].max(hi)];
+        b.members.push(i);
+    }
+    if let Some(b) = current {
+        plan.batches.push(b);
+    }
+    Ok(plan)
+}
+
 /// Indices of the batches that are on screen, in batch order (key, then cell, so batches that
 /// share state stay adjacent). Reuses `out`'s allocation.
 pub fn visible(batches: &[Batch], view_proj: Mat4, out: &mut Vec<usize>) {
@@ -440,6 +516,41 @@ mod tests {
         assert_eq!(plan(&[mesh(1, 0.0, &ok, Some(&[0, 1, 3]))], 4, LIM), Err(BatchError::IndexOutOfRange { mesh: 0 }));
         let bad = BatchLimits { cell_size: 0.0, ..LIM };
         assert_eq!(plan(&[], 4, bad), Err(BatchError::BadLimits));
+    }
+
+    #[test]
+    fn runs_merge_only_neighbours_and_never_reorder() {
+        let v = [0u8; 12];
+        let m = [mesh(1, 0.0, &v, None), mesh(1, 1.0, &v, None), mesh(2, 2.0, &v, None), mesh(1, 3.0, &v, None)];
+        let p = plan_runs(&m, 4, LIM, 100.0).unwrap_or_default();
+        assert_eq!(p.batches.iter().map(|b| b.members.clone()).collect::<Vec<_>>(), vec![vec![0, 1], vec![2], vec![3]]);
+        assert_eq!(draw_order(&p), vec![DrawItem::Batch(0), DrawItem::Batch(1), DrawItem::Batch(2)]);
+    }
+
+    #[test]
+    fn a_loose_mesh_breaks_a_run_and_keeps_its_place() {
+        let (small, big) = ([0u8; 12], [0u8; 28]); // 3 and 7 vertices
+        let lim = BatchLimits { max_vertices: 6, ..LIM };
+        let m = [mesh(1, 0.0, &small, None), mesh(1, 1.0, &big, None), mesh(1, 2.0, &small, None)];
+        let p = plan_runs(&m, 4, lim, 100.0).unwrap_or_default();
+        assert_eq!(p.loose, vec![1]);
+        assert_eq!(draw_order(&p), vec![DrawItem::Batch(0), DrawItem::Loose(1), DrawItem::Batch(1)]);
+    }
+
+    #[test]
+    fn runs_split_when_their_bounds_grow_too_large() {
+        let v = [0u8; 12];
+        let m = [mesh(1, 0.0, &v, None), mesh(1, 50.0, &v, None)];
+        assert_eq!(plan_runs(&m, 4, LIM, 10.0).unwrap_or_default().batches.len(), 2);
+        assert_eq!(plan_runs(&m, 4, LIM, 100.0).unwrap_or_default().batches.len(), 1);
+        assert_eq!(plan_runs(&m, 4, LIM, f32::NAN).unwrap_or_default().batches.len(), 2);
+    }
+
+    #[test]
+    fn plan_runs_rejects_bad_input() {
+        let ok = [0u8; 12];
+        assert_eq!(plan_runs(&[mesh(1, 0.0, &ok, None)], 0, LIM, 10.0), Err(BatchError::ZeroStride));
+        assert_eq!(plan_runs(&[mesh(1, 0.0, &[0u8; 5], None)], 4, LIM, 10.0), Err(BatchError::Misaligned { mesh: 0 }));
     }
 
     #[test]

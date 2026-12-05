@@ -21,6 +21,9 @@ pub struct FrameProfiler {
     frame_max_us: u64,
     frames: u32,
     every: u32,
+    /// Which CPU the render thread last ran on, per core (round 21: the Bowl per-session lottery
+    /// looks like big.LITTLE core placement — a clean 2x — so one sample per frame says where it ran).
+    cpu_hist: [u32; 16],
     #[cfg(not(target_arch = "wasm32"))]
     origin: std::time::Instant,
 }
@@ -35,6 +38,7 @@ impl FrameProfiler {
             frame_max_us: 0,
             frames: 0,
             every: every.max(1),
+            cpu_hist: [0; 16],
             #[cfg(not(target_arch = "wasm32"))]
             origin: std::time::Instant::now(),
         }
@@ -88,6 +92,12 @@ impl FrameProfiler {
             self.frame_max_us = self.frame_max_us.max(d);
         }
         self.frames += 1;
+        // (round 21: one core sample per frame — where the render thread ran)
+        if let Some(c) = current_thread_cpu() {
+            if let Some(slot) = self.cpu_hist.get_mut(c as usize) {
+                *slot += 1;
+            }
+        }
         if self.frames < self.every {
             return None;
         }
@@ -100,6 +110,8 @@ impl FrameProfiler {
         let avg = ms(self.frame_total_us) / n;
         let fps = if avg > 0.0 { 1000.0 / avg } else { 0.0 };
         let _ = writeln!(out, "frame: avg {avg:.2} ms max {:.2} ms ({fps:.1} fps)", ms(self.frame_max_us));
+        let _ = writeln!(out, "render thread cores: {:?}", self.cpu_hist.iter().enumerate().filter(|(_, n)| **n > 0).collect::<Vec<_>>());
+        self.cpu_hist = [0; 16];
         self.spans.clear();
         self.frame_total_us = 0;
         self.frame_max_us = 0;
@@ -161,7 +173,12 @@ impl PassToggles {
 
 /// Mark a phase on an optional profiler (a no-op when there is none). A free function so the frame loop can mark
 /// the renderer's field without borrowing the whole renderer (which would clash with the live `pipes` borrow).
+/// (Round 21: the watchdog's phase is named here too — this free function is called on every
+/// frame whether profiling is on or not, while `FrameProfiler::mark` only runs when the profiler
+/// exists, so naming it in the method would leave the watchdog blind on a normal device run.
+/// The tests use `mark_at`, so they stay side-effect-free.)
 pub fn mark(profiler: &mut Option<FrameProfiler>, name: &'static str) {
+    crate::watchdog::phase(name);
     if let Some(p) = profiler {
         p.mark(name);
     }
@@ -227,6 +244,10 @@ pub enum AbVerdict {
     HarnessNotDeterministic,
     /// The per-mesh renders agree and the batched one does not.
     BatchingChangesPixels,
+    /// Zero differing pixels but no fewer draw calls: batching never engaged, so the diff proves nothing.
+    /// (Round 21, from Claude's code reply #6: the 0-diff line is trivial when the batched render
+    /// quietly used the per-mesh path — the call count is the check that it did not.)
+    BatchingNotEngaged,
 }
 
 /// One batching A/B: the control (per-mesh rendered twice) and the batched comparison.
@@ -278,6 +299,88 @@ pub fn ab_report(per_mesh_1: &[u8], per_mesh_2: &[u8], batched: &[u8], width: u3
     };
     let bbox = if diff.differing > 0 { diff_bbox(per_mesh_1, batched, width, tol) } else { None };
     Ok(AbReport { verdict, control, batched: diff, bbox })
+}
+
+/// One batching A/B with its draw-call counts (round 21, from Claude's code reply #6): the
+/// pixel verdict plus whether batching actually drew fewer calls.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AbCallsReport {
+    pub verdict: AbVerdict,
+    pub report: AbReport,
+    pub calls_per_mesh: u32,
+    pub calls_batched: u32,
+}
+
+impl AbCallsReport {
+    pub fn summary(&self) -> String {
+        format!("batch A/B {:?}: draw calls per-mesh {} -> batched {}; {}", self.verdict, self.calls_per_mesh, self.calls_batched, self.report.summary())
+    }
+}
+
+/// `calls_*` are the draw-call counts of the per-mesh render and of the batched render of the same frame.
+pub fn ab_report_with_calls(per_mesh_1: &[u8], per_mesh_2: &[u8], batched: &[u8], width: u32, tol: u8, calls_per_mesh: u32, calls_batched: u32) -> Result<AbCallsReport, String> {
+    let report = ab_report(per_mesh_1, per_mesh_2, batched, width, tol)?;
+    let verdict = match report.verdict {
+        AbVerdict::Identical if calls_per_mesh > 0 && calls_batched >= calls_per_mesh => AbVerdict::BatchingNotEngaged,
+        v => v,
+    };
+
+    Ok(AbCallsReport { verdict, report, calls_per_mesh, calls_batched })
+}
+
+/// Draw calls by pass, to see what a frame's call count is made of (round 21, from Claude's
+/// code reply #6). The glow passes never counted in the overlay's `draw_calls` (pre-existing),
+/// so `glow` is counted here even though it is not in `total` — `known()` can exceed it and
+/// `other` saturates at 0; the per-pass sizes are still the diagnostic.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CallBreakdown {
+    pub main_batches: u32,
+    pub main_meshes: u32,
+    pub strips: u32,
+    pub floor_shadow_batches: u32,
+    pub floor_shadow_meshes: u32,
+    pub glow: u32,
+    pub fighters: u32,
+}
+
+impl CallBreakdown {
+    pub fn known(&self) -> u32 {
+        [self.main_batches, self.main_meshes, self.strips, self.floor_shadow_batches, self.floor_shadow_meshes, self.glow, self.fighters].iter().fold(0u32, |a, b| a.saturating_add(*b))
+    }
+
+    /// `total` is the frame's own draw-call counter; whatever the counters here miss shows as "other".
+    pub fn summary(&self, total: u32) -> String {
+        format!(
+            "calls {total}: main batches {} + meshes {}, strips {}, floor-shadow batches {} + meshes {}, glow {}, fighters {}, other {}",
+            self.main_batches,
+            self.main_meshes,
+            self.strips,
+            self.floor_shadow_batches,
+            self.floor_shadow_meshes,
+            self.glow,
+            self.fighters,
+            total.saturating_sub(self.known())
+        )
+    }
+}
+
+/// CPU a thread last ran on, from a `/proc/<pid>/task/<tid>/stat` line (field 39, "processor").
+/// (Round 21, from Claude's code reply #6: the Bowl per-session lottery test.)
+pub fn last_cpu_from_stat(stat: &str) -> Option<u32> {
+    // the command name sits in parentheses and may itself hold spaces or ')': skip past the last one
+    let rest = stat.get(stat.rfind(')')? + 1..)?;
+    // fields continue at 3 (state) after the ')', so field 39 is the 37th token
+    rest.split_whitespace().nth(36)?.parse().ok()
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub fn current_thread_cpu() -> Option<u32> {
+    last_cpu_from_stat(&std::fs::read_to_string("/proc/thread-self/stat").ok()?)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+pub fn current_thread_cpu() -> Option<u32> {
+    None
 }
 
 #[cfg(test)]
@@ -351,5 +454,37 @@ mod tests {
         assert_eq!(diff_bbox(&a, &b, 4, 0), Some([0, 0, 3, 2]));
         assert_eq!(diff_bbox(&a, &b, 4, 5), None);
         assert_eq!(diff_bbox(&a, &b[..4], 4, 0), None);
+    }
+
+    #[test]
+    fn identical_pixels_with_no_fewer_calls_means_batching_was_not_engaged() {
+        let a = vec![1u8; 16]; // 2x2
+        let go = |pm, b| ab_report_with_calls(&a, &a, &a, 2, 0, pm, b).map(|r| r.verdict);
+        assert_eq!(go(100, 100), Ok(AbVerdict::BatchingNotEngaged));
+        assert_eq!(go(100, 7), Ok(AbVerdict::Identical));
+        assert_eq!(go(0, 0), Ok(AbVerdict::Identical)); // nothing visible: not a failure of batching
+    }
+
+    #[test]
+    fn call_breakdown_reports_what_it_did_not_count_as_other() {
+        let c = CallBreakdown { main_meshes: 5, strips: 3, ..Default::default() };
+        assert_eq!(c.known(), 8);
+        assert!(c.summary(10).contains("other 2"));
+        assert!(c.summary(4).contains("other 0")); // never underflows
+    }
+
+    #[test]
+    fn last_cpu_is_field_39_even_with_odd_command_names() {
+        let line = |comm: &str| {
+            let mut s = format!("4242 ({comm}) S");
+            for n in 4..=52 {
+                let _ = write!(s, " {}", if n == 39 { 7 } else { n });
+            }
+            s
+        };
+        assert_eq!(last_cpu_from_stat(&line("kumite main")), Some(7));
+        assert_eq!(last_cpu_from_stat(&line("a) b (c")), Some(7));
+        assert_eq!(last_cpu_from_stat("garbage"), None);
+        assert_eq!(last_cpu_from_stat("1 (x) S 1 2"), None);
     }
 }
