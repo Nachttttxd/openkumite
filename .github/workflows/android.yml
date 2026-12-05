@@ -37,6 +37,26 @@ jobs:
           ANDROID_NDK_HOME="$ANDROID_NDK_LATEST_HOME" sh packaging/android/build.sh
           rm -f "$RUNNER_TEMP/release.jks"
           "$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 | sort -V | tail -1)/apksigner" verify --print-certs target/android/openkumite.apk | grep -i "certificate DN"
+      # (round 20, from Claude's code reply #5: pin the signing certificate, so a silently
+      # changed key — a re-created keystore, a wrong secret, a copy-paste error — fails the
+      # build instead of failing on the phone as another uninstall. Until the repository
+      # variable ANDROID_CERT_SHA256 is set, this only prints the digest to pin.)
+      - name: Pin the signing certificate
+        env:
+          EXPECTED_SHA256: ${{ vars.ANDROID_CERT_SHA256 }}
+        run: |
+          set -euo pipefail
+          apk=target/android/openkumite.apk
+          apksigner="$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 | sort -V | tail -1)/apksigner"
+          actual=$("$apksigner" verify --print-certs "$apk" | sed -n 's/^Signer #1 certificate SHA-256 digest: //p' | tr 'A-F' 'a-f')
+          [ -n "$actual" ] || { echo "::error::could not read the signing certificate"; exit 1; }
+          expected=$(printf '%s' "${EXPECTED_SHA256:-}" | tr 'A-F' 'a-f')
+          if [ -z "$expected" ]; then
+            echo "::notice::no pinned digest yet: after this build installs, set repository variable ANDROID_CERT_SHA256 to $actual"
+          elif [ "$actual" != "$expected" ]; then
+            echo "::error::certificate $actual is not the pinned $expected; this build could not install over the last one"
+            exit 1
+          fi
       - uses: actions/upload-artifact@v4
         with:
           name: openkumite-apk

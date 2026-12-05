@@ -143,7 +143,9 @@ impl BatchedStatics {
     /// Draw the visible batches of one blend bucket. Call right after that bucket's
     /// `set_pipeline`, BEFORE the per-mesh loop for the loose and ineligible meshes.
     /// `identity_spin`: pass the shared identity spin group if the static pipeline's layout
-    /// has group 2, otherwise None. `group_of` picks the texture's bind group (your
+    /// has group 2, otherwise None. (Round 20: the layout split — the static pipeline's layout
+    /// is the two-group one now, so callers pass None; the parameter stays for the day a
+    /// batchable shader reads the spin group.) `group_of` picks the texture's bind group (your
     /// `texture.group(filter)`).
     pub fn draw(
         &self,
@@ -177,10 +179,9 @@ impl BatchedStatics {
     /// vertex layout (round 14, from Claude's code reply #4). `keep` decides per batch (cull
     /// against the picture this pass renders to); `texture` is Some for passes that bind
     /// group 1 (main, glow depth) and None for passes that do not (floor shadow). Does not
-    /// touch group 2: the caller binds the identity spin group itself when the pass's
-    /// pipeline declares it (the floor-shadow and glow-depth passes do, at their start —
-    /// round 14's bind-group fix: the layout declares group 2 even though no static shader
-    /// reads it, and wgpu requires it bound before every draw).
+    /// touch group 2: no static pipeline the callers use declares it (round 20's layout split),
+    /// so there is nothing to bind — the floor-shadow and glow-depth passes bind no spin group
+    /// at their start any more.
     pub fn draw_with(
         &self,
         pass: &mut wgpu::RenderPass<'_>,

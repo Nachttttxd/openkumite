@@ -7003,7 +7003,9 @@ mod tests {
                     }
                 })
                 .collect();
-            let mut p = Posers { shown, loaded: vec![], moveset_index: None };
+            // (round 20: `..Default::default()` so the next field added to `Posers` does not
+            // break this literal again — Claude's code reply #5)
+            let mut p = Posers { shown, loaded: vec![], ..Default::default() };
             p.keep_apart(&d, mode);
             let at: Vec<Vec<glam::Vec3>> = p.shown.iter().map(|m| m.room.iter().map(|&c| m.shift + place(&d, mode, m.slot, m.lift, m.height).transform_point3(c)).collect()).collect();
             for i in 0..at.len() {

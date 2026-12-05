@@ -84,6 +84,10 @@ mod onlinemenu;
 #[cfg(not(target_arch = "wasm32"))]
 mod packs;
 mod practice;
+// (round 20: staged, unwired — the select-stutter wiring waits on the device profiler
+// numbers, so nothing calls it yet; the allow keeps the staged module warning-free)
+#[allow(dead_code)]
+mod preload;
 mod records;
 mod replay;
 mod replay_view;
@@ -7736,33 +7740,41 @@ fn batch_ab_once(
     particles: Option<&kumite_render::Particles>,
     lines: &[kumite_render::LineVertex],
 ) -> String {
+    // (round 20: three captures — per-mesh twice, then batched. The control (the two per-mesh
+    // renders) says whether the harness is deterministic; without it a 0 diff could be luck and
+    // a non-zero diff a false alarm. One more offscreen render at stage load; the A/B renders
+    // offscreen, so nothing flickers on screen.)
     let _ = r.render_with(cam, sky, statics, None, models, particles, lines, None);
-    let a = r.capture();
+    let a1 = r.capture();
+    let _ = r.render_with(cam, sky, statics, None, models, particles, lines, None);
+    let a2 = r.capture();
     let _ = r.render_with(cam, sky, statics, Some(batched), models, particles, lines, None);
     let b = r.capture();
-    match (a, b) {
-        (Ok(a), Ok(b)) if a.width == b.width && a.height == b.height => match kumite_render::diag::diff_rgba(&a.rgba, &b.rgba, a.width, 0) {
-            Ok(d) => {
-                let m = format!("batch A/B: {}", d.summary());
-                if d.differing == 0 {
-                    log::info!("{m}");
-                } else {
-                    log::warn!("{m}");
+    match (a1, a2, b) {
+        (Ok(a1), Ok(a2), Ok(b)) if a1.width == b.width && a1.height == b.height && a2.width == b.width && a2.height == b.height => {
+            match kumite_render::diag::ab_report(&a1.rgba, &a2.rgba, &b.rgba, a1.width, 0) {
+                Ok(report) => {
+                    let m = report.summary();
+                    if report.verdict == kumite_render::diag::AbVerdict::Identical {
+                        log::info!("{m}");
+                    } else {
+                        log::warn!("{m}");
+                    }
+                    m
                 }
-                m
+                Err(e) => {
+                    let m = format!("batch A/B: diff failed: {e}");
+                    log::warn!("{m}");
+                    m
+                }
             }
-            Err(e) => {
-                let m = format!("batch A/B: diff failed: {e}");
-                log::warn!("{m}");
-                m
-            }
-        },
-        (Ok(a), Ok(b)) => {
-            let m = format!("batch A/B: size mismatch {}x{} vs {}x{}", a.width, a.height, b.width, b.height);
+        }
+        (Ok(a1), Ok(a2), Ok(b)) => {
+            let m = format!("batch A/B: size mismatch {}x{} vs {}x{} vs {}x{}", a1.width, a1.height, a2.width, a2.height, b.width, b.height);
             log::warn!("{m}");
             m
         }
-        (Err(e), _) | (_, Err(e)) => {
+        (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => {
             let m = format!("batch A/B: capture failed: {e:#}");
             log::warn!("{m}");
             m

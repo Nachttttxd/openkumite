@@ -249,6 +249,68 @@ mod gpu_tests {
         drop(renderer);
     }
 
+    /// Regression (round 20, from Claude's reply #5): one frame covering every draw class —
+    /// a static, a sky mesh, a skinned fighter, a blob shadow, flat particles and a backdrop —
+    /// renders with no validation error. Before the layout split the Force/Ball fault lived
+    /// here: the skinned draws bind the bones group at index 2, and the floor-shadow block
+    /// only rebinds the identity spin group when the stage has a shadow picture — Force and
+    /// the Ball court have none, so on build 63b6b000e the flat court lines (Ball, every
+    /// frame) and the hit sparks (Force, on contact) raised "'bones' ... is not compatible
+    /// with the corresponding bindGroupLayout with 'spin' label" and kicked back to the
+    /// title. After the split no static pipeline declares group 2 at all (only `vs_sky`
+    /// does, and it binds its own spin group), so no stale bones group can reach a static
+    /// draw. The camera has no shadow (so no shadow picture) — exactly Force
+    /// (scene.shadow = None) and the Ball court. (Skips with no adapter.)
+    #[test]
+    fn a_frame_with_every_draw_class_renders_clean() {
+        let Some((mut renderer, log)) = pollster::block_on(capture_validation()) else {
+            eprintln!("no adapter: skipping the every-draw-class test");
+            return;
+        };
+        let tex = renderer.texture(2, 2, &[255, 0, 0, 255, 0, 255, 0, 255, 255, 0, 0, 255, 0, 0, 255, 255]);
+        let quad = [
+            crate::StaticVertex { pos: [-1.0, 0.0, 0.0], uv: [0.0, 0.0], color: [1.0; 4], cell: [0.0; 4], normal: [0.0, 0.0, 1.0, 0.0] },
+            crate::StaticVertex { pos: [1.0, 0.0, 0.0], uv: [1.0, 0.0], color: [1.0; 4], cell: [0.0; 4], normal: [0.0, 0.0, 1.0, 0.0] },
+            crate::StaticVertex { pos: [1.0, 2.0, 0.0], uv: [1.0, 1.0], color: [1.0; 4], cell: [0.0; 4], normal: [0.0, 0.0, 1.0, 0.0] },
+            crate::StaticVertex { pos: [-1.0, 2.0, 0.0], uv: [0.0, 1.0], color: [1.0; 4], cell: [0.0; 4], normal: [0.0, 0.0, 1.0, 0.0] },
+        ];
+        let indices = [0u32, 1, 2, 0, 2, 3];
+        let mesh = renderer.static_mesh(&quad, &indices, tex.clone());
+        let sky_mesh = renderer.sorted_mesh(&quad, &indices, tex.clone());
+        // one skinned quad: every vertex on joint 0, full weight there
+        let verts = [
+            crate::SkinVertex { pos: [-1.0, 0.0, 0.0], uv: [0.0, 0.0], joints: [0; 4], weights: [1.0, 0.0, 0.0, 0.0], normal: [0.0, 0.0, 1.0], look: [0.0; 4] },
+            crate::SkinVertex { pos: [1.0, 0.0, 0.0], uv: [1.0, 0.0], joints: [0; 4], weights: [1.0, 0.0, 0.0, 0.0], normal: [0.0, 0.0, 1.0], look: [0.0; 4] },
+            crate::SkinVertex { pos: [1.0, 2.0, 0.0], uv: [1.0, 1.0], joints: [0; 4], weights: [1.0, 0.0, 0.0, 0.0], normal: [0.0, 0.0, 1.0], look: [0.0; 4] },
+            crate::SkinVertex { pos: [-1.0, 2.0, 0.0], uv: [0.0, 1.0], joints: [0; 4], weights: [1.0, 0.0, 0.0, 0.0], normal: [0.0, 0.0, 1.0], look: [0.0; 4] },
+        ];
+        let model = renderer.skinned(&verts, &indices, indices.len(), [indices.len(), indices.len()], tex.clone());
+        // the Ball court's lines: flat (untextured) triangles, drawn every frame
+        let flat = [
+            crate::StaticVertex { pos: [-1.0, 0.0, 0.0], uv: [0.0, 0.0], color: [1.0; 4], cell: [0.0; 4], normal: [0.0, 0.0, 1.0, 0.0] },
+            crate::StaticVertex { pos: [1.0, 0.0, 0.0], uv: [1.0, 0.0], color: [1.0; 4], cell: [0.0; 4], normal: [0.0, 0.0, 1.0, 0.0] },
+            crate::StaticVertex { pos: [1.0, 0.1, 0.0], uv: [1.0, 1.0], color: [1.0; 4], cell: [0.0; 4], normal: [0.0, 0.0, 1.0, 0.0] },
+        ];
+        let particles = crate::Particles { texture: &tex, alpha: &[], additive: &[], flat_alpha: &[], flat_add: &flat, soft_alpha: &[], soft_add: &[], sheets: &[] };
+        // a blob shadow and a backdrop picture, as Force and the arcade fight have
+        renderer.set_blob_shadows(flat.to_vec());
+        renderer.backdrop = vec![(tex.clone(), quad.to_vec())];
+        // no shadow on the camera: no shadow picture, so the floor-shadow block never runs —
+        // exactly Force (scene.shadow = None) and the Ball court
+        let mut cam = crate::Camera::new(glam::Vec3::new(0.0, 1.0, 5.0), glam::Vec3::new(0.0, 1.0, 0.0), 0.8);
+        cam.sky_first = false;
+        let sky = [&sky_mesh];
+        let statics = [&mesh];
+        let models = [&model];
+        let rendered = renderer.render_with(&cam, &sky, &statics, None, &models, Some(&particles), &[], None);
+        assert!(rendered.is_ok(), "a frame with every draw class renders");
+        let device = renderer.device();
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        let errors = log.take();
+        assert!(errors.is_empty(), "validation errors on the headless device: {errors:?}");
+        drop(renderer);
+    }
+
     /// The batching pixel A/B (round 18): one quad rendered per-mesh and as a batch
     /// captures to the same pixels — the offscreen capture the A/B relies on works,
     /// and batching does not change the picture. (Skips with no adapter.)

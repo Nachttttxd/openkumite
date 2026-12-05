@@ -216,6 +216,70 @@ pub fn diff_rgba(a: &[u8], b: &[u8], width: u32, tol: u8) -> Result<ImageDiff, S
     Ok(ImageDiff { pixels: a.len() / 4, differing, max_channel, mean_abs, first })
 }
 
+/// The verdict of a batching A/B (round 20, from Claude's code reply #5): tolerance 0 only
+/// means something if the harness itself is deterministic, so the A/B renders per-mesh
+/// twice and compares those two first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AbVerdict {
+    /// Batched frame equals the per-mesh frame.
+    Identical,
+    /// Two per-mesh renders differ, so this A/B proves nothing (something moves between frames).
+    HarnessNotDeterministic,
+    /// The per-mesh renders agree and the batched one does not.
+    BatchingChangesPixels,
+}
+
+/// One batching A/B: the control (per-mesh rendered twice) and the batched comparison.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AbReport {
+    pub verdict: AbVerdict,
+    pub control: ImageDiff,
+    pub batched: ImageDiff,
+    /// x0, y0, x1, y1 (inclusive) around every pixel where batching changed the picture.
+    pub bbox: Option<[u32; 4]>,
+}
+
+impl AbReport {
+    pub fn summary(&self) -> String {
+        format!("batch A/B {:?}: control (per-mesh twice) [{}]; batched [{}]; changed area {:?}", self.verdict, self.control.summary(), self.batched.summary(), self.bbox)
+    }
+}
+
+/// Smallest box around every pixel where `a` and `b` differ by more than `tol`.
+pub fn diff_bbox(a: &[u8], b: &[u8], width: u32, tol: u8) -> Option<[u32; 4]> {
+    let w = width as usize;
+    if w == 0 || a.len() != b.len() || a.len() & 3 != 0 {
+        return None;
+    }
+    let mut bb: Option<[u32; 4]> = None;
+    for (i, (pa, pb)) in a.as_chunks::<4>().0.iter().zip(b.as_chunks::<4>().0).enumerate() {
+        if pa.iter().zip(pb).any(|(x, y)| x.abs_diff(*y) > tol) {
+            let x = u32::try_from(i % w).unwrap_or(u32::MAX);
+            let y = u32::try_from(i / w).unwrap_or(u32::MAX);
+            bb = Some(match bb {
+                None => [x, y, x, y],
+                Some([x0, y0, x1, y1]) => [x0.min(x), y0.min(y), x1.max(x), y1.max(y)],
+            });
+        }
+    }
+    bb
+}
+
+/// `per_mesh_1` and `per_mesh_2` are two renders of the same frame without batching; `batched` is the third.
+pub fn ab_report(per_mesh_1: &[u8], per_mesh_2: &[u8], batched: &[u8], width: u32, tol: u8) -> Result<AbReport, String> {
+    let control = diff_rgba(per_mesh_1, per_mesh_2, width, tol)?;
+    let diff = diff_rgba(per_mesh_1, batched, width, tol)?;
+    let verdict = if control.differing > 0 {
+        AbVerdict::HarnessNotDeterministic
+    } else if diff.differing == 0 {
+        AbVerdict::Identical
+    } else {
+        AbVerdict::BatchingChangesPixels
+    };
+    let bbox = if diff.differing > 0 { diff_bbox(per_mesh_1, batched, width, tol) } else { None };
+    Ok(AbReport { verdict, control, batched: diff, bbox })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -261,5 +325,31 @@ mod tests {
         assert!(diff_rgba(&[0; 6], &[0; 6], 1, 0).is_err());
         assert!(diff_rgba(&[0; 12], &[0; 12], 2, 0).is_err()); // 3 pixels, width 2
         assert!(diff_rgba(&[0; 4], &[0; 4], 0, 0).is_err());
+    }
+
+    #[test]
+    fn ab_report_tells_apart_the_three_outcomes() {
+        let a = vec![10u8; 4 * 4 * 4]; // 4x4
+        let mut moved = a.clone();
+        moved[4 * 5] = 99; // pixel (1, 1)
+        let same = ab_report(&a, &a, &a, 4, 0).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!((same.verdict, same.bbox), (AbVerdict::Identical, None));
+        let changed = ab_report(&a, &a, &moved, 4, 0).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!((changed.verdict, changed.bbox), (AbVerdict::BatchingChangesPixels, Some([1, 1, 1, 1])));
+        let flaky = ab_report(&a, &moved, &a, 4, 0).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(flaky.verdict, AbVerdict::HarnessNotDeterministic);
+        assert!(flaky.summary().contains("HarnessNotDeterministic"));
+        assert!(ab_report(&a, &a, &a[..8], 4, 0).is_err());
+    }
+
+    #[test]
+    fn diff_bbox_spans_all_differences() {
+        let a = vec![0u8; 4 * 4 * 3]; // 4x3
+        let mut b = a.clone();
+        b[0] = 5; // (0, 0)
+        b[4 * (2 * 4 + 3)] = 5; // (3, 2)
+        assert_eq!(diff_bbox(&a, &b, 4, 0), Some([0, 0, 3, 2]));
+        assert_eq!(diff_bbox(&a, &b, 4, 5), None);
+        assert_eq!(diff_bbox(&a, &b[..4], 4, 0), None);
     }
 }

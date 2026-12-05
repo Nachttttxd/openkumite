@@ -534,6 +534,48 @@ fn bounds(vertices: &[StaticVertex]) -> [Vec3; 2] {
 
 /// Whether a mesh within `bounds` lies wholly off the shadow picture: the shader's `shadow_picture_at` of its corners
 /// (through the floor's transform) all past one edge, a little past for the soft shadows' taps.
+/// `off_shadow_picture` with the per-frame part (the light's basis and origin) worked out once and
+/// no heap allocation per mesh. Same result for every input, NaN included (a NaN corner never
+/// culls). (Round 20, from Claude's code reply #5: the old function builds a Vec per call and
+/// recomputes a normalize, a cross and an across vector every time — up to 5616 calls a frame
+/// on stage 0, in the floor-shadow loop.)
+#[derive(Clone, Copy)]
+struct ShadowPictureCull {
+    floor: Mat4,
+    a: Vec3,
+    b: Vec3,
+    o: Vec3,
+    scale: f32,
+}
+
+impl ShadowPictureCull {
+    fn new(floor: Mat4, shadow: [f32; 4], shadow_map: [f32; 4]) -> Self {
+        let l = Vec3::new(shadow[0], 1.0, shadow[1]).normalize();
+        let across = Vec3::new(l.z, 0.0, -l.x);
+        let a = if across.length_squared() > 1e-12 { across.normalize() } else { Vec3::X };
+        Self { floor, a, b: l.cross(a), o: Vec3::new(shadow_map[0], shadow[2], shadow_map[1]), scale: shadow_map[2] }
+    }
+
+    fn off(&self, [lo, hi]: [Vec3; 2]) -> bool {
+        // still true while every corner so far is past that edge: [a high, a low, b high, b low]
+        let mut past = [true; 4];
+        for i in 0..8u32 {
+            let corner = Vec3::new(if i & 1 != 0 { hi.x } else { lo.x }, if i & 2 != 0 { hi.y } else { lo.y }, if i & 4 != 0 { hi.z } else { lo.z });
+            let d = self.floor.transform_point3(corner) - self.o;
+            let (pa, pb) = (d.dot(self.a) * self.scale, d.dot(self.b) * self.scale);
+            past[0] &= pa > 1.05;
+            past[1] &= pa < -1.05;
+            past[2] &= pb > 1.05;
+            past[3] &= pb < -1.05;
+            if !past.iter().any(|&p| p) {
+                return false; // a corner on the picture's side of every edge: visible
+            }
+        }
+        true
+    }
+}
+
+#[cfg(test)]
 fn off_shadow_picture([lo, hi]: [Vec3; 2], floor: Mat4, shadow: [f32; 4], shadow_map: [f32; 4]) -> bool {
     let l = Vec3::new(shadow[0], 1.0, shadow[1]).normalize();
     let across = Vec3::new(l.z, 0.0, -l.x);
@@ -1126,9 +1168,16 @@ impl Renderer {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("openkumite"), source: wgpu::ShaderSource::Wgsl(source) });
         let layout = |groups: &[Option<&wgpu::BindGroupLayout>]| device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: None, bind_group_layouts: groups, immediate_size: 0 });
         let skinned_layout = layout(&[Some(&globals_layout), Some(&texture_layout), Some(&bones_layout)]);
-        // (the spin group rides along: only `vs_sky` reads it — the other entry points never reference group
-        // 2, so their draws need no group-2 binding — and a sky draw binds its mesh's group, or the identity)
-        let static_layout = layout(&[Some(&globals_layout), Some(&texture_layout), Some(&spin_layout)]);
+        // (round 20, the layout split: only `vs_sky` reads the spin group (shader.wgsl:478, 494) —
+        // every other static entry point never references group 2, so they take a two-group layout
+        // [globals, texture] and can never fail on a group-2 binding. A sky draw binds its mesh's
+        // own spin group, or the shared identity, at group 2 — and the bones group a skinned draw
+        // leaves there cannot touch a pipeline whose layout does not declare the index. This
+        // replaces round 14's `bind_spin_identity` calls (and round 20's two more): the class of
+        // error Force and Ball hit on build 63b6b000e — a bones group still bound where a
+        // static-layout pipeline expects spin — is gone by construction, not by rebinding.)
+        let static_layout = layout(&[Some(&globals_layout), Some(&texture_layout)]);
+        let sky_layout = layout(&[Some(&globals_layout), Some(&texture_layout), Some(&spin_layout)]);
 
         let skin_attrs = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x2, 2 => Uint16x4, 3 => Float32x4, 4 => Float32x3, 5 => Float32x4];
         let static_attrs = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x2, 2 => Float32x4, 3 => Float32x4, 4 => Float32x4];
@@ -1225,8 +1274,8 @@ impl Renderer {
             let static_z_pipeline = make("static z", &static_layout, "vs_static", "fs_static_z", &static_vb, true, Less, tri, None);
             let static_fringe_pipeline =
                 make("static fringe", &static_layout, "vs_static", "fs_static_fringe", &static_vb, false, Less, tri, Some(wgpu::BlendState { color: blend.color, alpha: keep_alpha }));
-            let sky_pipeline = make("sky", &static_layout, "vs_sky", "fs_unlit", &static_vb, false, Always, tri, None);
-            let sky_depth_pipeline = make("sky depth", &static_layout, "vs_sky", "fs_unlit", &static_vb, true, Less, tri, None);
+            let sky_pipeline = make("sky", &sky_layout, "vs_sky", "fs_unlit", &static_vb, false, Always, tri, None);
+            let sky_depth_pipeline = make("sky depth", &sky_layout, "vs_sky", "fs_unlit", &static_vb, true, Less, tri, None);
             // (what is drawn kept as it is: the blends' alpha)
             let keep = wgpu::BlendComponent { src_factor: wgpu::BlendFactor::Zero, dst_factor: wgpu::BlendFactor::One, operation: wgpu::BlendOperation::Add };
             let backdrop_pipeline = make("backdrop", &static_layout, "vs_backdrop", "fs_unlit", &static_vb, false, Always, tri, None);
@@ -1248,7 +1297,11 @@ impl Renderer {
                 .into_iter()
                 .flat_map(|vs| {
                     [("fs_stage_add", add), ("fs_stage_shade", shade), ("fs_stage_blend", wgpu::BlendState::ALPHA_BLENDING.color)]
-                        .map(|(fs, c)| make("stage strips", &static_layout, vs, fs, &static_vb, false, LessEqual, tri, Some(wgpu::BlendState { color: c, alpha: keep })))
+                        // (round 20: the layout split — the `vs_sky` strips keep the three-group
+                        // layout, the `vs_static` ones take the two-group one)
+                        .map(|(fs, c)| {
+                            make("stage strips", if vs == "vs_sky" { &sky_layout } else { &static_layout }, vs, fs, &static_vb, false, LessEqual, tri, Some(wgpu::BlendState { color: c, alpha: keep }))
+                        })
                 })
                 .collect();
             let shadow_pipeline = make("shadows", &skinned_layout, "vs_shadow", "fs_shadow", &skin_vb, false, Less, tri, None);
@@ -1922,19 +1975,6 @@ impl Renderer {
         m.spin.as_ref().map(|s| &s.group).unwrap_or(&self.spin_identity_group)
     }
 
-    /// Bind the identity spin group at index 2. Every pipeline on `static_layout` declares group 2
-    /// (the spin uniform, round 2), and wgpu requires a group at every index the pipeline's layout
-    /// declares — even for a shader that never reads it (`vs_static`, `vs_floor_shadow`, `vs_world`,
-    /// `vs_particle`, `vs_backdrop`): a draw without one fails validation with `MissingBindGroup`
-    /// ("The current set RenderPipeline with 'static' label expects a BindGroup to be set at index
-    /// 2", the device's match-start freeze, round 14). The group stays bound for the pass — a later
-    /// sky draw rebinds it to its own spin group (same layout, compatible) — except after a skinned
-    /// draw, which binds the bones group (a different layout), so rebind it before the floor-shadow
-    /// pass. No visual change: no static shader reads the group.
-    fn bind_spin_identity(&self, pass: &mut wgpu::RenderPass<'_>) {
-        pass.set_bind_group(2, &self.spin_identity_group, &[]);
-    }
-
     /// A sorted mesh's triangles far to near under `view_proj` (stable: ties keep their order).
     fn sort_mesh(&mut self, m: &StaticMesh, view_proj: Mat4, cull: bool) {
         let Some((pos, tris)) = &m.sorted else { return };
@@ -2328,10 +2368,6 @@ impl Renderer {
         {
             let mut pass = begin(&mut enc, pass_desc("stage", true));
             pass.set_bind_group(0, &self.globals_group, &[]);
-            // (the identity spin group for the statics: `static_layout` declares group 2 and wgpu
-            // requires it bound before every draw under it — the backdrop and the order loop's
-            // statics never bind one themselves; the sky draws rebind it to their own)
-            self.bind_spin_identity(&mut pass);
             // the 2D pictures behind everything, their 4:3 picture's x brought to the window's
             let squeeze = (4.0 / 3.0) / self.aspect();
             for (texture, vertices) in &self.backdrop {
@@ -2379,9 +2415,9 @@ impl Renderer {
                     // `tog.statics` skips the whole stage, batches included)
                     if is_statics && matches!(blend, 0 | 4) && !tog.statics {
                         if let Some(bs) = batched {
-                            // (the static layout has group 2 — the spin layout — so the identity
-                            // spin group binds, though `vs_static` never reads it)
-                            let c = bs.draw(&mut pass, blend, view_proj, !tog.no_cull, Some(&self.spin_identity_group), |t| t.group(smooth));
+                            // (round 20: the layout split — the static pipeline's layout is the
+                            // two-group one now, so no group-2 binding is passed)
+                            let c = bs.draw(&mut pass, blend, view_proj, !tog.no_cull, None, |t| t.group(smooth));
                             stats.draw_calls += c.drawn;
                         }
                     }
@@ -2418,9 +2454,6 @@ impl Renderer {
         if !tog.strips && !self.strips.is_empty() {
             let mut pass = begin(&mut enc, ("stage strips", wgpu::LoadOp::Load, wgpu::LoadOp::Load));
             pass.set_bind_group(0, &self.globals_group, &[]);
-            // (the identity spin group: the strips' static items draw under `static_layout`, which
-            // declares group 2, and never bind one themselves — the sky items rebind it to theirs)
-            self.bind_spin_identity(&mut pass);
             // (round 14: the strips repeat pipelines — a stage_blends entry is shared by
             // every strip of one blend — so the pipeline is set only when it changes.
             // The groups are still set raw every strip, so the state's group cache is
@@ -2538,10 +2571,6 @@ impl Renderer {
         {
             let mut pass = begin(&mut enc, pass_desc("characters", false));
             pass.set_bind_group(0, &self.globals_group, &[]);
-            // (the identity spin group for the blob shadows: `blob_pipeline` is on `static_layout`,
-            // which declares group 2 — rebound before the floor-shadow pass below, after the
-            // skinned draws bind the bones group there)
-            self.bind_spin_identity(&mut pass);
             // the shadows first, on the floor under the fighters (Tekken Tag's after them, below)
             if !tog.fighters && map_shadow.is_none() && cam.shadow.is_some_and(|s| s.toward.y > 0.01) {
                 pass.set_pipeline(&pipes.shadow_pipeline);
@@ -2569,32 +2598,25 @@ impl Renderer {
             // than the floor's, would hide their feet where they meet it
             if !tog.floor_shadow && map_shadow.is_some() {
                 pass.set_pipeline(&pipes.floor_shadow_pipeline);
-                // (the identity spin group again: the skinned draws above bound the bones group at
-                // index 2, a different layout — the floor-shadow pipeline expects the spin layout
-                // there, so a stale bones group would fail as incompatible instead of missing)
-                self.bind_spin_identity(&mut pass);
+                // (round 20: the cull's per-frame part, worked out once — the old call
+                // recomputed the light basis and allocated a Vec per mesh)
+                let shadow_cull = ShadowPictureCull::new(cam.floor, g.shadow, g.shadow_map);
                 pass.set_bind_group(1, &self.shadow_map_group, &[]);
                 // (round 14: the batched statics replace their per-mesh floor-shadow draws
-                // too — the loop's keep test is exactly `!off_shadow_picture(...) &&
+                // too — the loop's keep test is exactly `!shadow_cull.off(...) &&
                 // visible[i]`, a pure cull on the mesh bounds (verified: the body uses
                 // nothing else of the mesh), so the same test on the batch bounds is a
                 // superset. No texture group here: group 1 is the shadow map, and the
-                // identity spin group bound above stays (draw_with does not touch group 2).
-                // The loop draws every blend, so both batchable blends (0 and 4) are covered.
-                // It does not honour tog.statics — pre-existing; the batched draw mirrors it.)
+                // pipeline's two-group layout declares no group 2 (round 20), so the bones
+                // group the skinned draws left there cannot touch it. The loop draws every
+                // blend, so both batchable blends (0 and 4) are covered. It does not honour
+                // tog.statics — pre-existing; the batched draw mirrors it.)
                 if let Some(bs) = batched {
-                    stats.draw_calls += bs
-                        .draw_with(
-                            &mut pass,
-                            |b| b == 0 || b == 4,
-                            |b| !off_shadow_picture(b.bounds, cam.floor, g.shadow, g.shadow_map) && (tog.no_cull || !off_screen(b.bounds, Mat4::IDENTITY, view_proj)),
-                            None,
-                        )
-                        .drawn;
+                    stats.draw_calls += bs.draw_with(&mut pass, |b| b == 0 || b == 4, |b| !shadow_cull.off(b.bounds) && (tog.no_cull || !off_screen(b.bounds, Mat4::IDENTITY, view_proj)), None).drawn;
                 }
                 // (a mesh wholly off the picture would only be multiplied by 1: #418, 5616 meshes on stage 0;
                 // and one the camera cannot see darkens nothing on screen — its `visible` bit)
-                for (_, m) in statics.iter().enumerate().filter(|(i, m)| !m.batched && !off_shadow_picture(m.bounds, cam.floor, g.shadow, g.shadow_map) && visible[*i]) {
+                for (_, m) in statics.iter().enumerate().filter(|(i, m)| !m.batched && !shadow_cull.off(m.bounds) && visible[*i]) {
                     pass.set_vertex_buffer(0, m.vbuf.slice(..));
                     pass.set_index_buffer(m.ibuf.slice(..), wgpu::IndexFormat::Uint32);
                     pass.draw_indexed(0..m.count, 0, 0..1);
@@ -2664,18 +2686,14 @@ impl Renderer {
                 // pass Loads it for the glow fragments' depth test.)
                 let mut pass = target(&mut enc, "glow depth", &gl.views[0], Some(pass_ops::clear_depth_store()), pass_ops::clear_color_discard(wgpu::Color::BLACK));
                 pass.set_bind_group(0, &self.globals_group, &[]);
-                // (the identity spin group: the depth pass's statics draw under `gp.static_pipeline`,
-                // on `static_layout`, and never bind group 2 themselves — the skinned loop after
-                // them binds the bones group)
-                self.bind_spin_identity(&mut pass);
                 pass.set_pipeline(&gp.static_pipeline);
                 // (a mesh the camera cannot see writes depth no on-screen glow fragment tests
                 // against: its triangles cover no on-screen pixel, and the blur after the colour
                 // pass does no depth test — so the depth pass culls like the main pass, floor-cell
                 // meshes exempt as there, whose vertices the shader moves by whole windows)
                 // (round 14: the batched statics replace their per-mesh glow-depth draws too —
-                // the same `visible` keep test, on the batch bounds. The identity spin group
-                // bound above stays: draw_with does not touch group 2.)
+                // the same `visible` keep test, on the batch bounds. The pipeline's two-group
+                // layout declares no group 2 (round 20), so draw_with need not bind one.)
                 if let Some(bs) = batched {
                     bs.draw_with(&mut pass, |b| b == 0 || b == 4, |b| tog.no_cull || !off_screen(b.bounds, Mat4::IDENTITY, view_proj), Some(&|t: &Texture| t.group(smooth)));
                 }
@@ -2700,10 +2718,10 @@ impl Renderer {
                 // the blur reads it.)
                 let mut pass = target(&mut enc, "glow", &gl.views[0], Some(pass_ops::load_depth_discard()), pass_ops::clear_color_store(wgpu::Color::BLACK));
                 pass.set_bind_group(0, &self.globals_group, &[]);
-                // (the identity spin group: the colour pass's statics draw under `gp.stage_blends`
-                // on `static_layout` and never bind group 2 themselves — the sky items rebind it
-                // to theirs, and the particles after them inherit a spin-layout group either way)
-                self.bind_spin_identity(&mut pass);
+                // (round 20: the layout split — the colour pass's statics draw under `gp.stage_blends`,
+                // the `vs_static` ones on the two-group layout and the sky ones on the three-group
+                // one; a sky item binds its own spin group at index 2, the particles after them
+                // draw on two-group pipelines and need none)
                 // (round 14: the colour pass draws every blend-1 static first (base 0), then
                 // every blend-1 sky mesh (base 3) — two pipelines, stage_blends[0] and
                 // stage_blends[3] — so all but two set_pipeline calls are repeats. The groups
@@ -2966,6 +2984,31 @@ mod tests {
         assert!(off([-1.0, 0.0, -9.0], [1.0, 0.0, -4.0]), "the floor behind");
         // (the picture moved with the fighters)
         assert!(!super::off_shadow_picture([Vec3::new(4.0, 0.0, -1.0), Vec3::new(6.0, 5.0, 1.0)], Mat4::IDENTITY, shadow, [5.0, 0.0, 1.0 / 2.9, 0.5]));
+    }
+
+    /// `ShadowPictureCull` agrees with the reference `off_shadow_picture` on 2000 random
+    /// cases — the light basis precomputed once, the corners checked one at a time with an
+    /// early exit, and no allocation per mesh. (Round 20, from Claude's code reply #5.)
+    #[test]
+    fn shadow_picture_cull_matches_the_reference() {
+        let mut s = 0x2545_F491_4F6C_DD1Du64;
+        let mut next = move || {
+            s = s.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            (s >> 40) as f32 / (1u64 << 24) as f32 // 0..1
+        };
+        let mut culled = 0;
+        for _ in 0..2000 {
+            let shadow = [next() * 2.0 - 1.0, next() * 2.0 - 1.0, next() * 10.0, 0.0];
+            let shadow_map = [next() * 20.0 - 10.0, next() * 20.0 - 10.0, 0.01 + next() * 0.2, 0.0];
+            let floor = Mat4::from_translation(Vec3::new(next() * 10.0, 0.0, next() * 10.0)) * Mat4::from_rotation_y(next() * std::f32::consts::TAU);
+            let c = Vec3::new(next() * 100.0 - 50.0, next() * 20.0, next() * 100.0 - 50.0);
+            let h = Vec3::new(next() * 10.0, next() * 10.0, next() * 10.0);
+            let bounds = [c - h, c + h];
+            let want = super::off_shadow_picture(bounds, floor, shadow, shadow_map);
+            assert_eq!(want, super::ShadowPictureCull::new(floor, shadow, shadow_map).off(bounds));
+            culled += usize::from(want);
+        }
+        assert!(culled > 0 && culled < 2000, "the random cases must hit both outcomes ({culled} culled)");
     }
 
     /// A mesh the camera cannot see is off the screen: wholly behind it, past one edge, nearer than the
