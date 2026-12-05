@@ -513,9 +513,9 @@ pub fn save_to_downloads(name: &str, bytes: &[u8]) -> Option<String> {
         // the ContentResolver, to insert and write with
         let resolver = env.call_method(activity, jni_str!("getContentResolver"), jni_sig!("()Landroid/content/ContentResolver;"), &[])?.l()?;
         // MediaStore.Downloads.EXTERNAL_CONTENT_URI (the Downloads collection)
-        let uri = env.get_static_field("android/provider/MediaStore$Downloads", jni_str!("EXTERNAL_CONTENT_URI"), jni_sig!("Landroid/net/Uri;"))?.l()?;
+        let uri = env.get_static_field(jni_str!("android/provider/MediaStore$Downloads"), jni_str!("EXTERNAL_CONTENT_URI"), jni_sig!("Landroid/net/Uri;"))?.l()?;
         // the values: the name, a text file, into Downloads
-        let values = env.new_object("android/content/ContentValues", jni_sig!("()V"), &[])?;
+        let values = env.new_object(jni_str!("android/content/ContentValues"), jni_sig!("()V"), &[])?;
         let put = |env: &mut jni::Env, key: &str, value: &str| -> jni::errors::Result<()> {
             let key = env.new_string(key)?;
             let value = env.new_string(value)?;
