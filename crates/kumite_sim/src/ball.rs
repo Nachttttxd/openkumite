@@ -377,8 +377,10 @@ impl Fight {
             .filter_map(|i| {
                 let f = self.actor(i)?;
                 let mut s = f.attack_segments(gd);
-                s.extend(bodies.get(i).map_or_else(Vec::new, |v| f.pair_segments(gd, &v.bones)));
-                s.extend(self.objects.strikes(i));
+                if let Some(v) = bodies.get(i) {
+                    f.pair_segments_into(gd, &v.bones, &mut s);
+                }
+                self.objects.strikes_into(i, &mut s);
                 Some((i, s))
             })
             .collect();

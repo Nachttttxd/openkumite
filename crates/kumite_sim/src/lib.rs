@@ -2888,18 +2888,20 @@ impl Fighter {
     /// from the end bone's place a frame before when `start` is 0.
     /// Ogre's (body 14) slot 0x13 is slot 6. True Ogre's slot 0x18 is his fire's (objects::TAG_FIRE).
     /// Slot 0x19 is the mist's (objects::TAG_MIST).
-    fn pair_segments(&self, gd: &GameData, bones: &[Vec3]) -> Vec<(Vec3, Vec3)> {
+    /// Appends to `out` in pair order (round 43: no intermediate Vec at either caller).
+    fn pair_segments_into(&self, gd: &GameData, bones: &[Vec3], out: &mut Vec<(Vec3, Vec3)>) {
         let mv = self.current_move(gd);
-        let Some(a) = mv.attack.as_ref().filter(|a| !a.pairs.is_empty()) else { return vec![] };
+        let Some(a) = mv.attack.as_ref().filter(|a| !a.pairs.is_empty()) else { return };
         if self.connected || self.frame < mv.active[0] || self.frame > mv.active[1] {
-            return vec![];
+            return;
         }
         if let Some(l) = self.laser(gd, bones) {
-            return vec![l];
+            out.push(l);
+            return;
         }
         let ogre = self.tag_rules(gd) && self.character == Some(14);
         let at = |b: &[Vec3], k: u32| b.get(if ogre && k == 0x13 { 6 } else { k as usize }).copied();
-        a.pairs.iter().filter_map(|&[s, e]| Some((if s == 0 { at(&self.last_bones, e)? } else { at(bones, s)? }, at(bones, e)?))).collect()
+        out.extend(a.pairs.iter().filter_map(|&[s, e]| Some((if s == 0 { at(&self.last_bones, e)? } else { at(bones, s)? }, at(bones, e)?))));
     }
 }
 
@@ -4531,9 +4533,9 @@ impl Fight {
         let postures = [self.fighters[0].posture(gd), self.fighters[1].posture(gd)];
         for a in 0..2 {
             let mut segs = self.fighters[a].attack_segments(gd);
-            segs.extend(self.fighters[a].pair_segments(gd, &bodies[a].bones));
+            self.fighters[a].pair_segments_into(gd, &bodies[a].bones, &mut segs);
             if !self.fighters[a].connected {
-                segs.extend(self.objects.strikes(a));
+                self.objects.strikes_into(a, &mut segs);
             }
             self.fighters[a].last_bones.clone_from(&bodies[a].bones);
             strike_down[a] = segs.first().map_or(0.0, |(p, q)| p.y - q.y);

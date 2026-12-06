@@ -329,7 +329,7 @@ impl Character {
         for b in &mut blended {
             indices.append(b);
         }
-        let texture = if motions_only { Image { width: 0, height: 0, rgba: Vec::new() } } else { to_image(images.first().context("no texture")?)? };
+        let texture = if motions_only { Image { width: 0, height: 0, rgba: Vec::new() } } else { to_image(images.into_iter().next().context("no texture")?)? };
         let mut clips = Vec::new();
         for a in doc.animations() {
             let mut clip =
@@ -910,7 +910,8 @@ impl Stage {
     fn parse_glb(bytes: &[u8]) -> Result<Self> {
         let (doc, buffers, images) = import_glb(bytes)?;
         let get = |b: gltf::Buffer| Some(&buffers.get(b.index())?.0[..]);
-        let textures = images.iter().map(to_image).collect::<Result<Vec<_>>>()?;
+        let image_count = images.len();
+        let textures = images.into_iter().map(to_image).collect::<Result<Vec<_>>>()?;
         let see_through: Vec<bool> = textures.iter().map(translucent).collect();
         let mesh_data = |m: gltf::Mesh, xf: Mat4| -> Result<Vec<Mesh>> {
             let mut out = Vec::new();
@@ -979,7 +980,7 @@ impl Stage {
                                 Some(Motion::Spin { pivot: xf.transform_point3(pivot), axis: xf.transform_vector3(axis), rate: rate as f32, period })
                             }
                             // (the frames are images of the glb)
-                            (.., Some(frames), Some(step)) if (1..=64).contains(&frames) && texture + frames as usize <= images.len() => {
+                            (.., Some(frames), Some(step)) if (1..=64).contains(&frames) && texture + frames as usize <= image_count => {
                                 Some(Motion::Frames { frames: frames as usize, step: (step as u32).max(1) })
                             }
                             _ => None,
@@ -1027,10 +1028,10 @@ impl Stage {
             fog: None,
             channels: vec![],
             placements: vec![],
-            filtered: vec![false; images.len()],
-            tiled: vec![false; images.len()],
-            smooth: vec![false; images.len()],
-            clamped: vec![false; images.len()],
+            filtered: vec![false; image_count],
+            tiled: vec![false; image_count],
+            smooth: vec![false; image_count],
+            clamped: vec![false; image_count],
             sky_model: false,
             sky_cull: false,
             sky_floor_depth: false,
@@ -1067,7 +1068,7 @@ impl Stage {
             st.sky_cull = v["drum_cull"] == true;
             st.sky_floor_depth = v["drum_depth"] == "floor";
             let sky = &v["sky"];
-            if let Some(image) = sky["image"].as_u64().map(|i| i as usize).filter(|&i| i < images.len()) {
+            if let Some(image) = sky["image"].as_u64().map(|i| i as usize).filter(|&i| i < image_count) {
                 let num = |k: &str| sky[k].as_f64().map(|x| x as f32);
                 let rgb = |k: &str| sky[k].as_array().filter(|a| a.len() == 3).map(|a| std::array::from_fn(|i| a[i].as_u64().unwrap_or(0).min(255) as u8));
                 st.sky_picture = Some(SkyPicture {
@@ -1371,21 +1372,34 @@ fn translucent(t: &Image) -> bool {
     part * 2 > all
 }
 
-fn to_image(d: &gltf::image::Data) -> Result<Image> {
+/// Consumes the decoded image: RGBA8 pixels move into the engine image
+/// instead of being cloned (round 43, Manus load job); RGB8 expands as before.
+fn to_image(d: gltf::image::Data) -> Result<Image> {
     use gltf::image::Format;
+    let (width, height) = (d.width, d.height);
     let rgba = match d.format {
-        Format::R8G8B8A8 => d.pixels.clone(),
+        Format::R8G8B8A8 => d.pixels,
         Format::R8G8B8 => d.pixels.chunks(3).flat_map(|p| [p[0], p[1], p[2], 255]).collect(),
         f => bail!("unsupported texture format {f:?}"),
     };
-    Ok(Image { width: d.width, height: d.height, rgba })
+    Ok(Image { width, height, rgba })
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{channel_frame, Character, Clip, Image, Node, PoseScratch};
+    use super::{channel_frame, to_image, Character, Clip, Image, Node, PoseScratch};
     use glam::{Mat4, Quat, Vec3};
     use std::collections::HashMap;
+
+    #[test]
+    fn to_image_moves_rgba8_and_expands_rgb8_exactly() {
+        use gltf::image::{Data, Format};
+        let rgba = to_image(Data { pixels: vec![1, 2, 3, 4, 5, 6, 7, 8], format: Format::R8G8B8A8, width: 2, height: 1 }).unwrap();
+        assert_eq!((rgba.width, rgba.height, rgba.rgba), (2, 1, vec![1, 2, 3, 4, 5, 6, 7, 8]));
+        let rgb = to_image(Data { pixels: vec![9, 8, 7, 6, 5, 4], format: Format::R8G8B8, width: 2, height: 1 }).unwrap();
+        assert_eq!((rgb.width, rgb.height, rgb.rgba), (2, 1, vec![9, 8, 7, 255, 6, 5, 4, 255]));
+        assert!(to_image(Data { pixels: vec![0], format: Format::R8, width: 1, height: 1 }).is_err());
+    }
 
     /// Root + one child, one joint, one 2-frame clip with a root track
     /// (round 35: the retained-scratch tests' character).
