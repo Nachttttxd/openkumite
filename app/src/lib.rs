@@ -36,6 +36,7 @@ fn test_assets() -> std::path::PathBuf {
     std::env::var_os("OPENKUMITE_ASSETS").map_or_else(|| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../assets"), Into::into)
 }
 
+mod ab_gate;
 #[cfg(target_os = "android")]
 mod android;
 mod anim_profile;
@@ -237,6 +238,16 @@ struct Scene {
     /// `batch_ab_done` marks it run, once per stage. Lives and dies with the scene.
     batch_ab: bool,
     batch_ab_done: bool,
+    /// The statics in batch-plan order (round 30): batched members first, in the
+    /// order their batches draw them, then every other static in scene order. The
+    /// A/B isolation chain's C0 render draws per-mesh in this order. Empty when
+    /// batching is off. A permutation of `0..statics.len()`.
+    batch_order: Vec<usize>,
+    /// Where to record this stage in the A/B ledger once the A/B has run with a
+    /// verdict (round 30, `ab_gate`): the ledger path beside the log and this
+    /// stage's key. None when the gate armed the A/B as an explicit ask (always
+    /// runs, never recorded) or did not arm it.
+    batch_ab_record: Option<(std::path::PathBuf, String)>,
     models: Vec<SkinnedModel>,
     /// Force: the actors' GPU models by (actor, model record), made as bodies come in.
     force_models: Option<std::collections::HashMap<(usize, usize), SkinnedModel>>,
@@ -672,6 +683,27 @@ impl Heard {
     }
 }
 
+/// Round 30: what `draw-scene` handled, summed over a one-second window and
+/// logged once a second while profiling (the select-step counts model). The
+/// sub-phase marks (`scene-place`, `scene-lists`, ...) split the old
+/// `draw-scene` span; their sum is the old total, so rounds stay comparable.
+/// Counts are only accumulated while profiling, so the cost otherwise is one
+/// boolean read a frame.
+#[derive(Default)]
+struct DrawSceneCounts {
+    since: Option<Instant>,
+    mode: &'static str,
+    frames: u64,
+    sky: u64,
+    statics: u64,
+    models: u64,
+    strips: u64,
+    people: u64,
+    flare: u64,
+    backdrop: u64,
+    grass: u64,
+}
+
 struct App {
     assets: Assets,
     models: [usize; 2],
@@ -752,6 +784,8 @@ struct App {
     /// `allow` keeps the non-Android build warning-free, as `mod touchpad`.
     #[cfg_attr(not(target_os = "android"), allow(dead_code))]
     log_menu_open: bool,
+    /// The draw-scene counts window (round 30).
+    scene_counts: DrawSceneCounts,
     /// The log menu's last export result (shown until the next export).
     #[cfg_attr(not(target_os = "android"), allow(dead_code))]
     log_export_msg: Option<String>,
@@ -1861,6 +1895,12 @@ impl App {
     /// `hidden`: the arcade pack's hidden arena drawn in the stage's place (where the pack has it and the arcade
     /// stages are asked for). `practice`: Tekken Tag's practice, whose arena 8 shows its paintings blank.
     fn stage_scene_with(&self, r: &Renderer, stage: usize, hidden: bool, practice: bool, place: &dyn Fn(glam::Vec3) -> glam::Vec3) -> Scene {
+        // (round 30: stage-load is 0.63-1.26 s with only the batch build timed inside
+        // it — split it, so the next log names the remainder before anything is
+        // cached. One line per load; the marks are load-time only.)
+        let t_load = Instant::now();
+        let (t_people, t_stage): (Option<Instant>, Option<Instant>);
+        let (mut t_tex, mut t_sky, mut t_statics, mut t_batches, mut t_stats) = (None, None, None, None, None);
         // (Tekken Tag's fighters and actors lit by the scenes' table, 0x353E60 as the arena loads: in a fight
         // too, both sides' blocks hold its entry, not 0x416288's (PCSX2, arenas 0, 3, 10 and 14))
         let light = self.scene_lights.0.get(&stage).copied().or_else(|| self.stage_lights.get(&stage).and_then(|l| l.0));
@@ -1904,6 +1944,8 @@ impl App {
             strips_statics: 0,
             batch_ab: false,
             batch_ab_done: false,
+            batch_order: Vec::new(),
+            batch_ab_record: None,
             models: vec![],
             force_models: None,
             bench: vec![],
@@ -1927,6 +1969,7 @@ impl App {
             objects: None,
         };
         // the arcade game's stage in its place, when the arcade pack has one and the setting asks for it
+        let hidden_asked = hidden;
         let hidden = hidden.then(|| self.assets.arcade_hidden()).flatten();
         // (Tekken Tag: the arcade stages are not its arenas' stand-ins, but arenas of their own)
         let arcade = (self.graphics.arcade_stages && self.roster.ttt.is_none()).then(|| hidden.or_else(|| self.assets.arcade_stage(stage))).flatten();
@@ -1938,7 +1981,10 @@ impl App {
             scene.flare = self.flare(stage);
             scene.weather = self.stage_json(stage).and_then(|s| kumite_game::weather::Weather::new(&s["weather"]));
         }
-        match arcade.unwrap_or_else(|| self.assets.stage(stage)) {
+        t_people = Some(Instant::now());
+        let loaded = arcade.unwrap_or_else(|| self.assets.stage(stage));
+        t_stage = Some(Instant::now());
+        match loaded {
             Ok(st) => {
                 let tex: Vec<_> = st
                     .textures
@@ -1964,6 +2010,7 @@ impl App {
                         }
                     })
                     .collect();
+                t_tex = Some(Instant::now());
                 let walls = |w: &kumite_assets::StageWalls| Arc::new(kumite_sim::Walls { origin: w.origin, cell: w.cell, size: w.size, rows: w.rows.clone() });
                 (scene.walls, scene.camera_walls) = (st.walls.as_ref().map(walls), st.camera_walls.as_ref().map(walls));
                 let conv = |m: &kumite_assets::Mesh| -> Vec<StaticVertex> {
@@ -2047,8 +2094,10 @@ impl App {
                 log_animation_census(&scene.moving, &scene.channels, scene.sky.len());
                 // (the converted vertices, kept alive for the batching inputs below: the
                 // inputs borrow them, and the batches copy them into GPU buffers)
+                t_sky = Some(Instant::now());
                 let convs: Vec<Vec<StaticVertex>> = st.meshes.iter().map(conv).collect();
                 scene.statics = st.meshes.iter().zip(&convs).map(|(m, v)| r.static_mesh(v, &m.indices, tex[m.texture].clone()).blended(m.blend)).collect();
+                t_statics = Some(Instant::now());
                 // (round 13: gated static batching. The batches replace the per-mesh draw
                 // for blend 0/4 statics in the main, floor-shadow and glow-depth passes;
                 // the glow colour pass and the strips still draw each mesh individually
@@ -2105,6 +2154,25 @@ impl App {
                                             scene.statics[si].set_batched(true);
                                         }
                                     }
+                                    // (round 30: the C0 order — batch members in plan order,
+                                    // mapped input -> static, then every other static in
+                                    // scene order, so the isolation render's per-mesh
+                                    // buckets draw in the batches' order; the renderer
+                                    // re-buckets by blend, so one global order serves
+                                    // every pass. A permutation: members are distinct
+                                    // inputs, the rest fills the gaps.)
+                                    let mut seen = vec![false; scene.statics.len()];
+                                    let mut order: Vec<usize> = Vec::with_capacity(scene.statics.len());
+                                    for &k in &bs.member_order {
+                                        if let Some(&si) = input_statics.get(k) {
+                                            if !seen[si] {
+                                                seen[si] = true;
+                                                order.push(si);
+                                            }
+                                        }
+                                    }
+                                    order.extend((0..scene.statics.len()).filter(|&i| !seen[i]));
+                                    scene.batch_order = order;
                                     scene.batched = Some(bs);
                                 }
                                 Err(e) => log::warn!("stage {stage}: static batching failed ({e:?}): drawing per-mesh"),
@@ -2117,34 +2185,55 @@ impl App {
                         Err(e) => log::warn!("kumite_batch: {e}; batching stays off"),
                     }
                 }
+                t_batches = Some(Instant::now());
                 // (round 14: the batching pixel A/B — kumite_batch_ab.txt renders one frame
                 // twice (per-mesh, then batched) and logs the pixel diff; it needs batching
-                // on, or there is nothing to compare. Round 18 ran it automatically
-                // whenever batching was on. Round 29 gates it: it costs an extra render
-                // (346-1071 ms in the round-28 log) at every stage load, so it runs only
-                // in a diagnostic session — the flag file beside the log or in the save
-                // dir, non-default toggles, profiling, or logging on — and the log says
-                // which. The picture path is identical either way.)
+                // on, or there is nothing to compare. Round 29 gated it to diagnostic
+                // sessions, but plain logging is one, so a logging session still paid
+                // 288-1065 ms on every load (round-29 log: all 23 loads, armed by
+                // write_probe). Round 30, `ab_gate`: an explicit ask (the flag file, a
+                // draw-affecting toggle, profiling on its own) always runs; plain
+                // logging or write_probe alone runs once per stage per build, recorded
+                // in a ledger beside the log after a verdict. The picture path is
+                // identical either way.)
                 #[cfg(not(target_arch = "wasm32"))]
                 let ab_file = config_file_path("kumite_batch_ab.txt");
                 #[cfg(target_arch = "wasm32")]
                 let ab_file: Option<std::path::PathBuf> = None;
-                let diagnostic = if let Some(path) = &ab_file {
-                    Some(format!("kumite_batch_ab.txt at {}", path.display()))
-                } else if !r.toggles().active_names().is_empty() {
-                    Some(format!("toggles {}", r.toggles().active_names().join(" ")))
-                } else if r.profiling() {
-                    Some("profiling on".to_string())
-                } else if filelog::is_enabled() {
-                    Some("logging on".to_string())
-                } else {
-                    None
-                };
-                scene.batch_ab = scene.batched.is_some() && diagnostic.is_some();
+                #[cfg(not(target_arch = "wasm32"))]
+                let ledger_path = config_dirs().first().map(|d| d.join("kumite_ab_ledger.txt"));
+                #[cfg(target_arch = "wasm32")]
+                let ledger_path: Option<std::path::PathBuf> = None;
+                let ledger_key = ab_gate::ledger_key(&ab_gate::build_id(), stage, self.roster.ttt.is_some(), hidden_asked, practice, scene.statics.len(), scene.sky.len());
+                let ledger_hit = ledger_path.as_ref().and_then(|p| std::fs::read_to_string(p).ok()).is_some_and(|text| ab_gate::ledger_contains(&text, &ledger_key));
+                let toggles = r.toggles();
+                let decision = ab_gate::decide(ab_gate::Inputs {
+                    explicit_file: ab_file.is_some(),
+                    draw_toggles: toggles.active_names().iter().any(|n| *n != "write_probe"),
+                    write_probe: toggles.write_probe,
+                    profiling: r.profiling(),
+                    logging: filelog::is_enabled(),
+                    ledger_hit,
+                });
+                scene.batch_ab = scene.batched.is_some() && decision != ab_gate::Decision::Skip;
+                if scene.batch_ab && decision == ab_gate::Decision::OncePerBuild {
+                    scene.batch_ab_record = ledger_path.clone().map(|p| (p, ledger_key.clone()));
+                }
                 if ab_file.is_some() && scene.batched.is_none() {
                     log::warn!("kumite_batch_ab.txt exists but batching is off; the pixel A/B needs batching on too");
                 } else if scene.batch_ab {
-                    log::info!("batch A/B armed ({})", diagnostic.as_deref().unwrap_or_default());
+                    let why = if let Some(path) = &ab_file {
+                        format!("kumite_batch_ab.txt at {}", path.display())
+                    } else if decision == ab_gate::Decision::OncePerBuild {
+                        format!("once per stage per build, ledger {ledger_key}")
+                    } else if !toggles.active_names().is_empty() {
+                        format!("toggles {}", toggles.active_names().join(" "))
+                    } else {
+                        "profiling on".to_string()
+                    };
+                    log::info!("batch A/B armed ({why})");
+                } else if scene.batched.is_some() && ledger_hit {
+                    log::info!("batch A/B skipped (already verified this build: {ledger_key}; kumite_batch_ab.txt beside the log forces it)");
                 } else if scene.batched.is_some() {
                     log::info!("batch A/B skipped (not a diagnostic session; kumite_batch_ab.txt beside the log forces it)");
                 }
@@ -2182,6 +2271,7 @@ impl App {
                 let hist = kumite_render::static_batch::key_histogram(st.meshes.iter().map(|m| (m.texture as u64) << 8 | u64::from(m.blend)));
                 log::info!("stage {stage}: {} meshes, {} material keys; top: {:?}", st.meshes.len(), hist.len(), &hist[..hist.len().min(8)]);
                 log::info!("stage {stage}: {}", st.name);
+                t_stats = Some(Instant::now());
             }
             Err(e) => {
                 log::warn!("stage: {e:#}; using a checker floor");
@@ -2191,6 +2281,25 @@ impl App {
         // (round 25: the strips list is built once here — the statics and sky are final,
         // so the frame reads it instead of rebuilding it from 5616 meshes.)
         scene.rebuild_strips();
+        {
+            let ms = |a: Option<Instant>, b: Option<Instant>| match (a, b) {
+                (Some(a), Some(b)) => b.duration_since(a).as_secs_f64() * 1e3,
+                _ => 0.0,
+            };
+            let now = Instant::now();
+            log::info!(
+                "stage-load split stage {stage}: people/prelude {:.1} ms, stage file {:.1}, textures {:.1}, sky/moving {:.1}, statics {:.1}, batches {:.1}, gate/stats {:.1}, strips {:.1}, total {:.1}",
+                ms(Some(t_load), t_people),
+                ms(t_people, t_stage),
+                ms(t_stage, t_tex),
+                ms(t_tex, t_sky),
+                ms(t_sky, t_statics),
+                ms(t_statics, t_batches),
+                ms(t_batches, t_stats),
+                ms(t_stats.or(t_stage), Some(now)),
+                ms(Some(t_load), Some(now)),
+            );
+        }
         scene
     }
 
@@ -6234,6 +6343,15 @@ impl App {
     /// One TAG BRAWL step: four pads (the keyboard's layouts and the gamepads by player), the match, the HUD,
     /// effects and sounds.
     fn step_tag(&mut self) {
+        // (round 30: Tag Brawl's step is 30.15 ms a frame, half its frame, with no
+        // split inside it — sub-mark input / game / hud+vfx / sound / rest. Their
+        // sum is the old "step" span for Tag frames. Profiling only.)
+        let tag_profiling = self.renderer.as_ref().is_some_and(|r| r.profiling());
+        if tag_profiling {
+            if let Some(r) = self.renderer.as_mut() {
+                r.mark_phase("step-tag-input");
+            }
+        }
         // a replay at its end stays there
         if self.replay_view.is_some() && self.tag.as_ref().is_some_and(|t| t.game.finished() && t.game.phase_frame >= TAG_SAVED_AFTER) {
             self.replay_ended();
@@ -6259,6 +6377,11 @@ impl App {
             return;
         }
         let pads = t.setup.pads(by_player);
+        if tag_profiling {
+            if let Some(r) = self.renderer.as_mut() {
+                r.mark_phase("step-tag-game");
+            }
+        }
         if let (Some(net), Some(room)) = (self.net.as_mut(), self.room.as_mut()) {
             netplay_ready(net, room);
         }
@@ -6281,6 +6404,11 @@ impl App {
             }
             None => t.game.step(pads),
         }
+        if tag_profiling {
+            if let Some(r) = self.renderer.as_mut() {
+                r.mark_phase("step-tag-hud-vfx");
+            }
+        }
         if let Some(n) = self.hash_every.filter(|&n| n > 0) {
             self.hash_steps += 1;
             if self.hash_steps.is_multiple_of(n) {
@@ -6291,6 +6419,11 @@ impl App {
         let g = &t.game;
         if let Some(v) = self.vfx.as_mut() {
             tag_vfx(v, g);
+        }
+        if tag_profiling {
+            if let Some(r) = self.renderer.as_mut() {
+                r.mark_phase("step-tag-sound");
+            }
         }
         if let Some(sound) = &self.sound {
             let banks: Vec<&str> = t.banks.iter().map(String::as_str).collect();
@@ -6309,6 +6442,11 @@ impl App {
                 for s in sounds {
                     audio.sound(&s);
                 }
+            }
+        }
+        if tag_profiling {
+            if let Some(r) = self.renderer.as_mut() {
+                r.mark_phase("step-tag-rest");
             }
         }
         self.steps += 1;
@@ -7325,6 +7463,15 @@ impl App {
             _ => (Camera::new(glam::Vec3::Z, glam::Vec3::ZERO, 0.8), Vec::new()),
         };
         r.mark_phase("draw-scene");
+        // (round 30: draw-scene was 14-29 ms on stages 0-arcade/3/10/13 and ~0 on
+        // half the stages, with no sub-marks — split every piece of it. The
+        // scene-* spans sum to the old draw-scene total. Sub-marks only while
+        // profiling, so a normal frame pays one boolean read; the watchdog phase
+        // stays "draw-scene" either way.)
+        let scene_profiling = r.profiling();
+        if scene_profiling {
+            r.mark_phase("scene-place");
+        }
         // Tekken Tag's 3D: square pixels on the PS2's 640 x 448 (0x38DA28: x and y both H x 1.25), shown 4:3 (fitted to
         // two EMBU shots in PCSX2)
         let mut cam = cam;
@@ -7342,6 +7489,9 @@ impl App {
             s.eye = cam.eye - s.arena;
             s.view_proj = cam.projection(r.aspect()) * cam.view() * glam::Mat4::from_translation(s.arena);
             s.place_people(r, s.arena, hud, people_cut);
+        }
+        if scene_profiling {
+            r.mark_phase("scene-lists");
         }
         let (sky, statics, models): (Vec<_>, Vec<_>, Vec<_>) = match (&self.scene, &self.fight) {
             (None, None) => (vec![], vec![], self.posers.shown.iter().filter_map(|p| self.poser_models.get(&p.record)).collect()),
@@ -7376,6 +7526,9 @@ impl App {
             },
             _ => (vec![], vec![], vec![]),
         };
+        if scene_profiling {
+            r.mark_phase("scene-strips");
+        }
         // (round 14: the batching pixel A/B — read the flags before `batched` borrows
         // the scene, so the done flag can be set after the frame below)
         let (ab_armed, ab_done) = self.scene.as_ref().map(|s| (s.batch_ab, s.batch_ab_done)).unwrap_or((false, false));
@@ -7391,10 +7544,17 @@ impl App {
             Some(s) => &s.strips,
             None => &[],
         };
+        if scene_profiling {
+            r.mark_phase("scene-people");
+        }
         // the arena's background characters wherever it is drawn
         let mut models = models;
+        let models_before_people = models.len();
         if let (Some(s), false) = (self.scene.as_ref(), statics.is_empty()) {
             models.extend(s.people.iter().filter(|p| p.walker.now().is_some() && !p.hidden.get()).filter_map(|p| p.body().map(|b| &b.2)));
+        }
+        if scene_profiling {
+            r.mark_phase("scene-flare");
         }
         // ... and its lens flare, dimmed by the fighters before the sun
         // (player +0x590 and +0x11A0: the world places of its skeleton's nodes 0 and 5, the root and the head, measured
@@ -7435,6 +7595,9 @@ impl App {
             let blockers: Vec<glam::Vec3> = blockers.iter().map(|b| *b - arena).collect();
             f.quads(proj * cam.view() * glam::Mat4::from_translation(arena), r.aspect(), cam.eye - arena, &blockers)
         });
+        if scene_profiling {
+            r.mark_phase("scene-negative");
+        }
         // Tekken Tag's ending: op 24's negative over the scene
         r.negative = self
             .ttt_ending
@@ -7442,8 +7605,14 @@ impl App {
             .and_then(|e| e.scene.as_ref())
             .filter(|s| !s.done)
             .and_then(|s| s.overlays().into_iter().find_map(|o| if let kumite_game::ending::Overlay::Negative(c) = o { Some(c.map(|v| v as f32 / 255.0)) } else { None }));
+        if scene_profiling {
+            r.mark_phase("scene-backdrop");
+        }
         // an arcade stage's sky, behind everything
         r.backdrop = self.scene.as_ref().filter(|_| !sky.is_empty()).map_or_else(Vec::new, |s| sky_backdrop(&cam, s));
+        if scene_profiling {
+            r.mark_phase("scene-grass");
+        }
         // Eddy's grass: its lattice over the floor's window
         if let (Some(l), Some(m)) = (cam.floor_levels, self.scene.as_ref().and_then(|s| s.objects.as_ref())) {
             cam.grass = m.grass(l.centre, l.cell, l.window).filter(|g| !g.2.is_empty()).map(|(first, size, corners)| {
@@ -7456,6 +7625,64 @@ impl App {
             });
         }
         r.mark_phase("draw-fx");
+        // (round 30: the draw-scene counts, once a second while profiling — what
+        // each sub-phase handled, by mode, so a 29 ms scene-place on stage 0
+        // arcade vs 2 ms in Tag Brawl can be read against the counts. After the
+        // draw-fx mark, so counting itself is not inside the scene total.)
+        if scene_profiling {
+            let mode = if self.tag.is_some() {
+                "tag"
+            } else if self.bowl.is_some() {
+                "bowl"
+            } else if self.ttt_ending.as_ref().is_some_and(|e| e.scene.is_some()) {
+                "ending"
+            } else if self.embu.is_some() {
+                "embu"
+            } else if matches!(self.screen, Some(Screen::Records(_))) {
+                "records"
+            } else if self.fight.as_ref().is_some_and(|f| f.cutscene.is_some()) {
+                "cutscene"
+            } else if self.fight.is_some() {
+                "fight"
+            } else if !self.posers.shown.is_empty() {
+                "select"
+            } else {
+                "other"
+            };
+            let counts = &mut self.scene_counts;
+            let now = Instant::now();
+            let flush = counts.frames > 0 && (counts.mode != mode || counts.since.is_some_and(|t| now.duration_since(t) >= Duration::from_secs(1)));
+            if flush {
+                let n = counts.frames.max(1) as f64;
+                log::info!(
+                    "draw-scene counts {} per frame over {} frames: sky {:.1}, statics {:.1}, models {:.1}, strips {:.1}, people {:.1}, flare quads {:.1}, backdrop {:.1}, grass corners {:.1}",
+                    counts.mode,
+                    counts.frames,
+                    counts.sky as f64 / n,
+                    counts.statics as f64 / n,
+                    counts.models as f64 / n,
+                    counts.strips as f64 / n,
+                    counts.people as f64 / n,
+                    counts.flare as f64 / n,
+                    counts.backdrop as f64 / n,
+                    counts.grass as f64 / n,
+                );
+                *counts = DrawSceneCounts::default();
+            }
+            if counts.frames == 0 {
+                counts.since = Some(now);
+                counts.mode = mode;
+            }
+            counts.frames += 1;
+            counts.sky += sky.len() as u64;
+            counts.statics += statics.len() as u64;
+            counts.models += models_before_people as u64;
+            counts.strips += strips.len() as u64;
+            counts.people += (models.len() - models_before_people) as u64;
+            counts.flare += flare.len() as u64;
+            counts.backdrop += r.backdrop.len() as u64;
+            counts.grass += cam.grass.map_or(0, |g| u64::from(g.rows) * u64::from(g.row));
+        }
         // effect sprites, as quads facing the camera
         let (mut p_alpha, mut p_add, mut soft_alpha, mut soft_add, mut sheets) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
         if let (Some(v), true) =
@@ -7580,12 +7807,19 @@ impl App {
         // profiler's frame holds three renders instead of one, acceptable for a debug
         // run; batching on is now what arms it, the file is only an extra trigger.)
         let mut ab_ran = false;
-        let mut ab_msg: Option<String> = None;
+        let mut ab_msg: Option<(String, bool)> = None;
         if ab_armed && !ab_done {
             // (one attempt: marked done below even when there is nothing to compare)
             ab_ran = true;
             if let Some(bs) = batched {
-                ab_msg = Some(kumite_render::watchdog::scope("batch-ab", || batch_ab_once(r, &cam, &sky, &statics, strips, bs, &models, particles.as_ref(), &lines)));
+                // (round 30: the statics in batch-plan order for the isolation
+                // chain's C0 render — only when this frame draws the whole scene's
+                // statics, so the permutation indexes the same list)
+                let ordered: Vec<&kumite_render::StaticMesh> = match self.scene.as_ref() {
+                    Some(s) if s.batch_order.len() == statics.len() && s.statics.len() == statics.len() => s.batch_order.iter().filter_map(|&i| statics.get(i).copied()).collect(),
+                    _ => statics.clone(),
+                };
+                ab_msg = Some(kumite_render::watchdog::scope("batch-ab", || batch_ab_once(r, &cam, &sky, &statics, &ordered, strips, bs, &models, particles.as_ref(), &lines)));
             }
         }
         let result = match self.egui.as_mut() {
@@ -7956,8 +8190,18 @@ impl App {
         if ab_ran {
             if let Some(s) = self.scene.as_mut() {
                 s.batch_ab_done = true;
+                // (round 30: a once-per-build A/B that reached a verdict records the
+                // stage in the ledger, so plain logging does not re-arm it next load)
+                if ab_msg.as_ref().is_some_and(|(_, recordable)| *recordable) {
+                    if let Some((path, key)) = s.batch_ab_record.take() {
+                        match ab_gate::ledger_record(&path, &key) {
+                            Ok(()) => log::info!("batch A/B ledger: recorded {key} in {}", path.display()),
+                            Err(e) => log::warn!("batch A/B ledger: cannot write {}: {e}", path.display()),
+                        }
+                    }
+                }
             }
-            if let Some(m) = ab_msg {
+            if let Some((m, _)) = ab_msg {
                 self.debug.say(m);
             }
         }
@@ -8289,12 +8533,13 @@ fn batch_ab_once(
     cam: &kumite_render::Camera,
     sky: &[&kumite_render::StaticMesh],
     statics: &[&kumite_render::StaticMesh],
+    ordered: &[&kumite_render::StaticMesh],
     strips: &[(usize, bool, usize)],
     batched: &kumite_render::batched_statics::BatchedStatics,
     models: &[&kumite_render::SkinnedModel],
     particles: Option<&kumite_render::Particles>,
     lines: &[kumite_render::LineVertex],
-) -> String {
+) -> (String, bool) {
     // (round 20: three captures — per-mesh twice, then batched. The control (the two per-mesh
     // renders) says whether the harness is deterministic; without it a 0 diff could be luck and
     // a non-zero diff a false alarm. One more offscreen render at stage load; the A/B renders
@@ -8308,36 +8553,151 @@ fn batch_ab_once(
     let a2 = r.capture();
     let calls_batched = r.render_offscreen_with(cam, sky, statics, strips, Some(batched), models, particles, lines).map(|s| s.draw_calls).unwrap_or(0);
     let b = r.capture();
-    match (a1, a2, b) {
-        (Ok(a1), Ok(a2), Ok(b)) if a1.width == b.width && a1.height == b.height && a2.width == b.width && a2.height == b.height => {
-            match kumite_render::diag::ab_report_with_calls(&a1.rgba, &a2.rgba, &b.rgba, a1.width, 0, calls_per_mesh, calls_batched) {
-                Ok(report) => {
-                    let m = report.summary();
-                    if report.verdict == kumite_render::diag::AbVerdict::Identical {
-                        log::info!("{m}");
-                    } else {
-                        log::warn!("{m}");
-                    }
-                    m
-                }
-                Err(e) => {
-                    let m = format!("batch A/B: diff failed: {e}");
-                    log::warn!("{m}");
-                    m
-                }
-            }
-        }
+    let (a1, a2, b) = match (a1, a2, b) {
+        (Ok(a1), Ok(a2), Ok(b)) if a1.width == b.width && a1.height == b.height && a2.width == b.width && a2.height == b.height => (a1, a2, b),
         (Ok(a1), Ok(a2), Ok(b)) => {
             let m = format!("batch A/B: size mismatch {}x{} vs {}x{} vs {}x{}", a1.width, a1.height, a2.width, a2.height, b.width, b.height);
             log::warn!("{m}");
-            m
+            return (m, false);
         }
         (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => {
             let m = format!("batch A/B: capture failed: {e:#}");
             log::warn!("{m}");
-            m
+            return (m, false);
+        }
+    };
+    let report = match kumite_render::diag::ab_report_with_calls(&a1.rgba, &a2.rgba, &b.rgba, a1.width, 0, calls_per_mesh, calls_batched) {
+        Ok(report) => report,
+        Err(e) => {
+            let m = format!("batch A/B: diff failed: {e}");
+            log::warn!("{m}");
+            return (m, false);
+        }
+    };
+    let mut m = report.summary();
+    // (round 30, Claude reply #13: when batching changes pixels, isolate why in the
+    // same load instead of spending a session per toggle. The chain renders without
+    // strips, so the strips pass is the residual suspect: A0 per-mesh in scene
+    // order, C0 per-mesh in batch-plan order (draw order), D0 batched with the cell
+    // cull off (the keep predicates + packing), E0 batched as-is (the cell cull).
+    // If the predicate step is nonzero, a pair with `no_shadow_cull` on both sides
+    // tests the floor-shadow predicate; if a residual survives that, a glow-off
+    // pair tests the glow passes. 4-8 extra renders, only on a real diff in a
+    // diagnostic session. Toggles are restored after every render, error or not.)
+    if report.verdict == kumite_render::diag::AbVerdict::BatchingChangesPixels && ordered.len() == statics.len() && !statics.is_empty() {
+        m.push_str(&ab_isolation(r, cam, sky, statics, ordered, batched, models, particles, lines, report.report.batched.differing));
+    }
+    if report.verdict == kumite_render::diag::AbVerdict::Identical {
+        log::info!("{m}");
+    } else {
+        log::warn!("{m}");
+    }
+    // (a verdict worth recording in the ledger: the harness proved deterministic
+    // and batching really engaged — Identical, or a real diff the isolation chain
+    // just explained or named. A flaky harness or a not-engaged batcher proves
+    // nothing, so the stage stays unverified and the A/B runs again next load.)
+    let recordable = matches!(report.verdict, kumite_render::diag::AbVerdict::Identical | kumite_render::diag::AbVerdict::BatchingChangesPixels);
+    (m, recordable)
+}
+
+/// One isolation render: set `toggles`, render offscreen without strips, capture,
+/// and restore the renderer's toggles on every path. `batched` None is per-mesh.
+#[allow(clippy::too_many_arguments)]
+fn ab_render(
+    r: &mut kumite_render::Renderer,
+    cam: &kumite_render::Camera,
+    sky: &[&kumite_render::StaticMesh],
+    statics: &[&kumite_render::StaticMesh],
+    batched: Option<&kumite_render::batched_statics::BatchedStatics>,
+    models: &[&kumite_render::SkinnedModel],
+    particles: Option<&kumite_render::Particles>,
+    lines: &[kumite_render::LineVertex],
+    toggles: kumite_render::diag::PassToggles,
+) -> Option<kumite_render::Image> {
+    let saved = r.toggles();
+    r.set_toggles(toggles);
+    let rendered = r.render_offscreen_with(cam, sky, statics, &[], batched, models, particles, lines);
+    let captured = rendered.ok().and_then(|_| r.capture().ok());
+    r.set_toggles(saved);
+    captured
+}
+
+/// The round-30 isolation chain (see `batch_ab_once`): returns the culprit summary
+/// to append to the A/B log line. `original` is the with-strips diff that armed it.
+#[allow(clippy::too_many_arguments)]
+fn ab_isolation(
+    r: &mut kumite_render::Renderer,
+    cam: &kumite_render::Camera,
+    sky: &[&kumite_render::StaticMesh],
+    statics: &[&kumite_render::StaticMesh],
+    ordered: &[&kumite_render::StaticMesh],
+    batched: &kumite_render::batched_statics::BatchedStatics,
+    models: &[&kumite_render::SkinnedModel],
+    particles: Option<&kumite_render::Particles>,
+    lines: &[kumite_render::LineVertex],
+    original: usize,
+) -> String {
+    use kumite_render::diag::PassToggles;
+    let base = r.toggles();
+    let shot = |r: &mut kumite_render::Renderer, statics: &[&kumite_render::StaticMesh], batched: Option<&kumite_render::batched_statics::BatchedStatics>, toggles: PassToggles| {
+        ab_render(r, cam, sky, statics, batched, models, particles, lines, toggles)
+    };
+    let (Some(a0), Some(c0), Some(d0), Some(e0)) =
+        (shot(r, statics, None, base), shot(r, ordered, None, base), shot(r, statics, Some(batched), PassToggles { no_cell_cull: true, ..base }), shot(r, statics, Some(batched), base))
+    else {
+        return "; isolation: a render failed, no culprit named".to_string();
+    };
+    let diff = |x: &kumite_render::Image, y: &kumite_render::Image| kumite_render::diag::diff_rgba(&x.rgba, &y.rgba, x.width, 0).map_or(usize::MAX, |d| d.differing);
+    let (order, predicate, cull, chain) = (diff(&a0, &c0), diff(&c0, &d0), diff(&d0, &e0), diff(&a0, &e0));
+    let mut culprits: Vec<&str> = Vec::new();
+    if order > 0 {
+        culprits.push("draw order");
+    }
+    if cull > 0 {
+        culprits.push("cell cull");
+    }
+    // (the predicate step: test the floor-shadow keep test first — a cell batch is
+    // kept outright where its meshes are dropped off-picture — then the glow)
+    let mut residual = predicate;
+    let mut shadow_note = String::new();
+    if predicate > 0 {
+        let pair = (shot(r, ordered, None, PassToggles { no_shadow_cull: true, ..base }), shot(r, statics, Some(batched), PassToggles { no_cell_cull: true, no_shadow_cull: true, ..base }));
+        if let (Some(p0), Some(dp)) = pair {
+            residual = diff(&p0, &dp);
+            shadow_note = format!(", after no_shadow_cull {residual}");
+            if residual < predicate {
+                culprits.push("floor-shadow predicate");
+            }
         }
     }
+    let mut glow_note = String::new();
+    if residual > 0 {
+        // (keep no_shadow_cull on both sides when it was tested, so the glow pair
+        // isolates glow from whatever the shadow pair already removed)
+        let shadow = predicate > 0;
+        let pair = (
+            shot(r, ordered, None, PassToggles { glow: true, no_shadow_cull: shadow, ..base }),
+            shot(r, statics, Some(batched), PassToggles { glow: true, no_cell_cull: true, no_shadow_cull: shadow, ..base }),
+        );
+        if let (Some(g0), Some(dg)) = pair {
+            let after = diff(&g0, &dg);
+            glow_note = format!(", after glow off {after}");
+            if after < residual {
+                culprits.push("glow");
+            }
+            residual = after;
+        }
+    }
+    if residual > 0 {
+        culprits.push("unexplained predicate/packing");
+    }
+    if chain == 0 && original > 0 {
+        culprits.push("strips (chain without strips is clean)");
+    }
+    if culprits.is_empty() {
+        culprits.push("none in chain");
+    }
+    format!("; isolation (no strips): order {order} px, predicate {predicate}{shadow_note}{glow_note}, cell cull {cull}, chain total {chain} vs original {original}; culprit: {}", culprits.join(" + "))
 }
 
 fn draw_target_marks(ctx: &egui::Context, cam: &Camera, size: [u32; 2], marks: &[(usize, glam::Vec3, bool)]) {
@@ -10875,6 +11235,7 @@ fn new_app(root: std::path::PathBuf, args: Vec<String>) -> Result<Option<App>> {
         suspended: false,
         game_data: false,
         log_menu_open: false,
+        scene_counts: DrawSceneCounts::default(),
         log_export_msg: None,
         data_message: None,
         assets,

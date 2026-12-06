@@ -3239,6 +3239,38 @@ pub struct Posers {
     failed: std::collections::HashSet<usize>,
     /// `step`'s phase timing window (round 29); `None` until the first step.
     timing: Option<StepTiming>,
+    /// The keep-apart shift worker (round 30, DeepSeek reply #6): the bars build
+    /// over ~100k room cells cost 0.55-1.27 s on the main thread per landing, so
+    /// `compute_shifts` runs here and the exact shift snaps in on drain. One more
+    /// idle worker thread beside `preload`'s. Wasm has no threads: the job runs
+    /// inside `poll_one`, one per frame, blocking like the old synchronous call.
+    shift_worker: crate::preload::Preloader<ShiftKey, (Vec<(usize, glam::Vec3)>, KeepApartStats)>,
+    /// Exact shifts by shown-set key, this visit only (dies with `Posers`).
+    shift_cache: std::collections::HashMap<ShiftKey, (Vec<(usize, glam::Vec3)>, KeepApartStats)>,
+    /// The key the worker is computing for the current shown set, if any.
+    shift_target: Option<ShiftKey>,
+    /// The key whose exact shifts are currently applied to `shown`.
+    shift_applied: Option<ShiftKey>,
+    /// When the pending shift job was requested (worker ms is request->drain,
+    /// queue wait included).
+    shift_requested_at: Option<web_time::Instant>,
+    /// Each slot's last shift, exact or approximate: while a job is pending the
+    /// slot stands at its last shift instead of jumping to zero, and the exact
+    /// shift snaps in when the job lands. Saved from `shown` at every step
+    /// start, before the retain/rebuild can drop or zero a poser.
+    last_shift: std::collections::HashMap<usize, glam::Vec3>,
+}
+
+/// What a keep-apart shift is a pure function of: the camera eye and, per shown
+/// poser, its slot, its place matrix and its room. The room is named by its
+/// `Arc` pointer — safe against ABA only because `loaded` retains every room
+/// `Arc` for the whole visit and the cache dies with `Posers`, so a pointer in a
+/// key can never be freed and reused by a different room while the key lives.
+/// Do not let the cache outlive `Posers`.
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct ShiftKey {
+    eye: [u32; 3],
+    entries: Vec<(usize, [u32; 16], usize)>,
 }
 
 /// What one `keep_apart` weighed, for `step`'s timing line.
@@ -3247,6 +3279,16 @@ struct KeepApartStats {
     pairs: usize,
     iterations: usize,
     room_cells: usize,
+}
+
+/// What one `update_shifts` did, for `step`'s timing window.
+#[derive(Clone, Copy, Default)]
+struct ShiftUpdate {
+    stats: KeepApartStats,
+    /// A new shown set was scheduled or served from cache this step.
+    triggered: bool,
+    hit: bool,
+    miss: bool,
 }
 
 /// `step`'s phase times over a window of about a second (round 29: which phase of the
@@ -3268,6 +3310,11 @@ struct StepTiming {
     iterations: u64,
     room_cells: u64,
     shown: usize,
+    /// Round 30 select-shift counters over the window.
+    shift_hits: u64,
+    shift_misses: u64,
+    shift_done: u64,
+    shift_worker_us: u64,
 }
 
 /// The per-character values `load_body` reads from the select JSON, owned so a background
@@ -3362,6 +3409,47 @@ fn should_request(record: usize, loaded: &std::collections::HashSet<usize>, fail
     !loaded.contains(&record) && !failed.contains(&record) && !pending
 }
 
+/// The keep-apart shifts for one shown set, as a pure function (round 30): each
+/// poser's slot, place matrix and room, and the camera eye. The same sort, bars
+/// and eight-jump accumulation the synchronous `keep_apart` ran — moved out so a
+/// worker thread can run it. Returns each slot's shift in camera-out order.
+/// No AABB disjoint-skip: separation along the sight line does not make the bars
+/// empty (shifting back up to `BARS_LEN * STEP` can bring a room into a nearer
+/// one); only perpendicular separation proves that, and the worker pays the
+/// full count anyway.
+fn compute_shifts(eye: glam::Vec3, inputs: Vec<(usize, glam::Mat4, Arc<Vec<glam::Vec3>>)>) -> (Vec<(usize, glam::Vec3)>, KeepApartStats) {
+    let sight = |at: glam::Mat4| (at.w_axis.truncate() - eye) * glam::Vec3::new(1.0, 0.0, 1.0);
+    let mut inputs = inputs;
+    inputs.sort_by(|a, b| sight(a.1).length().total_cmp(&sight(b.1).length()).then(a.0.cmp(&b.0)));
+    let mut stats = KeepApartStats::default();
+    let mut rooms: Vec<Vec<glam::Vec3>> = vec![];
+    let mut shifts = Vec::with_capacity(inputs.len());
+    for (slot, at, room) in &inputs {
+        let way = sight(*at).normalize_or_zero();
+        let base: Vec<glam::Vec3> = room.iter().map(|&c| at.transform_point3(c)).collect();
+        stats.room_cells += base.len();
+        stats.pairs += rooms.len();
+        let bars: Vec<Vec<i32>> = rooms.iter().map(|r| barred_units(r, &base, way, ROOM_REACH)).collect();
+        // (a step back from one may go into another: again until clear of all, a few times at most)
+        let mut shift_units = 0usize;
+        let mut shift = glam::Vec3::ZERO;
+        for _ in 0..8 {
+            stats.iterations += 1;
+            let need = bars.iter().map(|b| first_free_units(b, shift_units)).max().unwrap_or(0);
+            if need == 0 {
+                break;
+            }
+            shift_units += need;
+            // (accumulated jump by jump, as the old loop did: one final
+            // `way * (units * STEP)` rounds a ULP differently)
+            shift += way * (need as f32 * STEP);
+        }
+        shifts.push((*slot, shift));
+        rooms.push(base.iter().map(|&c| c + shift).collect());
+    }
+    (shifts, stats)
+}
+
 impl Posers {
     /// One frame of the select `s`: who stands where (a new one, or one just picked, from its first frame), then a frame
     /// on. (Round 28, DeepSeek reply #4, candidate (b): a miss never loads synchronously —
@@ -3374,8 +3462,18 @@ impl Posers {
         // window's line is logged only when a frame in it moved, so an idle select is silent)
         let mut timing = self.timing.take().unwrap_or_default();
         let us = |from: web_time::Instant, to: web_time::Instant| (to.duration_since(from).as_secs_f64() * 1e6) as u64;
+        // (round 30: each slot's shift as it stands, before the retain/rebuild
+        // below can drop a poser or push a fresh one at zero — the approximate
+        // shift a slot stands at while its exact one is computed off-thread)
+        for p in &self.shown {
+            self.last_shift.insert(p.slot, p.shift);
+        }
         let t0 = web_time::Instant::now();
         self.drain_preloads();
+        let drained = self.drain_shifts();
+        timing.iterations += drained.0 as u64;
+        timing.shift_done += drained.1;
+        timing.shift_worker_us += drained.2;
         let t1 = web_time::Instant::now();
         timing.drain_us += us(t0, t1);
 
@@ -3428,13 +3526,21 @@ impl Posers {
         self.preload_neighbours(assets, d, roster, s, &wanted);
         let t3 = web_time::Instant::now();
         timing.neighbours_us += us(t2, t3);
-        if moved {
-            let stats = self.keep_apart(d, s.mode);
+        // (round 30: keep-apart off the main thread. Checked every step, not only
+        // when `moved` — a mode change moves every place without moving the shown
+        // set, and a stale pending job must never apply to a changed set. The
+        // keep-apart timing below is now the schedule cost; the worker's time is
+        // in the select-shift line. Pairs/room cells are filled at schedule time,
+        // iterations when the job lands or from the cache on a hit.)
+        let update = self.update_shifts(d, s.mode);
+        if moved || update.triggered {
             timing.moved += 1;
-            timing.pairs += stats.pairs as u64;
-            timing.iterations += stats.iterations as u64;
-            timing.room_cells += stats.room_cells as u64;
+            timing.pairs += update.stats.pairs as u64;
+            timing.iterations += update.stats.iterations as u64;
+            timing.room_cells += update.stats.room_cells as u64;
         }
+        timing.shift_hits += u64::from(update.hit);
+        timing.shift_misses += u64::from(update.miss);
         let t4 = web_time::Instant::now();
         timing.keep_apart_us += us(t3, t4);
         timing.keep_apart_max_us = timing.keep_apart_max_us.max(us(t3, t4));
@@ -3454,6 +3560,17 @@ impl Posers {
         timing.shown = self.shown.len();
         let since = *timing.since.get_or_insert(t5);
         if since.elapsed() >= web_time::Duration::from_secs(1) {
+            if timing.shift_hits + timing.shift_misses + timing.shift_done > 0 {
+                log::info!(
+                    "select-shift over {} frames: {} cache hits, {} misses to the worker, {} landed, worker {:.1} ms avg (request to drain, queue wait included); {} pending",
+                    timing.frames,
+                    timing.shift_hits,
+                    timing.shift_misses,
+                    timing.shift_done,
+                    if timing.shift_done > 0 { timing.shift_worker_us as f64 / 1000.0 / timing.shift_done as f64 } else { 0.0 },
+                    usize::from(self.shift_target.is_some()),
+                );
+            }
             if timing.moved > 0 {
                 let frames = timing.frames.max(1) as f64;
                 let moved = timing.moved as f64;
@@ -3540,36 +3657,145 @@ impl Posers {
     /// 2001), so truncation could eat the eight jumps; this finds the true first free
     /// unit in one jump, so where the cap was being spent on truncation the poser now
     /// stands further back — clear of the others, not into them.)
+    #[cfg(test)]
     fn keep_apart(&mut self, d: &Data, mode: u32) -> KeepApartStats {
+        // (round 30: the synchronous form, kept for the tests — `step` goes
+        // through `update_shifts`. The shown order is sorted camera-out here,
+        // as before, so poses draw in the same order.)
         let eye = select_camera(d).0;
         let sight = |p: &Poser| (place(d, mode, p.slot, p.lift, p.height).w_axis.truncate() - eye) * glam::Vec3::new(1.0, 0.0, 1.0);
         self.shown.sort_by(|a, b| sight(a).length().total_cmp(&sight(b).length()).then(a.slot.cmp(&b.slot)));
-        let mut stats = KeepApartStats::default();
-        let mut rooms: Vec<Vec<glam::Vec3>> = vec![];
-        for p in &mut self.shown {
-            let (at, way) = (place(d, mode, p.slot, p.lift, p.height), sight(p).normalize_or_zero());
-            let base: Vec<glam::Vec3> = p.room.iter().map(|&c| at.transform_point3(c)).collect();
-            stats.room_cells += base.len();
-            stats.pairs += rooms.len();
-            let bars: Vec<Vec<i32>> = rooms.iter().map(|r| barred_units(r, &base, way, ROOM_REACH)).collect();
-            // (a step back from one may go into another: again until clear of all, a few times at most)
-            let mut shift_units = 0usize;
-            let mut shift = glam::Vec3::ZERO;
-            for _ in 0..8 {
-                stats.iterations += 1;
-                let need = bars.iter().map(|b| first_free_units(b, shift_units)).max().unwrap_or(0);
-                if need == 0 {
-                    break;
-                }
-                shift_units += need;
-                // (accumulated jump by jump, as the old loop did: one final
-                // `way * (units * STEP)` rounds a ULP differently)
-                shift += way * (need as f32 * STEP);
-            }
-            p.shift = shift;
-            rooms.push(base.iter().map(|&c| c + shift).collect());
-        }
+        let inputs: Vec<(usize, glam::Mat4, Arc<Vec<glam::Vec3>>)> = self.shown.iter().map(|p| (p.slot, place(d, mode, p.slot, p.lift, p.height), Arc::clone(&p.room))).collect();
+        let (shifts, stats) = compute_shifts(eye, inputs);
+        self.apply_shifts(&shifts);
         stats
+    }
+
+    /// Put exact shifts on the shown posers by slot, and remember them as each
+    /// slot's last shift.
+    fn apply_shifts(&mut self, shifts: &[(usize, glam::Vec3)]) {
+        for &(slot, shift) in shifts {
+            if let Some(p) = self.shown.iter_mut().find(|p| p.slot == slot) {
+                p.shift = shift;
+            }
+            self.last_shift.insert(slot, shift);
+        }
+    }
+
+    /// Stand each shown poser at its slot's last shift while the exact one is
+    /// pending: continuity instead of a jump to zero. A slot never seen stands
+    /// at zero, as a fresh poser does.
+    fn apply_last_shifts(&mut self) {
+        for p in &mut self.shown {
+            if let Some(&shift) = self.last_shift.get(&p.slot) {
+                p.shift = shift;
+            }
+        }
+    }
+
+    /// Round 30: keep the shown set's shifts exact without blocking the step.
+    /// A cache hit applies at once; a miss queues `compute_shifts` on the worker
+    /// and the slots stand at their last shifts until it lands (`drain_shifts`).
+    /// Called every step: an unchanged set is one key build and a comparison, a
+    /// changed set cancels any stale job first, so a result can never apply to a
+    /// set it was not computed for. The worker has one thread and a running job
+    /// cannot be cancelled, so a flick burst can stack a running stale job ahead
+    /// of the latest — worst case about twice the pending window, logged by the
+    /// select-shift line rather than hidden.
+    fn update_shifts(&mut self, d: &Data, mode: u32) -> ShiftUpdate {
+        if self.shown.is_empty() {
+            self.shift_target = None;
+            self.shift_applied = None;
+            self.shift_requested_at = None;
+            self.shift_worker.retain(|_| false);
+            return ShiftUpdate::default();
+        }
+        let eye = select_camera(d).0;
+        // (the shown order camera-out, as the synchronous path left it)
+        let sight = |p: &Poser| (place(d, mode, p.slot, p.lift, p.height).w_axis.truncate() - eye) * glam::Vec3::new(1.0, 0.0, 1.0);
+        self.shown.sort_by(|a, b| sight(a).length().total_cmp(&sight(b).length()).then(a.slot.cmp(&b.slot)));
+        let inputs: Vec<(usize, glam::Mat4, Arc<Vec<glam::Vec3>>)> = self.shown.iter().map(|p| (p.slot, place(d, mode, p.slot, p.lift, p.height), Arc::clone(&p.room))).collect();
+        let mut entries: Vec<(usize, [u32; 16], usize)> = inputs.iter().map(|(slot, at, room)| (*slot, at.to_cols_array().map(f32::to_bits), Arc::as_ptr(room) as usize)).collect();
+        entries.sort_by_key(|e| e.0);
+        let key = ShiftKey { eye: eye.to_array().map(f32::to_bits), entries };
+        let pairs = inputs.len() * inputs.len().saturating_sub(1) / 2;
+        let room_cells: usize = inputs.iter().map(|(_, _, room)| room.len()).sum();
+        if self.shift_applied.as_ref() == Some(&key) {
+            return ShiftUpdate::default();
+        }
+        if let Some((shifts, stats)) = self.shift_cache.get(&key).cloned() {
+            // (a hit clears any pending job: its result would be for another set)
+            self.shift_target = None;
+            self.shift_requested_at = None;
+            self.shift_worker.retain(|_| false);
+            self.apply_shifts(&shifts);
+            self.shift_applied = Some(key);
+            return ShiftUpdate { stats, triggered: true, hit: true, miss: false };
+        }
+        self.apply_last_shifts();
+        if self.shift_target.as_ref() == Some(&key) {
+            return ShiftUpdate::default();
+        }
+        self.shift_applied = None;
+        self.shift_worker.retain(|k| k == &key);
+        let stats = KeepApartStats { pairs, iterations: 0, room_cells };
+        if self.shift_worker.request(key.clone(), move || compute_shifts(eye, inputs)) {
+            self.shift_target = Some(key);
+            self.shift_requested_at = Some(web_time::Instant::now());
+        } else if !self.shift_worker.is_pending(&key) {
+            // (the worker never started or has gone: compute here rather than
+            // stand at approximate shifts forever)
+            let inputs: Vec<(usize, glam::Mat4, Arc<Vec<glam::Vec3>>)> = self.shown.iter().map(|p| (p.slot, place(d, mode, p.slot, p.lift, p.height), Arc::clone(&p.room))).collect();
+            let (shifts, stats) = compute_shifts(eye, inputs);
+            if self.shift_cache.len() >= 16 {
+                self.shift_cache.clear();
+            }
+            self.shift_cache.insert(key.clone(), (shifts.clone(), stats));
+            self.apply_shifts(&shifts);
+            self.shift_applied = Some(key);
+            return ShiftUpdate { stats, triggered: true, hit: false, miss: true };
+        } else {
+            self.shift_target = Some(key);
+        }
+        ShiftUpdate { stats, triggered: true, hit: false, miss: true }
+    }
+
+    /// Take finished shift jobs: cache every result, apply only the one the
+    /// current shown set is waiting for. Returns (iterations landed, jobs
+    /// landed, worker microseconds request->drain) for the timing window.
+    /// Wasm runs the job inside `poll_one`, so at most one per frame.
+    fn drain_shifts(&mut self) -> (usize, u64, u64) {
+        #[cfg(target_arch = "wasm32")]
+        let max_polls = 1usize;
+        #[cfg(not(target_arch = "wasm32"))]
+        let max_polls = usize::MAX;
+        let (mut iterations, mut done, mut worker_us) = (0usize, 0u64, 0u64);
+        for _ in 0..max_polls {
+            let Some((key, value)) = self.shift_worker.poll_one() else { break };
+            let Some((shifts, stats)) = value else {
+                log::warn!("select shift: the worker job panicked; standing at approximate shifts");
+                if self.shift_target.as_ref() == Some(&key) {
+                    self.shift_target = None;
+                    self.shift_requested_at = None;
+                }
+                continue;
+            };
+            iterations += stats.iterations;
+            done += 1;
+            if self.shift_target.as_ref() == Some(&key) {
+                if let Some(at) = self.shift_requested_at.take() {
+                    worker_us += (at.elapsed().as_secs_f64() * 1e6) as u64;
+                }
+                self.shift_target = None;
+                self.apply_shifts(&shifts);
+                self.shift_applied = Some(key.clone());
+            }
+            if self.shift_cache.len() >= 16 && !self.shift_cache.contains_key(&key) {
+                self.shift_cache.clear();
+            }
+            self.shift_cache.insert(key, (shifts, stats));
+        }
+        (iterations, done, worker_us)
     }
 
     /// The movesets index, read once and shared: the first `load` reads +
@@ -7596,6 +7822,79 @@ mod tests {
         let far = select_data(&[[-2000.0, 0.0, 0.0, 32768.0], [2000.0, 0.0, 0.0, 32768.0], [-2000.0, 0.0, 2000.0, 32768.0], [2000.0, 0.0, 2000.0, 32768.0]]);
         let shifts = assert_keep_apart_matches(&far, (0..4).map(|slot| synthetic_poser(slot, 0.0, room())).collect());
         assert!(shifts.iter().all(|s| *s == glam::Vec3::ZERO), "disjoint: {shifts:?}");
+    }
+
+    /// Round 30: `compute_shifts` (the worker's pure form) stands the same set
+    /// exactly where the synchronous `keep_apart` does, slot order and shift
+    /// bits alike, from the same pre-keep-apart shown set.
+    #[test]
+    fn compute_shifts_matches_keep_apart() {
+        let room = || grid_room(-3..3, 0..10, -1..1);
+        let d = select_data(&[[0.0, 0.0, 0.0, 32768.0], [260.0, 0.0, 0.0, 32768.0], [-260.0, 120.0, 0.0, 32768.0], [520.0, 0.0, 0.0, 32768.0]]);
+        let shown: Vec<Poser> = (0..4).map(|slot| synthetic_poser(slot, slot as f32 * 40.0, room())).collect();
+        let eye = select_camera(&d).0;
+        let inputs: Vec<(usize, glam::Mat4, Arc<Vec<glam::Vec3>>)> = shown.iter().map(|p| (p.slot, place(&d, 0, p.slot, p.lift, p.height), Arc::clone(&p.room))).collect();
+        let (shifts, stats) = compute_shifts(eye, inputs);
+        let mut posers = Posers { shown, ..Default::default() };
+        let sync_stats = posers.keep_apart(&d, 0);
+        assert_eq!(shifts.iter().map(|(slot, _)| *slot).collect::<Vec<_>>(), posers.shown.iter().map(|p| p.slot).collect::<Vec<_>>(), "slot order");
+        for ((slot, shift), poser) in shifts.iter().zip(&posers.shown) {
+            assert_eq!(shift.to_array().map(f32::to_bits), poser.shift.to_array().map(f32::to_bits), "slot {slot} shift bits");
+        }
+        assert_eq!((stats.pairs, stats.iterations, stats.room_cells), (sync_stats.pairs, sync_stats.iterations, sync_stats.room_cells));
+        assert!(shifts.iter().any(|(_, shift)| shift.length() > 0.1), "the set overlaps: {shifts:?}");
+    }
+
+    /// Round 30: no along-the-sight-line disjoint skip. A room a metre behind
+    /// another along `way` still bars the shift that would bring it into the
+    /// nearer one; only perpendicular separation leaves every unit free.
+    #[test]
+    fn barred_units_still_bars_along_the_way() {
+        let a = vec![glam::Vec3::ZERO];
+        let behind = vec![glam::Vec3::new(-1.0, 0.0, 0.0)];
+        let bars = barred_units(&a, &behind, glam::Vec3::X, ROOM_REACH);
+        assert!(bars[200] > 0, "shifting 1 m along way brings b into a: barred");
+        assert_eq!(bars[0], 0, "unshifted, a metre apart along way is clear");
+        let aside = vec![glam::Vec3::new(0.0, 1.0, 0.0)];
+        assert!(barred_units(&a, &aside, glam::Vec3::X, ROOM_REACH).iter().all(|&depth| depth == 0), "perpendicular separation bars nothing");
+    }
+
+    /// Round 30: a miss goes to the worker, the exact shift lands on drain, and
+    /// the same set again is a cache hit that restores it at once. An empty
+    /// shown set clears the target.
+    #[test]
+    fn update_shifts_worker_then_cache() {
+        let room = || grid_room(-3..3, 0..10, -1..1);
+        let d = select_data(&[[0.0, 0.0, 0.0, 32768.0], [260.0, 0.0, 0.0, 32768.0]]);
+        let shown = vec![synthetic_poser(0, 0.0, room()), synthetic_poser(1, 0.0, room())];
+        let mut posers = Posers { shown, ..Default::default() };
+        let update = posers.update_shifts(&d, 0);
+        assert!(update.triggered && update.miss && !update.hit);
+        assert_eq!((update.stats.pairs, update.stats.room_cells), (1, 240));
+        // the same set while pending does not re-request
+        assert!(!posers.update_shifts(&d, 0).triggered);
+        for _ in 0..5000 {
+            if posers.drain_shifts().1 > 0 {
+                break;
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert!(posers.shift_applied.is_some(), "the worker result landed");
+        let exact: Vec<glam::Vec3> = posers.shown.iter().map(|p| p.shift).collect();
+        assert!(exact.iter().any(|shift| shift.length() > 0.1), "the pair overlaps: {exact:?}");
+        // zero the shifts and forget the application: the cache restores them
+        for p in &mut posers.shown {
+            p.shift = glam::Vec3::ZERO;
+        }
+        posers.shift_applied = None;
+        let update = posers.update_shifts(&d, 0);
+        assert!(update.triggered && update.hit && !update.miss);
+        assert_eq!(posers.shown.iter().map(|p| p.shift).collect::<Vec<_>>(), exact);
+        // an empty shown set clears target and applied, and cancels pending
+        posers.shown.clear();
+        assert!(!posers.update_shifts(&d, 0).triggered);
+        assert!(posers.shift_target.is_none() && posers.shift_applied.is_none());
     }
 
     /// Round 29: on random rooms, slots and lifts the new shifts stay within one

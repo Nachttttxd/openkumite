@@ -3215,13 +3215,20 @@ impl Renderer {
                     // (round 27: cell batches are kept outright — this pass renders to the
                     // shadow picture, not the screen, so the screen-space FrameCull does
                     // not apply here; the picture cull still drops off-picture batches.)
-                    let c = bs.draw_with(&mut pass, |b| b == 0 || b == 4, |b| b.has_cells() || (!shadow_cull.off(b.bounds) && (tog.no_cull || !off_screen(b.bounds, Mat4::IDENTITY, view_proj))), None);
+                    // (round 30: `no_shadow_cull` keeps every batch, mirroring the per-mesh
+                    // loop below — the A/B isolation pair that tests this predicate)
+                    let c = bs.draw_with(
+                        &mut pass,
+                        |b| b == 0 || b == 4,
+                        |b| tog.no_shadow_cull || b.has_cells() || (!shadow_cull.off(b.bounds) && (tog.no_cull || !off_screen(b.bounds, Mat4::IDENTITY, view_proj))),
+                        None,
+                    );
                     stats.draw_calls += c.drawn;
                     calls.floor_shadow_batches += c.drawn;
                 }
                 // (a mesh wholly off the picture would only be multiplied by 1: #418, 5616 meshes on stage 0;
                 // and one the camera cannot see darkens nothing on screen — its `visible` bit)
-                for (_, m) in statics.iter().enumerate().filter(|(i, m)| (!m.batched || batched.is_none()) && !shadow_cull.off(m.bounds) && visible[*i]) {
+                for (_, m) in statics.iter().enumerate().filter(|(i, m)| (!m.batched || batched.is_none()) && (tog.no_shadow_cull || (!shadow_cull.off(m.bounds) && visible[*i]))) {
                     pass.set_vertex_buffer(0, m.vbuf.slice(..));
                     pass.set_index_buffer(m.ibuf.slice(..), wgpu::IndexFormat::Uint32);
                     pass.draw_indexed(0..m.count, 0, 0..1);

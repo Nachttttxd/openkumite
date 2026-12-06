@@ -151,6 +151,12 @@ pub struct PassToggles {
     /// they restore the pre-round-29 animate behaviour for the A/B.
     pub anim_per_mesh: bool,
     pub mips_each: bool,
+    /// Bisect toggle (round 30, Claude reply #13): the floor-shadow pass keeps every
+    /// static and every batch — no shadow-picture cull, no `visible` bit. The batched
+    /// keep test and the per-mesh one differ for floor-cell meshes (a cell batch is
+    /// kept outright, a cell mesh is dropped off-picture), so the A/B isolation chain
+    /// runs a pair with this on both sides to convict or clear that predicate.
+    pub no_shadow_cull: bool,
 }
 
 impl PassToggles {
@@ -172,6 +178,7 @@ impl PassToggles {
                 "no_strip_cell_cull" => t.no_strip_cell_cull = true,
                 "anim_per_mesh" => t.anim_per_mesh = true,
                 "mips_each" => t.mips_each = true,
+                "no_shadow_cull" => t.no_shadow_cull = true,
                 other => return Err(format!("unknown pass {other:?}")),
             }
         }
@@ -210,6 +217,7 @@ impl PassToggles {
             ("no_strip_cell_cull", self.no_strip_cell_cull),
             ("anim_per_mesh", self.anim_per_mesh),
             ("mips_each", self.mips_each),
+            ("no_shadow_cull", self.no_shadow_cull),
         ];
         all.iter().filter(|(_, on)| *on).map(|(name, _)| *name).collect()
     }
@@ -637,9 +645,9 @@ mod tests {
 
     #[test]
     fn the_animation_toggle_words_parse() {
-        let t = PassToggles::parse("anim_per_mesh, mips_each").unwrap_or_default();
-        assert!(t.anim_per_mesh && t.mips_each && !t.statics);
-        assert_eq!(t.active_names(), ["anim_per_mesh", "mips_each"]);
+        let t = PassToggles::parse("anim_per_mesh, mips_each no_shadow_cull").unwrap_or_default();
+        assert!(t.anim_per_mesh && t.mips_each && t.no_shadow_cull && !t.statics);
+        assert_eq!(t.active_names(), ["anim_per_mesh", "mips_each", "no_shadow_cull"]);
         assert!(PassToggles::default().active_names().is_empty());
     }
 }

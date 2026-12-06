@@ -82,6 +82,11 @@ pub struct BatchedStatics {
     pub batched: Vec<bool>,
     /// Input indices to draw individually, after the batches.
     pub loose: Vec<usize>,
+    /// Every batched input index in plan order (batch by batch, members as packed):
+    /// the order the batches draw their meshes in. Round 30's A/B isolation chain
+    /// renders per-mesh in this order (the C0 step) to separate draw order from the
+    /// cull predicates. Loose inputs are not in it; they draw after the batches.
+    pub member_order: Vec<usize>,
     pub stats: PlanStats,
     pub vertex_bytes: u64,
     pub hazards: Option<HazardReport>,
@@ -170,8 +175,12 @@ impl BatchedStatics {
         }
         loose.sort_unstable();
         loose.dedup();
+        // (from the real plan, not the GPU batches: a batch dropped above for a missing
+        // texture — which cannot happen — would still name its members here, and the
+        // isolation render would draw them per-mesh in plan order, which is the point)
+        let member_order: Vec<usize> = plan.batches.iter().flat_map(|b| b.members.iter().copied()).collect();
         log::info!("static batching: tile {:.1}, {} of {} batches hold floor cells", limits.cell_size, batches.iter().filter(|b| b.has_cells()).count(), batches.len());
-        Ok(Self { batches, batched, loose, stats, vertex_bytes, hazards })
+        Ok(Self { batches, batched, loose, member_order, stats, vertex_bytes, hazards })
     }
 
     /// Draw the visible batches of one blend bucket. Call right after that bucket's
