@@ -102,6 +102,16 @@ pub fn triangle_order(pos: &[Vec3], tris: &[[u32; 3]], centroids: Option<&[Vec3]
     out.extend(keys.iter().flat_map(|&(_, i)| tris[i as usize]));
 }
 
+/// Pad the sorted order to the mesh's GPU-buffer length with degenerate triangles, returning
+/// the index count before padding — the kept triangles, which is all a draw needs to submit
+/// (round 28, Manus sky-draw shrink: the culled tail used to be drawn as degenerate triangles
+/// every frame). The buffer contents are unchanged; only the draw count shrinks.
+pub fn pad_indices(indices: &mut Vec<u32>, count: u32) -> u32 {
+    let kept = indices.len() as u32;
+    indices.resize(count as usize, 0);
+    kept
+}
+
 /// The index range that differs from `last`, or `None` when `now` is bit-identical to `last`.
 /// Exact `u32` comparison, no epsilon. Updates `last` to `now` when the result is `Some`.
 /// (Round 27, DeepSeek reply #3: extends the exact write-skip from "no change" to "partial
@@ -149,6 +159,26 @@ mod tests {
     /// clip.w = -z, so the key of a point is its distance along -z; x, y, z pass through.
     fn depth_view() -> Mat4 {
         Mat4::from_cols(Vec4::new(1.0, 0.0, 0.0, 0.0), Vec4::new(0.0, 1.0, 0.0, 0.0), Vec4::new(0.0, 0.0, 1.0, -1.0), Vec4::ZERO)
+    }
+
+    #[test]
+    fn padded_index_count_tracks_kept_triangles() {
+        // (the same three points twice; the second triangle's winding is reversed, so with
+        // culling exactly one of the two is kept — the test passes for that reason, not
+        // because both happen to face the same way)
+        let pos = [Vec3::new(-0.5, -0.5, -1.0), Vec3::new(0.5, -0.5, -1.0), Vec3::new(0.0, 0.5, -1.0), Vec3::new(-0.5, -0.5, -1.0), Vec3::new(0.5, -0.5, -1.0), Vec3::new(0.0, 0.5, -1.0)];
+        let tris = [[0, 1, 2], [5, 4, 3]];
+        let (mut scratch, mut indices) = (SortScratch::default(), Vec::new());
+
+        triangle_order(&pos, &tris, None, depth_view(), true, &mut scratch, &mut indices);
+        assert_eq!(indices, [0, 1, 2], "the front-facing triangle is kept, the reversed one culled");
+        assert_eq!(pad_indices(&mut indices, 6), 3);
+        assert_eq!(indices.len(), 6);
+        assert_eq!(&indices[3..], &[0, 0, 0]);
+
+        triangle_order(&pos, &tris, None, depth_view(), false, &mut scratch, &mut indices);
+        assert_eq!(pad_indices(&mut indices, 6), 6);
+        assert_eq!(indices.len(), 6);
     }
     fn test_view() -> Mat4 {
         depth_view() * Mat4::from_rotation_y(0.4) * Mat4::from_translation(Vec3::new(0.3, -0.2, -2.0))

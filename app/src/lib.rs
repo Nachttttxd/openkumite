@@ -846,6 +846,10 @@ struct App {
     lag: Duration,
     /// Frames stepped, for the once-a-second status log.
     steps: u64,
+    /// Catch-up statistics of the fixed-step loop (round 28, Claude reply #11 §4): only
+    /// the step loop itself is timed, recorded and logged once a second while profiling.
+    step_stats: kumite_render::diag::StepStats,
+    step_stats_log: Option<Instant>,
     /// Scripted menu keys by frame (`--keys "30:start,60:b1"`), and the frame to quit at (`--quit-after`).
     key_script: Vec<(u64, usize, Option<Key>)>,
     quit_after: Option<u64>,
@@ -6774,10 +6778,15 @@ impl App {
         // ... its final stage (0x800B6C10 set): no backdrop, a black fill over the far floor ([`force_final_floor_z`])
         let force_final = force_last.flatten().is_some_and(|st| st.index == st.data.final_index());
         let Some(r) = self.renderer.as_mut() else { return };
-        // (the profiler's "draw" phase: the app-side draw work before the
-        // renderer's "prep" — the fighters' poses, the floor shades, the
-        // camera — no-op unless profiling)
-        r.mark_phase("draw");
+        // (round 28: the app-side draw work before the renderer's "prep", split so the
+        // next log names it — draw-poses: swaps, faces, Force models, `animate` (the
+        // moving meshes' spin/move writes), Bowl/ending props, select-gpu; draw-camera:
+        // the camera match (poses' bone uploads, floor shades, stage view, scenery cut);
+        // draw-scene: the sky/statics/models lists, people, flare, backdrop, grass;
+        // draw-fx: effect sprites and particles; draw-overlay: the A/B renders once,
+        // then the egui HUD build up to the render call, whose own marks take over.
+        // The old single "draw" span is the sum of these. No-op unless profiling.)
+        r.mark_phase("draw-poses");
         // (paused: the step itself)
         let k = if held { 1.0 } else { self.lag.as_secs_f32() / STEP.as_secs_f32() };
         r.set_motion(self.logic_steps, k);
@@ -6893,8 +6902,9 @@ impl App {
                     self.poser_models.entry(p.record).or_insert_with(|| skinned_character(r, &p.character, p.record, false));
                 }
             });
-            r.mark_phase("draw");
+            r.mark_phase("draw-poses");
         }
+        r.mark_phase("draw-camera");
         // (the depth nearer than which the arena's people are hidden, in a fight)
         let mut people_cut = None;
         // (the lens flare's blockers, from the poses this draw already computed: its root and head, before the
@@ -7178,6 +7188,7 @@ impl App {
             }
             _ => (Camera::new(glam::Vec3::Z, glam::Vec3::ZERO, 0.8), Vec::new()),
         };
+        r.mark_phase("draw-scene");
         // Tekken Tag's 3D: square pixels on the PS2's 640 x 448 (0x38DA28: x and y both H x 1.25), shown 4:3 (fitted to
         // two EMBU shots in PCSX2)
         let mut cam = cam;
@@ -7308,6 +7319,7 @@ impl App {
                 kumite_render::Grass { first, cell: l.cell, row, rows: corners.len() as u32 / row, size, moves }
             });
         }
+        r.mark_phase("draw-fx");
         // effect sprites, as quads facing the camera
         let (mut p_alpha, mut p_add, mut soft_alpha, mut soft_add, mut sheets) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
         if let (Some(v), true) =
@@ -7423,6 +7435,7 @@ impl App {
         let in_pause = self.fight.as_ref().is_some_and(|f| f.pause.is_some()) || self.tag.as_ref().is_some_and(|t| t.pause.is_some());
         #[cfg(target_os = "android")]
         let (mut top, mut panel, mut chosen_size) = (None, None, None);
+        r.mark_phase("draw-overlay");
         // (round 14: the batching pixel A/B — when the stage asked for it and it has not
         // run yet, render this frame twice (per-mesh, then batched) and log the pixel
         // diff, before the normal frame below. Round 18: one attempt per stage, whatever
@@ -9444,12 +9457,32 @@ impl App {
                 #[cfg(target_os = "android")]
                 let steps = if self.net.is_none() && self.gamepads.as_ref().is_some_and(|g| g.touch.edit.is_some()) { 0 } else { steps };
                 self.last = now;
+                // (round 28: time only the step loop — the profiler's `step` span runs to
+                // the next mark, so it overstates the per-step cost the catch-up loop
+                // amplifies. Recorded and logged only while profiling, with the frame
+                // profile; `animate` runs in `draw`, once a frame, not inside a step.)
+                let profiling = self.renderer.as_ref().is_some_and(|r| r.profiling());
+                let step_start = Instant::now();
                 for _ in 0..steps {
                     if self.debug.rewinding {
                         self.rewind();
                     } else {
                         self.step();
                     }
+                }
+                if profiling {
+                    let us = u64::try_from(step_start.elapsed().as_micros()).unwrap_or(u64::MAX);
+                    self.step_stats.record(steps, 10, us);
+                    if self.step_stats_log.is_none_or(|t| t.elapsed() >= Duration::from_secs(1)) {
+                        self.step_stats_log = Some(Instant::now());
+                        if let Some(summary) = self.step_stats.summary(STEP.as_secs_f64() * 1000.0) {
+                            log::info!("{summary}");
+                        }
+                        self.step_stats.reset();
+                    }
+                } else {
+                    self.step_stats.reset();
+                    self.step_stats_log = None;
                 }
                 self.draw();
             }
@@ -10742,6 +10775,8 @@ fn new_app(root: std::path::PathBuf, args: Vec<String>) -> Result<Option<App>> {
         last: Instant::now(),
         lag: Duration::ZERO,
         steps: 0,
+        step_stats: Default::default(),
+        step_stats_log: None,
         records,
         key_script: arg("--keys").map(|k| parse_keys(&k)).transpose()?.unwrap_or_default(),
         quit_after: arg("--quit-after").and_then(|v| v.parse().ok()),

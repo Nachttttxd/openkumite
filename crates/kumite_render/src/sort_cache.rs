@@ -52,6 +52,13 @@ impl SortSkipMeter {
     pub fn last_key(&self) -> Option<SortKey> {
         self.last
     }
+
+    /// Forget the last inputs, so the next call sorts and writes (round 28: used when a
+    /// recorded sky upload was never submitted, so what the shadow says the GPU holds may
+    /// be wrong).
+    pub fn forget(&mut self) {
+        self.last = None;
+    }
 }
 
 #[cfg(test)]
@@ -81,5 +88,15 @@ mod tests {
         let key = SortKey::new(Mat4::IDENTITY, Mat4::IDENTITY, 0, true);
         meter.observe(key);
         assert_eq!(meter.last_key(), Some(key));
+    }
+
+    #[test]
+    fn forget_makes_the_next_call_sort_again() {
+        let mut meter = SortSkipMeter::default();
+        let key = SortKey::new(Mat4::IDENTITY, Mat4::IDENTITY, 0, true);
+        meter.observe(key);
+        meter.forget();
+        assert_eq!(meter.last_key(), None);
+        assert!(!meter.observe(key), "the same inputs after a forget are a miss, not a hit");
     }
 }

@@ -537,6 +537,10 @@ pub struct StaticMesh {
     /// it (round 26): logged once a second with the sort-skip line.
     order_same: std::cell::Cell<u64>,
     order_changed: std::cell::Cell<u64>,
+    /// Number of non-padding indices in the latest sorted order (round 28, Manus sky-draw
+    /// shrink). Unsorted meshes and meshes not yet sorted draw their original full count;
+    /// a sorted mesh draws only its kept triangles, not the degenerate culled tail.
+    kept: std::cell::Cell<u32>,
     /// Drawn by a [`batched_statics::BatchedStatics`] batch instead of the per-mesh loop (round 13):
     /// set at stage load for batchable meshes, when batching is enabled. The mesh's own buffers
     /// stay — the floor-shadow and glow passes still draw it individually.
@@ -961,6 +965,21 @@ pub struct Renderer {
     /// triangle order, and the radix sort's temporary pairs.
     sort_scratch: crate::sort_order::SortScratch,
     sort_indices: Vec<u32>,
+    /// This frame's sky index-range writes, gathered for one upload (round 28, Claude
+    /// reply #11): `sort_mesh` queues changed ranges here instead of a `write_buffer` each,
+    /// and `record_sky_uploads` sends them as one write into `sky_staging` plus GPU copies.
+    sky_uploads: sky_upload::SkyUploads<wgpu::Buffer>,
+    /// The persistent staging buffer the gathered sky ranges are written into (grown as
+    /// needed, never shrunk). `None` until the first consolidated frame.
+    sky_staging: Option<wgpu::Buffer>,
+    /// The last frame recorded sky copies into an encoder that was never submitted (an
+    /// early return after encoder creation): the next frame's sort must not trust the
+    /// meshes' shadows (see `render_with_target`).
+    sky_unsubmitted: bool,
+    /// The write-cost probe (round 28): made on first use, only with the `write_probe`
+    /// toggle and profiling on. Native only — wasm keeps the per-mesh writes.
+    #[cfg(not(target_arch = "wasm32"))]
+    probe: Option<write_probe::WriteProbe>,
     /// When the sort-skip hit rate was last logged (round 24; native only — wasm has no
     /// wall clock here, so the meter still accumulates there but nothing logs it).
     #[cfg(not(target_arch = "wasm32"))]
@@ -1516,6 +1535,11 @@ impl Renderer {
             blobs: Vec::new(),
             sort_scratch: Default::default(),
             sort_indices: Vec::new(),
+            sky_uploads: Default::default(),
+            sky_staging: None,
+            sky_unsubmitted: false,
+            #[cfg(not(target_arch = "wasm32"))]
+            probe: None,
             #[cfg(not(target_arch = "wasm32"))]
             sort_skip_log: None,
             visible: Vec::new(),
@@ -1569,6 +1593,12 @@ impl Renderer {
     /// Passes to skip for a device bisect run ([`diag::PassToggles`]): default skips nothing.
     pub fn set_toggles(&mut self, toggles: diag::PassToggles) {
         self.toggles = toggles;
+    }
+
+    /// Whether the frame profiler is on (round 28: the app's step statistics record and
+    /// log only while it is, alongside the frame profile).
+    pub fn profiling(&self) -> bool {
+        self.profiler.is_some()
     }
 
     /// Merge a stage's batchable statics into per-material, per-tile batches (round 13, from
@@ -2025,6 +2055,7 @@ impl Renderer {
             last_indices: Default::default(),
             order_same: Default::default(),
             order_changed: Default::default(),
+            kept: std::cell::Cell::new(indices.len() as u32),
             batched: false,
         }
     }
@@ -2054,6 +2085,7 @@ impl Renderer {
             last_indices: Default::default(),
             order_same: Default::default(),
             order_changed: Default::default(),
+            kept: std::cell::Cell::new(indices.len() as u32),
             batched: false,
         }
     }
@@ -2100,22 +2132,87 @@ impl Renderer {
         m.spin.as_ref().map(|s| &s.group).unwrap_or(&self.spin_identity_group)
     }
 
+    /// One `write_buffer` + GPU copies per frame for the sky index ranges (round 28, Claude
+    /// reply #11). The web build keeps the per-mesh writes.
+    const SKY_CONSOLIDATE: bool = !cfg!(target_arch = "wasm32");
+
+    /// Pending sky bytes past this (many frames that never reached an encoder) go out as ordinary writes.
+    const SKY_BLOB_CAP: usize = 8 << 20;
+
+    /// Called once per frame right after the command encoder is created, before any pass:
+    /// the frame's gathered sky ranges go into the staging buffer with one `write_buffer`,
+    /// then one GPU copy per changed mesh. Sets `sky_unsubmitted` until the submit, so an
+    /// early return that drops the encoder is caught by the next frame.
+    // (an associated function taking the fields, not `&mut self`: the caller holds a
+    // borrow of `self.pipes` across the encoder's creation, and the fields are disjoint)
+    fn record_sky_uploads(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        uploads: &mut sky_upload::SkyUploads<wgpu::Buffer>,
+        staging_slot: &mut Option<wgpu::Buffer>,
+        unsubmitted: &mut bool,
+        enc: &mut wgpu::CommandEncoder,
+    ) {
+        if uploads.is_empty() {
+            return;
+        }
+        let need = uploads.bytes() as u64;
+        let have = staging_slot.as_ref().map_or(0, wgpu::Buffer::size);
+        if have < need {
+            let size = sky_upload::staging_capacity(need, have);
+            *staging_slot = Some(device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("sky index staging"),
+                size,
+                usage: wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }));
+        }
+        let Some(staging) = staging_slot.as_ref() else { return };
+        queue.write_buffer(staging, 0, uploads.blob());
+        for c in uploads.copies() {
+            enc.copy_buffer_to_buffer(staging, c.src, &c.dst, c.dst_offset, c.len);
+        }
+        uploads.clear();
+        *unsubmitted = true;
+    }
+
+    /// Push pending sky bytes through ordinary writes, oldest first.
+    fn drain_sky_direct(&mut self) {
+        for c in self.sky_uploads.copies() {
+            let (a, b) = (c.src as usize, (c.src + c.len) as usize);
+            self.queue.write_buffer(&c.dst, c.dst_offset, &self.sky_uploads.blob()[a..b]);
+        }
+        self.sky_uploads.clear();
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn probe_writes(&mut self, slot: usize) {
+        if self.profiler.is_none() || !self.toggles.write_probe {
+            return;
+        }
+        let probe = self.probe.get_or_insert_with(|| write_probe::WriteProbe::new(&self.device));
+        if let Some(r) = probe.run(slot, &self.queue) {
+            let when = if slot == 0 { "before-sort" } else { "after-present" };
+            log::info!("write-probe {when}: 8 x 4 KB min/median/max {}/{}/{} us, 1 x 32 KB {} us", r.min_us, r.median_us, r.max_us, r.big_us);
+        }
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn probe_writes(&mut self, _slot: usize) {}
+
     /// A sorted mesh's triangles far to near under `view_proj` (stable: ties keep their order).
-    /// The index buffer is rewritten only when the order changed.
+    /// Only the changed index range is written, and all of a frame's ranges go out as one
+    /// upload (round 28). The draw submits only the kept triangles (Manus sky-draw shrink).
     fn sort_mesh(&mut self, m: &StaticMesh, view_proj: Mat4, cull: bool) {
         /// Per-triangle vertex sums give the depth key with one dot product when no facing test is needed.
         /// Not bit-equal to the per-vertex keys (reassociated sums): set to `false` for the exact old keys.
         const CENTROID_DEPTH: bool = true;
+
         let Some((pos, tris)) = &m.sorted else { return };
-        // (round 26, Manus Job 3: the sort-skip — when this call's inputs repeat the previous
-        // call's exactly, the previous sort's index order is still valid, so return without
-        // re-sorting or rewriting the index buffer. The meter still observes the key, so a
-        // skipped sort counts as `same`. This is a Bowl/static-camera win only: during active
-        // fighting the camera moves every frame and the skip never fires.)
-        // (round 24: the sort-skip meter — record whether this call's inputs repeat the
-        // previous call's exactly. The key is the view-projection matrix, the mesh's spin
-        // matrix (identity when it never moves), the generation `move_mesh` bumps on a vertex
-        // rewrite, and the cull flag.)
+        // (round 28: the key/skip check gets its own phase, so the old prep-sort-write span
+        // splits into key + diff + write + sky-upload in the next log)
+        diag::mark(&mut self.profiler, "prep-sort-key");
+        // the sort-skip: when this call's inputs repeat the previous call's exactly, the previous order is still right
         let key = crate::sort_cache::SortKey::new(view_proj, m.spin.as_ref().map_or(Mat4::IDENTITY, |s| s.matrix), m.generation, cull);
         let same = {
             let mut meter = m.sort_meter.borrow_mut();
@@ -2127,12 +2224,8 @@ impl Renderer {
             return;
         }
         // (a turning part's positions as made, turned by its frame's matrix here: the same transform the
-        // shader applies to its vertices, so the order is the turned mesh's — one matrix multiply, not one
-        // per vertex)
+        // shader applies to its vertices, so the order is the turned mesh's)
         let view = m.spin.as_ref().map_or(view_proj, |s| view_proj * s.matrix);
-        // (round 27, DeepSeek reply #3: the prep-sort split — the sort and the write get
-        // their own profiler phases, so the next log shows which one stage 3's 93 ms is.
-        // The marks sequence, never nest, and are inert when profiling is off.)
         diag::mark(&mut self.profiler, "prep-sort-sort");
         let use_sums = CENTROID_DEPTH && !cull;
         let mut cache = m.centroids.borrow_mut();
@@ -2142,21 +2235,26 @@ impl Renderer {
         let sums = cache.as_ref().filter(|_| use_sums).map(|(_, v)| v.as_slice());
         crate::sort_order::triangle_order(pos, tris, sums, view, cull, &mut self.sort_scratch, &mut self.sort_indices);
         let indices = &mut self.sort_indices;
-        // (culled ones: degenerate triangles in their places)
-        indices.resize(m.count as usize, 0);
+        // (culled ones: degenerate triangles in their places; the draw stops at the kept count)
+        m.kept.set(crate::sort_order::pad_indices(indices, m.count));
+        diag::mark(&mut self.profiler, "prep-sort-diff");
+        let changed = crate::sort_order::changed_range(&mut m.last_indices.borrow_mut(), indices.as_slice());
         diag::mark(&mut self.profiler, "prep-sort-write");
-        // (round 27: write only the changed index range — the exact write-skip extended
-        // from "no change" to "partial change". Same final buffer bytes, same stable order.)
-        match crate::sort_order::changed_range(&mut m.last_indices.borrow_mut(), indices.as_slice()) {
-            Some(range) => {
-                m.order_changed.set(m.order_changed.get() + 1);
-                let offset = (range.start * 4) as u64;
-                let bytes = bytemuck::cast_slice(&indices[range]);
-                self.queue.write_buffer(&m.ibuf, offset, bytes);
+        let Some(range) = changed else {
+            m.order_same.set(m.order_same.get() + 1);
+            return;
+        };
+        m.order_changed.set(m.order_changed.get() + 1);
+        let offset = (range.start * 4) as u64;
+        let part = &indices[range];
+        if Self::SKY_CONSOLIDATE && !self.toggles.sky_per_mesh {
+            // queued; `record_sky_uploads` sends the frame's ranges as one write plus GPU copies
+            self.sky_uploads.push(m.ibuf.clone(), offset, part);
+            if self.sky_uploads.bytes() > Self::SKY_BLOB_CAP {
+                self.drain_sky_direct();
             }
-            None => {
-                m.order_same.set(m.order_same.get() + 1);
-            }
+        } else {
+            self.queue.write_buffer(&m.ibuf, offset, bytemuck::cast_slice(part));
         }
     }
 
@@ -2266,6 +2364,19 @@ impl Renderer {
         // (round 23: prep is the slow phase on device — 45.7 ms of a 98.9 ms frame on the
         // 10 fps arcade fight — so it is split here: the sort, the strips list, and the
         // visible cull each get their own span, and the next log names the culprit.)
+        if std::mem::take(&mut self.sky_unsubmitted) {
+            // (round 28: the last frame recorded sky copies into an encoder that was never
+            // submitted — an early return after encoder creation, e.g. `overlay_view()?` —
+            // so what each sky mesh's shadow says the GPU holds may be wrong: make every
+            // mesh sort and write in full this frame. A frame that returns before the
+            // encoder exists needs none of this: the pending copies simply carry over.)
+            for m in sky {
+                m.last_indices.borrow_mut().clear();
+                m.sort_meter.borrow_mut().forget();
+            }
+        }
+        diag::mark(&mut self.profiler, "probe");
+        self.probe_writes(0);
         diag::mark(&mut self.profiler, "prep-sort");
         // the drum's panels in the order the game's ordering table draws them: far first
         for m in sky {
@@ -2542,6 +2653,10 @@ impl Renderer {
             })
         };
         let mut enc = self.device.create_command_encoder(&Default::default());
+        // (round 28: the frame's gathered sky ranges, recorded before any pass reads an
+        // index buffer — one write into the staging buffer, then the GPU copies)
+        diag::mark(&mut self.profiler, "sky-upload");
+        Self::record_sky_uploads(&self.device, &self.queue, &mut self.sky_uploads, &mut self.sky_staging, &mut self.sky_unsubmitted, &mut enc);
         // the stage's fill (sRGB) in the frame's linear colour, else the default
         let fill = cam.background.map_or(self.clear, |c| {
             let lin = |v: u8| {
@@ -2634,9 +2749,10 @@ impl Renderer {
                 }
                 pass.set_vertex_buffer(0, m.vbuf.slice(..));
                 pass.set_index_buffer(m.ibuf.slice(..), wgpu::IndexFormat::Uint32);
-                pass.draw_indexed(0..m.count, 0, 0..1);
+                let kept = m.kept.get();
+                pass.draw_indexed(0..kept, 0, 0..1);
                 stats.draw_calls += 1;
-                stats.triangles += m.count / 3;
+                stats.triangles += kept / 3;
             }
             // the drum goes after the floor without depth (the game's OT 1010 vs 1021), or first on the stage
             // stages.json names; a model with depth after the floor, against its depth
@@ -2663,7 +2779,7 @@ impl Renderer {
                             // (round 20: the layout split — the static pipeline's layout is the
                             // two-group one now, so no group-2 binding is passed. Round 27: the
                             // batches are culled by the frame's cell cull, unless `no_cull`.)
-                            let c = bs.draw(&mut pass, blend, (!tog.no_cull).then_some(&frame_cull), None, |t| t.group(smooth));
+                            let c = bs.draw(&mut pass, blend, (!(tog.no_cull || tog.no_cell_cull)).then_some(&frame_cull), None, |t| t.group(smooth));
                             stats.draw_calls += c.drawn;
                             calls.main_batches += c.drawn;
                         }
@@ -2691,10 +2807,11 @@ impl Renderer {
                         }
                         pass.set_vertex_buffer(0, m.vbuf.slice(..));
                         pass.set_index_buffer(m.ibuf.slice(..), wgpu::IndexFormat::Uint32);
-                        pass.draw_indexed(0..m.count, 0, 0..1);
+                        let draw_count = if is_statics { m.count } else { m.kept.get() };
+                        pass.draw_indexed(0..draw_count, 0, 0..1);
                         stats.draw_calls += 1;
                         calls.main_meshes += 1;
-                        stats.triangles += m.count / 3;
+                        stats.triangles += draw_count / 3;
                     }
                 }
             }
@@ -2737,7 +2854,7 @@ impl Renderer {
                     w.grass_pad = grass_lattice.map_or(0.0, |l| l + m.bounds[1].y.max(0.0));
                     if strip_cell_culled(m, &w, cam.floor, view_proj) {
                         strip_cull_probe.0 += 1;
-                        if STRIP_CELL_CULL {
+                        if STRIP_CELL_CULL && !tog.no_strip_cell_cull {
                             continue;
                         }
                     }
@@ -2759,10 +2876,11 @@ impl Renderer {
                 }
                 pass.set_vertex_buffer(0, m.vbuf.slice(..));
                 pass.set_index_buffer(m.ibuf.slice(..), wgpu::IndexFormat::Uint32);
-                pass.draw_indexed(0..m.count, 0, 0..1);
+                let draw_count = if is_sky { m.kept.get() } else { m.count };
+                pass.draw_indexed(0..draw_count, 0, 0..1);
                 stats.draw_calls += 1;
                 calls.strips += 1;
-                stats.triangles += m.count / 3;
+                stats.triangles += draw_count / 3;
             }
             // (round 26, DeepSeek reply #2: the probe line — logged at info level, because the
             // Android tee logger's max level is Info (`app/src/filelog.rs:81`) and a debug line
@@ -2992,7 +3110,7 @@ impl Renderer {
                 if let Some(bs) = batched {
                     // (round 27: the glow depth pass uses `vs_static` with the same view_proj
                     // as the main pass, so the frame's cell cull applies here too.)
-                    calls.glow += bs.draw_with(&mut pass, |b| b == 0 || b == 4, |b| tog.no_cull || !b.off(&frame_cull), Some(&|t: &Texture| t.group(smooth))).drawn;
+                    calls.glow += bs.draw_with(&mut pass, |b| b == 0 || b == 4, |b| tog.no_cull || tog.no_cell_cull || !b.off(&frame_cull), Some(&|t: &Texture| t.group(smooth))).drawn;
                 }
                 for (_, m) in statics.iter().enumerate().filter(|(i, m)| (!m.batched || batched.is_none()) && matches!(m.blend, 0 | 4) && visible[*i]) {
                     pass.set_bind_group(1, m.texture.group(smooth), &[]);
@@ -3043,7 +3161,8 @@ impl Renderer {
                     }
                     pass.set_vertex_buffer(0, m.vbuf.slice(..));
                     pass.set_index_buffer(m.ibuf.slice(..), wgpu::IndexFormat::Uint32);
-                    pass.draw_indexed(0..m.count, 0, 0..1);
+                    let draw_count = if base == 3 { m.kept.get() } else { m.count };
+                    pass.draw_indexed(0..draw_count, 0, 0..1);
                     calls.glow += 1;
                 }
                 // (the particles' added kinds, in the glow's pipelines)
@@ -3121,10 +3240,16 @@ impl Renderer {
         self.capture_next = false;
         diag::mark(&mut self.profiler, "submit");
         self.queue.submit([enc.finish()]);
+        self.sky_unsubmitted = false;
         // (shown before the readback: a failed capture does not drop the frame)
         if let Some(f) = frame {
             self.queue.present(f);
         }
+        // (round 28: the probe's second slot — after the submit+present block, before
+        // end_frame; present is conditional, so this is the first point that is always
+        // past both)
+        diag::mark(&mut self.profiler, "probe");
+        self.probe_writes(1);
         // (a device bisect run: the per-phase timings, every 60 frames by default; the
         // per-pass call breakdown alongside it, so a frame's call count is explained)
         self.last_calls = calls;
@@ -3275,11 +3400,14 @@ pub mod cell_cull;
 pub mod diag;
 pub mod draw_state;
 pub mod pass_ops;
+pub mod sky_upload;
 pub mod sort_cache;
 pub mod sort_order;
 pub mod static_batch;
 pub mod vertex_stats;
 pub mod watchdog;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod write_probe;
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod test_gpu;

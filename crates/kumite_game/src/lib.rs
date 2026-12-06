@@ -951,10 +951,18 @@ impl Game {
     /// receive. (The cache key is the model record alone: `Actor::load` depends on
     /// nothing else — costume, side and moveset variant are all fixed by the record.)
     pub fn load_with(assets: &Assets, models: [usize; 2], preloaded: [Option<Actor>; 2]) -> Result<Self> {
+        // (round 28: split the unexplained ~1.5 s load-fighters — the drain fix left zero
+        // re-parses, so the time is in the shared reads / GameData / camera+roster+rounds /
+        // Fight+face-data / copier-mimic work below, none of it logged. One info line per
+        // load, `web_time` because std::time::Instant panics on wasm; the marks are a few
+        // clock reads, inert when nobody reads the log.)
+        let load_start = web_time::Instant::now();
         let gd = assets.root.join("gamedata");
         let rules: serde_json::Value = kumite_sim::data::load(&gd.join("rules.json"))?;
         let index: MovesetIndex = kumite_sim::data::load(&gd.join("movesets/index.json"))?;
+        let shared_elapsed = load_start.elapsed();
         let data = Arc::new(GameData::load(&gd)?);
+        let gamedata_elapsed = load_start.elapsed() - shared_elapsed;
         let mut movesets = Vec::new();
         let mut bodies = Vec::new();
         for (i, record) in models.iter().enumerate() {
@@ -968,6 +976,8 @@ impl Game {
             movesets.push(moveset);
             bodies.push(body);
         }
+        let bodies_elapsed = load_start.elapsed() - shared_elapsed - gamedata_elapsed;
+        let cached = [preloaded[0].is_some(), preloaded[1].is_some()];
         let [b0, b1]: [Arc<Body>; 2] = bodies.try_into().map_err(|_| anyhow::anyhow!("two fighters"))?;
         let camera = gd.join("camera.json");
         let camera_data = Arc::new(if kumite_fs::exists(&camera) { CameraData::load(&camera)? } else { CameraData::provisional()? });
@@ -976,6 +986,8 @@ impl Game {
         let characters = [character(models[0]), character(models[1])];
         let rounds = gd.join("rounds.json");
         let rounds = if kumite_fs::exists(&rounds) { Some(bout::RoundRules::load(&rounds)?) } else { None };
+        let setup_elapsed = load_start.elapsed() - shared_elapsed - gamedata_elapsed - bodies_elapsed;
+        let face_data = Arc::new(face::FaceData::load(&assets.root.join("gamedata")));
         let mut game = Self {
             fight: Fight::new(data.clone(), movesets[0].clone(), movesets[1].clone()),
             bodies: [b0, b1],
@@ -1021,7 +1033,7 @@ impl Game {
             ko_collapse: true,
             guard_damage: false,
             tag_carry: [None; 2],
-            face_data: Arc::new(face::FaceData::load(&assets.root.join("gamedata"))),
+            face_data,
             face_rand: 1,
             copiers: [None, None],
             mimics: [None, None],
@@ -1033,6 +1045,7 @@ impl Game {
             posing_partner: None,
             costume_of: roster["selections"]["entries"].as_array().into_iter().flatten().filter_map(|e| Some((e["model_record"].as_u64()? as usize, e["costume"].as_i64()?))).collect(),
         };
+        let fight_elapsed = load_start.elapsed() - shared_elapsed - gamedata_elapsed - bodies_elapsed - setup_elapsed;
         for (f, c) in game.fight.fighters.iter_mut().zip(characters) {
             f.character = c;
         }
@@ -1047,6 +1060,11 @@ impl Game {
             }
         }
         game.step_camera();
+        let rest_elapsed = load_start.elapsed() - shared_elapsed - gamedata_elapsed - bodies_elapsed - setup_elapsed - fight_elapsed;
+        log::info!(
+            "load_with models {models:?} cached {cached:?}: shared {shared_elapsed:?}, gamedata {gamedata_elapsed:?}, bodies {bodies_elapsed:?}, camera/roster/rounds {setup_elapsed:?}, fight+face {fight_elapsed:?}, copier/mimic/camera {rest_elapsed:?}, total {:?}",
+            load_start.elapsed()
+        );
         Ok(game)
     }
 

@@ -133,6 +133,17 @@ pub struct PassToggles {
     /// `visible` bit bought vs what the passes cost (round 13, from Claude's code reply #3).
     /// Default off; `no_cull` in the skip list turns it on.
     pub no_cull: bool,
+    /// Behaviour toggles (round 28, Claude reply #11): write each sky index range with its own
+    /// `write_buffer`, as before the consolidation — the A/B that proves the per-call cost.
+    pub sky_per_mesh: bool,
+    /// Log how long a bare `write_buffer` takes before the sort and after present (needs profiling on).
+    pub write_probe: bool,
+    /// Bisect toggles (round 28, the stage-0 A/B 22-pixel diff): keep every main-pass and
+    /// glow-depth batch (the CPU cell cull off, batching itself still on — `no_cull` also
+    /// forces every static visible, which changes the per-mesh render too), and draw every
+    /// static strip (the strip cell cull off).
+    pub no_cell_cull: bool,
+    pub no_strip_cell_cull: bool,
 }
 
 impl PassToggles {
@@ -148,6 +159,10 @@ impl PassToggles {
                 "fighters" => t.fighters = true,
                 "shadow_picture" => t.shadow_picture = true,
                 "no_cull" => t.no_cull = true,
+                "sky_per_mesh" => t.sky_per_mesh = true,
+                "write_probe" => t.write_probe = true,
+                "no_cell_cull" => t.no_cell_cull = true,
+                "no_strip_cell_cull" => t.no_strip_cell_cull = true,
                 other => return Err(format!("unknown pass {other:?}")),
             }
         }
@@ -383,6 +398,51 @@ pub fn current_thread_cpu() -> Option<u32> {
     None
 }
 
+/// Catch-up statistics of the fixed-step loop (round 28, Claude reply #11 §4: the loop
+/// amplifies every non-step millisecond by 1/(1 - c/s), where c is the per-step cost and s
+/// the step budget — the round-27 Tag Brawl regression was c rising, not the write stall).
+/// Time only the sim steps themselves, not the work around them: the profiler's `step` span
+/// runs to the next mark, so it is an upper bound on c, not c.
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+pub struct StepStats {
+    pub frames: u32,
+    pub steps: u32,
+    pub capped: u32,
+    pub step_us: u64,
+}
+
+impl StepStats {
+    pub fn record(&mut self, steps: u32, cap: u32, step_us: u64) {
+        self.frames += 1;
+        self.steps += steps;
+        if steps >= cap {
+            self.capped += 1;
+        }
+        self.step_us += step_us;
+    }
+
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    /// Cost per step, how much of the step budget it uses, and what an extra ms of non-step frame time costs.
+    pub fn summary(&self, step_ms: f64) -> Option<String> {
+        if self.frames == 0 || self.steps == 0 || step_ms <= 0.0 {
+            return None;
+        }
+        let per_step = self.step_us as f64 / 1000.0 / f64::from(self.steps);
+        let util = per_step / step_ms;
+        let amp = if util < 1.0 { format!("{:.2}", 1.0 / (1.0 - util)) } else { "unbounded (spiral)".to_owned() };
+        Some(format!(
+            "steps: {:.2} per frame, {per_step:.2} ms per step ({:.0}% of the {step_ms:.2} ms budget), {} of {} frames at the cap; each extra ms of non-step frame time costs {amp} ms",
+            f64::from(self.steps) / f64::from(self.frames),
+            util * 100.0,
+            self.capped,
+            self.frames
+        ))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -408,6 +468,24 @@ mod tests {
         assert_eq!(PassToggles::parse("statics, GLOW").map(|t| (t.statics, t.glow, t.strips)), Ok((true, true, false)));
         assert!(PassToggles::parse("statics,bogus").is_err());
         assert_eq!(PassToggles::parse(""), Ok(PassToggles::default()));
+    }
+
+    #[test]
+    fn step_stats_report_cost_utilisation_and_amplification() {
+        let mut s = StepStats::default();
+        s.record(4, 10, 40_000);
+        let text = s.summary(16.0).unwrap_or_default();
+        assert!(text.contains("10.00 ms per step") && text.contains("62%") && text.contains("2.67"), "{text}");
+        s.record(10, 10, 200_000); // 14 steps, 240 ms: 17.14 ms per step, over the budget
+        assert!(s.summary(16.0).unwrap_or_default().contains("unbounded"));
+        assert_eq!(s.capped, 1);
+        assert!(StepStats::default().summary(16.0).is_none());
+    }
+
+    #[test]
+    fn the_new_toggle_words_parse() {
+        let t = PassToggles::parse("sky_per_mesh, write_probe no_cell_cull no_strip_cell_cull").unwrap_or_default();
+        assert!(t.sky_per_mesh && t.write_probe && t.no_cell_cull && t.no_strip_cell_cull && !t.statics && !t.no_cull);
     }
 
     #[test]

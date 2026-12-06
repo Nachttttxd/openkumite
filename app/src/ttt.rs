@@ -3233,6 +3233,10 @@ pub struct Posers {
     /// — select-gpu is ~0 ms, so only Phase 1 is preloaded). Keyed by model record; a
     /// finished body is moved into `loaded` by `step`.
     preload: crate::preload::Preloader<usize, anyhow::Result<Body>>,
+    /// Records whose preload failed or panicked this visit (round 28, DeepSeek reply #4):
+    /// not re-requested until the next visit (`Posers` is reset per visit), so a broken
+    /// record cannot spin a request every frame.
+    failed: std::collections::HashSet<usize>,
 }
 
 /// The per-character values `load_body` reads from the select JSON, owned so a background
@@ -3322,49 +3326,66 @@ const ROOM_GROW_CAP: i32 = 32;
 /// per-frame fallback dilates by this after skinning every frame.
 const ROOM_SLACK_CELLS: i32 = (0.25 / ROOM_CELL) as i32 + 1;
 
+/// Whether `request_body` should enqueue a preload for `record` (round 28).
+fn should_request(record: usize, loaded: &std::collections::HashSet<usize>, failed: &std::collections::HashSet<usize>, pending: bool) -> bool {
+    !loaded.contains(&record) && !failed.contains(&record) && !pending
+}
+
 impl Posers {
     /// One frame of the select `s`: who stands where (a new one, or one just picked, from its first frame), then a frame
-    /// on.
+    /// on. (Round 28, DeepSeek reply #4, candidate (b): a miss never loads synchronously —
+    /// the slot's old poser stays on screen while the wanted record loads on the worker,
+    /// so selecting the second character no longer hitches the frame to 1-3 fps. The first
+    /// character of a visit is blank until its body drains instead of hitching; `loaded`
+    /// stays per-visit, no cross-visit retention without a memory cap.)
     pub fn step(&mut self, assets: &kumite_assets::Assets, d: &Data, roster: &Roster, s: &Select) {
-        // (Round 23: take the finished preloads first — a body the worker parsed while the user
-        // was still on the select joins `loaded`, so moving to it does not stall the frame.)
-        while let Some((record, body)) = self.preload.poll_one() {
-            match body {
-                Some(Ok(body)) => {
-                    if !self.loaded.iter().any(|l| l.0 == record) {
-                        self.loaded.push(body);
-                    }
-                }
-                Some(Err(e)) => log::warn!("select model {record}: the preload failed: {e:#}"),
-                None => log::warn!("select model {record}: the preload panicked"),
-            }
-        }
+        self.drain_preloads();
+
         let progress = &if s.online.is_some() { Progress::online() } else { progress() };
         let wanted = if d.raw["select"]["models"].is_object() && !quick_select(d, progress) { s.posers(d, roster, progress) } else { vec![] };
+
+        let loaded_records: std::collections::HashSet<usize> = self.loaded.iter().map(|b| b.0).collect();
+
+        // Keep a slot's old poser while its wanted record is still loading. If the wanted
+        // record is already loaded, drop the old poser and rebuild it below from `loaded`.
+        // If the slot is no longer wanted at all, drop it. (A failed record never loads,
+        // so its slot keeps the old poser for the visit — better than a hitch or a blank;
+        // the drain already logged the failure.)
         let before = self.shown.len();
-        self.shown.retain(|m| wanted.iter().any(|w| w.0 == m.slot && w.1 == m.record));
+        self.shown.retain(|m| wanted.iter().any(|&(slot, record, _)| slot == m.slot && (record == m.record || !loaded_records.contains(&record))));
         let mut moved = self.shown.len() != before;
-        for (slot, record, picked) in wanted {
-            match self.shown.iter_mut().find(|m| m.slot == slot) {
-                Some(m) if m.picked != picked => (m.picked, m.frame) = (picked, 0),
-                Some(_) => {}
-                None => {
-                    let id = roster.characters.iter().find(|c| c.costumes.contains(&record)).map_or(0, |c| c.id);
-                    match self.load(assets, d, record, id) {
-                        Ok((_, character, clips, lift, height, size, room, fingers, hidden)) => {
-                            let hands = Default::default();
-                            self.shown.push(Poser { slot, record, picked, character, clips, lift, height, size, room, fingers, hidden, hands, shift: glam::Vec3::ZERO, frame: 0 });
-                            moved = true;
-                        }
-                        Err(e) => log::warn!("select model {record}: {e:#}"),
+
+        let moveset = self.moveset_index(assets);
+
+        for &(slot, record, picked) in &wanted {
+            let existing = self.shown.iter().position(|m| m.slot == slot);
+            if let Some(idx) = existing {
+                if self.shown[idx].record == record {
+                    if self.shown[idx].picked != picked {
+                        self.shown[idx].picked = picked;
+                        self.shown[idx].frame = 0;
                     }
+                    continue;
+                }
+                // Different record for this slot: the old poser is only still here if the
+                // new record is not loaded yet (retain above). Keep it and request.
+                if !loaded_records.contains(&record) {
+                    self.request_body(assets, d, roster, moveset.as_deref(), record);
+                    continue;
                 }
             }
+
+            if let Some((_, character, clips, lift, height, size, room, fingers, hidden)) = self.loaded.iter().find(|b| b.0 == record).cloned() {
+                let hands = Default::default();
+                self.shown.push(Poser { slot, record, picked, character, clips, lift, height, size, room, fingers, hidden, hands, shift: glam::Vec3::ZERO, frame: 0 });
+                moved = true;
+            } else {
+                // Miss: request async, never load synchronously.
+                self.request_body(assets, d, roster, moveset.as_deref(), record);
+            }
         }
-        // (Round 23: preload the neighbours of each side's cursor — the characters the next
-        // move can reach — so the next move finds them already parsed. The first visit to a
-        // character still loads synchronously; the win is every move after the first.)
-        self.preload_neighbours(assets, d, roster, s);
+
+        self.preload_neighbours(assets, d, roster, s, &wanted);
         if moved {
             self.keep_apart(d, s.mode);
         }
@@ -3378,6 +3399,49 @@ impl Posers {
                 m.hands.step(poses, Default::default(), now);
             }
         }
+    }
+
+    /// Take the finished preloads into `loaded` (round 28): native drains every finished
+    /// job (`poll_one` is non-blocking); wasm runs the job inside `poll_one`, so at most
+    /// one per frame — a burst of queued jobs must not all parse inside one step. A
+    /// failure lands in `failed`, so it is not re-requested this visit.
+    fn drain_preloads(&mut self) {
+        #[cfg(target_arch = "wasm32")]
+        let max_polls = 1usize;
+        #[cfg(not(target_arch = "wasm32"))]
+        let max_polls = usize::MAX;
+
+        for _ in 0..max_polls {
+            let Some((record, body)) = self.preload.poll_one() else { break };
+            match body {
+                Some(Ok(body)) => {
+                    if !self.loaded.iter().any(|b| b.0 == record) {
+                        self.loaded.push(body);
+                    }
+                }
+                Some(Err(e)) => {
+                    log::warn!("select model {record}: the preload failed: {e:#}");
+                    self.failed.insert(record);
+                }
+                None => {
+                    log::warn!("select model {record}: the preload panicked");
+                    self.failed.insert(record);
+                }
+            }
+        }
+    }
+
+    /// Ask the background loader for `record`'s body (round 28): the miss path. Only
+    /// queues — the parse runs on the worker (native) or in a later drain (wasm).
+    fn request_body(&mut self, assets: &kumite_assets::Assets, d: &Data, roster: &Roster, moveset: Option<&kumite_sim::data::MovesetIndex>, record: usize) {
+        let loaded: std::collections::HashSet<usize> = self.loaded.iter().map(|b| b.0).collect();
+        if !should_request(record, &loaded, &self.failed, self.preload.is_pending(&record)) {
+            return;
+        }
+        let id = roster.characters.iter().find(|c| c.costumes.contains(&record)).map_or(0, |c| c.id);
+        let inputs = select_load(&d.raw["select"], moveset, record, id);
+        let owned_assets = assets.clone();
+        self.preload.request(record, move || load_body(&owned_assets, inputs, record, id));
     }
 
     /// OpenKumite's: the PS2 stands each one at its slot's place whatever its size, so two big ones (or a pick's
@@ -3413,7 +3477,10 @@ impl Posers {
 
     /// Model `record` (character `id`) with its select clips (`select.models.motions[id]`), lift and room, loaded once.
     /// (Round 23: the body moved to `load_body`, so a background Preloader job can load it with
-    /// owned inputs; this keeps the `loaded` cache and the once-per-visit moveset index.)
+    /// owned inputs; this keeps the `loaded` cache and the once-per-visit moveset index.
+    /// Round 28: `step` no longer calls this — a miss requests async — but the tests load
+    /// bodies through it, so it stays, test-only.)
+    #[cfg(test)]
     fn load(&mut self, assets: &kumite_assets::Assets, d: &Data, record: usize, id: usize) -> anyhow::Result<Body> {
         if let Some(l) = self.loaded.iter().find(|l| l.0 == record) {
             return Ok(l.clone());
@@ -3427,15 +3494,18 @@ impl Posers {
     /// Ask the background loader for the characters each side's cursor can reach next (round 23).
     /// A side's cursor is a slot in `d.slots` (the grid; `Slot.next` is Up/Down/Left/Right), and a
     /// hovered character is shown as its first costume — the same mapping `posers` uses — so the
-    /// preload is for the record the next move would want. Skipped: records already loaded or
-    /// pending, RANDOM/None slots, and sides that are done (their picks are fixed).
+    /// preload is for the record the next move would want. Skipped: records already loaded,
+    /// failed or pending, RANDOM/None slots, and sides that are done (their picks are fixed).
     /// (Round 24, from Claude's reply #7: the Preloader now cancels. The wanted records are
     /// collected first and every pending job that is not one of them is dropped — a flick
     /// through characters used to queue a stale neighbour job per move, and the character the
-    /// user lands on waited behind them all.)
-    fn preload_neighbours(&mut self, assets: &kumite_assets::Assets, d: &Data, roster: &Roster, s: &Select) {
+    /// user lands on waited behind them all. Round 28: the step's own wanted records join
+    /// the keep set, so a neighbour sweep can never cancel the body the select is waiting
+    /// for; wanted requests are issued first, so FIFO gives them priority over neighbours.)
+    fn preload_neighbours(&mut self, assets: &kumite_assets::Assets, d: &Data, roster: &Roster, s: &Select, wanted: &[(usize, usize, bool)]) {
         let moveset = self.moveset_index(assets);
-        let mut wanted: Vec<(usize, usize)> = Vec::new();
+        let mut keep: Vec<usize> = wanted.iter().map(|&(_, record, _)| record).collect();
+        let mut neighbours: Vec<(usize, usize)> = Vec::new();
         for side in s.sides.iter().filter(|side| side.player.is_some() && !side.done) {
             let Some(cursor) = d.slots.get(side.cursor) else { continue };
             for &next in cursor.next.iter().flatten() {
@@ -3444,14 +3514,17 @@ impl Posers {
                 let Some(id) = roster.index_of(c) else { continue };
                 // (the hovered character: the first costume, as `posers` maps a hover)
                 let Some(record) = roster.by_id(c).and_then(|ch| ch.costumes.first().copied()) else { continue };
-                if !wanted.iter().any(|w| w.0 == record) {
-                    wanted.push((record, id));
+                if !keep.contains(&record) {
+                    keep.push(record);
+                }
+                if !neighbours.iter().any(|w| w.0 == record) {
+                    neighbours.push((record, id));
                 }
             }
         }
-        self.preload.retain(|k| wanted.iter().any(|w| w.0 == *k));
-        for (record, id) in wanted {
-            if self.loaded.iter().any(|l| l.0 == record) || self.preload.is_pending(&record) {
+        self.preload.retain(|k| keep.iter().any(|r| r == k));
+        for (record, id) in neighbours {
+            if self.loaded.iter().any(|l| l.0 == record) || self.failed.contains(&record) || self.preload.is_pending(&record) {
                 continue;
             }
             let inputs = select_load(&d.raw["select"], moveset.as_deref(), record, id);
@@ -7302,5 +7375,68 @@ mod tests {
         assert!(got.copier, "the copier");
         assert_eq!(got.names, serde_json::json!(["stand9.glb", "pick9.glb", 0.0]));
         assert!(got.entry.is_none(), "no moveset: no entry");
+    }
+
+    /// (Round 28, DeepSeek reply #4: the miss-path guard — request only on a true miss.)
+    #[test]
+    fn select_miss_requests_only_when_not_loaded_not_failed_not_pending() {
+        use std::collections::HashSet;
+        let mut loaded = HashSet::new();
+        let mut failed = HashSet::new();
+
+        // Miss: not loaded, not failed, not pending -> request.
+        assert!(should_request(7, &loaded, &failed, false));
+
+        // Already loaded -> do not request.
+        loaded.insert(7);
+        assert!(!should_request(7, &loaded, &failed, false));
+        loaded.remove(&7);
+
+        // Pending -> do not request.
+        assert!(!should_request(7, &loaded, &failed, true));
+
+        // Failed -> do not request again this visit.
+        failed.insert(7);
+        assert!(!should_request(7, &loaded, &failed, false));
+    }
+
+    /// (Round 28: the real miss path, not just the guard. `step` with a wanted record
+    /// whose body cannot load — a bare temp assets dir — must return with a pending
+    /// request and no poser built; the failure then arrives through the drain, lands in
+    /// `failed`, and is not re-requested. A synchronous load would leave nothing pending.)
+    #[test]
+    fn select_step_on_a_miss_requests_async_and_never_loads_synchronously() {
+        let mut d = every();
+        Arc::get_mut(&mut d).unwrap().raw["select"]["models"] = serde_json::json!({});
+        let roster = roster();
+        let mut select = Select::new(ARCADE, &d, None);
+        select.sides[0].cursor = 0; // character 0, first costume record 10
+        let dir = std::env::temp_dir().join(format!("openkumite-select-miss-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("manifest.json"), r#"{"format": 8}"#).unwrap();
+        let assets = kumite_assets::Assets::new(&dir).unwrap();
+
+        let mut posers = Posers::default();
+        posers.step(&assets, &d, &roster, &select);
+        assert!(posers.shown.is_empty(), "no poser is built on the miss frame");
+        assert!(posers.loaded.is_empty() && posers.failed.is_empty(), "nothing loaded or failed synchronously");
+        assert!(posers.preload.is_pending(&10), "the wanted record was requested async");
+
+        // the worker's failure arrives through a later drain and is remembered
+        for _ in 0..1000 {
+            if posers.failed.contains(&10) {
+                break;
+            }
+            posers.step(&assets, &d, &roster, &select);
+            #[cfg(not(target_arch = "wasm32"))]
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(posers.failed.contains(&10), "the failed record is remembered for the visit");
+        assert!(posers.shown.is_empty(), "the slot stays empty for a failed record");
+        assert!(!posers.preload.is_pending(&10), "a failed record is not re-requested");
+        posers.step(&assets, &d, &roster, &select);
+        assert!(!posers.preload.is_pending(&10), "and still not re-requested on the next frame");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
