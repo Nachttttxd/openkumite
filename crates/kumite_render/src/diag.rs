@@ -493,6 +493,9 @@ pub struct WriteCounters {
     pub mip_rebuilds: u64,
     pub mip_levels: u64,
     pub spin_skipped: u64,
+    pub bone_skipped: u64,
+    pub bone_queued: u64,
+    pub bone_direct: u64,
 }
 
 impl WriteCounters {
@@ -500,14 +503,17 @@ impl WriteCounters {
         let n = f64::from(frames.max(1));
         let per = |x: u64| x as f64 / n;
         format!(
-            "queue writes per frame: {:.1} direct buffer + {:.1} queued ({:.1} KB) + {:.1} texture rects, {:.1} mip rebuilds ({:.1} levels); {:.1} unchanged spin matrices skipped",
+            "queue writes per frame: {:.1} direct buffer + {:.1} queued ({:.1} KB) + {:.1} texture rects, {:.1} mip rebuilds ({:.1} levels); {:.1} unchanged spin matrices skipped; bones {:.1} skipped + {:.1} queued + {:.1} direct",
             per(self.direct),
             per(self.queued),
             per(self.queued_bytes) / 1024.0,
             per(self.texture_rects),
             per(self.mip_rebuilds),
             per(self.mip_levels),
-            per(self.spin_skipped)
+            per(self.spin_skipped),
+            per(self.bone_skipped),
+            per(self.bone_queued),
+            per(self.bone_direct)
         )
     }
 }
@@ -637,9 +643,13 @@ mod tests {
 
     #[test]
     fn write_counters_report_per_frame_averages() {
-        let c = WriteCounters { direct: 20, queued: 100, queued_bytes: 20_480, texture_rects: 10, mip_rebuilds: 5, mip_levels: 40, spin_skipped: 30 };
+        let c =
+            WriteCounters { direct: 20, queued: 100, queued_bytes: 20_480, texture_rects: 10, mip_rebuilds: 5, mip_levels: 40, spin_skipped: 30, bone_skipped: 40, bone_queued: 50, bone_direct: 10 };
         let s = c.summary(10);
-        assert!(s.contains("2.0 direct buffer + 10.0 queued (2.0 KB) + 1.0 texture rects, 0.5 mip rebuilds (4.0 levels); 3.0 unchanged"), "{s}");
+        assert!(
+            s.contains("2.0 direct buffer + 10.0 queued (2.0 KB) + 1.0 texture rects, 0.5 mip rebuilds (4.0 levels); 3.0 unchanged spin matrices skipped; bones 4.0 skipped + 5.0 queued + 1.0 direct"),
+            "{s}"
+        );
         assert!(WriteCounters::default().summary(0).contains("0.0 direct"));
     }
 

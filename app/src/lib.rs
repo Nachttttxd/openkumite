@@ -689,6 +689,30 @@ impl Heard {
 /// `draw-scene` span; their sum is the old total, so rounds stay comparable.
 /// Counts are only accumulated while profiling, so the cost otherwise is one
 /// boolean read a frame.
+/// Round 31: what `place_people` did with each background person, as an
+/// exact partition: `total == no_walker_body + hidden + no_clip + posed` and
+/// `posed == skipped + queued + direct` (the bone-write outcome). Logged
+/// once a second as `draw-people counts` beside the draw-scene counts, so
+/// the scene-place cost can be read against how many people were actually
+/// posed and how their bone writes went out.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct PlacePeopleStats {
+    total: u64,
+    no_walker_body: u64,
+    hidden: u64,
+    no_clip: u64,
+    posed: u64,
+    skipped: u64,
+    queued: u64,
+    direct: u64,
+}
+
+impl PlacePeopleStats {
+    fn partitions(&self) -> bool {
+        self.total == self.no_walker_body + self.hidden + self.no_clip + self.posed && self.posed == self.skipped + self.queued + self.direct
+    }
+}
+
 #[derive(Default)]
 struct DrawSceneCounts {
     since: Option<Instant>,
@@ -699,6 +723,15 @@ struct DrawSceneCounts {
     models: u64,
     strips: u64,
     people: u64,
+    /// Round 31: the place_people partition (see `PlacePeopleStats`).
+    people_total: u64,
+    people_no_walker_body: u64,
+    people_hidden: u64,
+    people_no_clip: u64,
+    people_posed: u64,
+    people_skipped: u64,
+    people_queued: u64,
+    people_direct: u64,
     flare: u64,
     backdrop: u64,
     grass: u64,
@@ -920,6 +953,8 @@ struct App {
     /// the step loop itself is timed, recorded and logged once a second while profiling.
     step_stats: kumite_render::diag::StepStats,
     step_stats_log: Option<Instant>,
+    /// Round 31: the game-step probe baselines logged once, when profiling first turns on.
+    probe_baselines_logged: bool,
     /// Scripted menu keys by frame (`--keys "30:start,60:b1"`), and the frame to quit at (`--quit-after`).
     key_script: Vec<(u64, usize, Option<Key>)>,
     quit_after: Option<u64>,
@@ -1165,13 +1200,21 @@ impl Scene {
     /// `hud`'s depth (eye, forward, metres) are drawn behind the HUD, the others over it. In a fight (`cut`: the eye,
     /// the way it looks and [`kumite_game::people_cut`]) one whose box's corners are all nearer than the cut is hidden
     /// (0x34B3F8 on its eight corners from 0x3D9BE8).
-    fn place_people(&self, r: &Renderer, arena: glam::Vec3, hud: Option<(glam::Vec3, glam::Vec3, f32)>, cut: Option<(glam::Vec3, glam::Vec3, f32)>) {
+    fn place_people(&self, r: &Renderer, arena: glam::Vec3, hud: Option<(glam::Vec3, glam::Vec3, f32)>, cut: Option<(glam::Vec3, glam::Vec3, f32)>) -> PlacePeopleStats {
+        let mut stats = PlacePeopleStats::default();
         for p in &self.people {
-            let (Some((motion, f, at, heading)), Some((_, ch, model, clips, [lo, hi]))) = (p.walker.now(), p.body()) else { continue };
+            stats.total += 1;
+            let (Some((motion, f, at, heading)), Some((_, ch, model, clips, [lo, hi]))) = (p.walker.now(), p.body()) else {
+                stats.no_walker_body += 1;
+                continue;
+            };
             // shortcut: a person is behind or before the HUD as a whole, by its root (the PS2 tests each pixel), upgrade
             // with a depth-tested 2D
             model.set_early(hud.is_none_or(|(eye, forward, d)| (at + arena - eye).dot(forward) > d));
-            let Some(&clip) = clips.get(&motion) else { continue };
+            let Some(&clip) = clips.get(&motion) else {
+                stats.no_clip += 1;
+                continue;
+            };
             let place = glam::Mat4::from_rotation_translation(glam::Quat::from_rotation_y(heading.to_radians()), at + arena);
             let corners = (0..8).map(|k| glam::Vec3::select(glam::BVec3::new(k & 1 != 0, k & 2 != 0, k & 4 != 0), *hi, *lo));
             // (and one the camera cannot see is not posed, skinned or drawn: its bind-pose box dilated by half a
@@ -1184,6 +1227,7 @@ impl Scene {
             };
             p.hidden.set(!seen || cut.is_some_and(|(eye, forward, d)| corners.map(|c| place.transform_point3(c)).all(|c| (c - eye).dot(forward) < d)));
             if p.hidden.get() {
+                stats.hidden += 1;
                 continue;
             }
             // (0x3D9AA8: the root's motion times the model's scale)
@@ -1193,8 +1237,15 @@ impl Scene {
             for m in &mut pose {
                 *m = shift * *m;
             }
-            r.update_bones(model, &ch.skin_matrices(&pose, place));
+            stats.posed += 1;
+            match r.update_bones(model, &ch.skin_matrices(&pose, place)) {
+                kumite_render::BoneWrite::Skipped => stats.skipped += 1,
+                kumite_render::BoneWrite::Queued { .. } => stats.queued += 1,
+                kumite_render::BoneWrite::Direct { .. } => stats.direct += 1,
+            }
         }
+        debug_assert!(stats.partitions());
+        stats
     }
 }
 
@@ -1899,6 +1950,11 @@ impl App {
         // it — split it, so the next log names the remainder before anything is
         // cached. One line per load; the marks are load-time only.)
         let t_load = Instant::now();
+        // (round 31: split people/prelude — effects atlas + scene init, the
+        // arcade stage file, people, flare/weather — so the next log names
+        // which part of the median 359 ms remains after the caches below)
+        let (t_init, t_arcade): (Option<Instant>, Option<Instant>);
+        let mut t_people_done: Option<Instant> = None;
         let (t_people, t_stage): (Option<Instant>, Option<Instant>);
         let (mut t_tex, mut t_sky, mut t_statics, mut t_batches, mut t_stats) = (None, None, None, None, None);
         // (Tekken Tag's fighters and actors lit by the scenes' table, 0x353E60 as the arena loads: in a fight
@@ -1968,6 +2024,7 @@ impl App {
             arena: glam::Vec3::ZERO,
             objects: None,
         };
+        t_init = Some(Instant::now());
         // the arcade game's stage in its place, when the arcade pack has one and the setting asks for it
         let hidden_asked = hidden;
         let hidden = hidden.then(|| self.assets.arcade_hidden()).flatten();
@@ -1975,9 +2032,11 @@ impl App {
         let arcade = (self.graphics.arcade_stages && self.roster.ttt.is_none()).then(|| hidden.or_else(|| self.assets.arcade_stage(stage))).flatten();
         let arcade = self.ttt_arcade(stage).map(|f| kumite_assets::Stage::load(&self.assets.root.join(f))).or(arcade);
         let arcade_none = arcade.is_none();
+        t_arcade = Some(Instant::now());
         // (the arena's own model: its background characters stand in it)
         if arcade.is_none() {
             scene.people = self.people(r, stage, None);
+            t_people_done = Some(Instant::now());
             scene.flare = self.flare(stage);
             scene.weather = self.stage_json(stage).and_then(|s| kumite_game::weather::Weather::new(&s["weather"]));
         }
@@ -2299,6 +2358,13 @@ impl App {
                 ms(t_stats.or(t_stage), Some(now)),
                 ms(Some(t_load), Some(now)),
             );
+            log::info!(
+                "stage-load prelude split stage {stage}: effects/init {:.1} ms, arcade file {:.1}, people {:.1}, flare/weather {:.1}",
+                ms(Some(t_load), t_init),
+                ms(t_init, t_arcade),
+                ms(t_arcade, t_people_done),
+                ms(t_people_done, t_people),
+            );
         }
         scene
     }
@@ -2331,17 +2397,17 @@ impl App {
             for k in wears(p) {
                 let ch = models.entry(k).or_insert_with(|| {
                     // the model with every clip of its arena's people who may wear it
-                    let ch = kumite_assets::Character::load(&self.assets.root.join(format!("stages/stage_{stage:02}_p{k}.glb")));
-                    let mut ch = ch.map_err(|e| log::warn!("stage {stage}'s person {k}: {e:#}")).ok()?;
                     let used: std::collections::BTreeSet<u64> =
                         (list.iter().filter(|q| wears(q).contains(&k))).flat_map(|q| q["motions"].as_array().into_iter().flatten().filter_map(serde_json::Value::as_u64)).collect();
-                    for m in used {
-                        let file = self.assets.root.join(format!("stages/stage_{stage:02}_m{m}.glb"));
-                        if let Err(e) = kumite_fs::read(&file).map_err(anyhow::Error::from).and_then(|b| ch.add_motions(&b)) {
-                            log::warn!("stage {stage}'s motion {m}: {e:#}");
-                        }
-                    }
-                    Some(Arc::new(ch))
+                    // (round 31: cache the built character process-wide, keyed
+                    // by its model file and motion files — it was re-parsed
+                    // from glb on every stage load, inside people/prelude.
+                    // The character is immutable once built (`add_motions`
+                    // runs only here), so sharing the `Arc` across loads is
+                    // safe; a failed load is cached as `None` and warned once.)
+                    let model_file = self.assets.root.join(format!("stages/stage_{stage:02}_p{k}.glb"));
+                    let motion_files: Vec<std::path::PathBuf> = used.iter().map(|m| self.assets.root.join(format!("stages/stage_{stage:02}_m{m}.glb"))).collect();
+                    people_character(&model_file, &motion_files, stage, k)
                 });
                 let Some(ch) = ch.clone() else { continue };
                 let clips: HashMap<usize, usize> = motions.iter().filter_map(|&m| Some((m as usize, ch.clip(&format!("stage_{stage:02}_m{m}"))?))).collect();
@@ -2368,11 +2434,24 @@ impl App {
     }
 
     /// Stage `stage`'s entry of stages.json, when it has one.
+    ///
+    /// Round 31: the whole file was read and parsed on every call — people,
+    /// flare, weather and arena-motion each called this, up to four parses
+    /// per stage load, inside the median 359 ms people/prelude. The parsed
+    /// file is now cached process-wide keyed by its path (the GameData cache
+    /// precedent); each call clones only its stage's entry, which callers
+    /// may mutate as before. Every production caller goes through here, so
+    /// every load path hits the cache.
     fn stage_json(&self, stage: usize) -> Option<serde_json::Value> {
-        let mut json: serde_json::Value = kumite_fs::read(&self.assets.root.join("gamedata/stages.json")).ok().and_then(|b| serde_json::from_slice(&b).ok())?;
-        let list = json["stages"].as_array_mut()?;
-        let k = list.iter().position(|s| s["id"].as_u64() == Some(stage as u64))?;
-        Some(list.swap_remove(k))
+        use std::sync::{Arc, Mutex, OnceLock};
+        static CACHE: OnceLock<Mutex<std::collections::HashMap<std::path::PathBuf, Option<Arc<serde_json::Value>>>>> = OnceLock::new();
+        let path = self.assets.root.join("gamedata/stages.json");
+        let json = {
+            let cache = CACHE.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
+            let mut guard = cache.lock().ok()?;
+            guard.entry(path.clone()).or_insert_with(|| kumite_fs::read(&path).ok().and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok()).map(Arc::new)).clone()?
+        };
+        json["stages"].as_array()?.iter().find(|s| s["id"].as_u64() == Some(stage as u64)).cloned()
     }
 
     /// Stage `stage`'s lens flare (stages.json `flare`), when it has one.
@@ -2613,7 +2692,13 @@ impl App {
         if let Some(r) = self.renderer.as_mut() {
             r.mark_phase("step");
         }
-        let thunder = self.step_arena(self.game_paused() || self.ending_hold > 0);
+        let thunder = {
+            // (round 31: the arena prefix is additive to the Tag split — the
+            // profile's `step` span in Tag frames — so the probe times it as a
+            // sibling of the game step, Claude reply #14's correction)
+            let _arena = kumite_game::probe::span(kumite_game::probe::Phase::ArenaStep);
+            self.step_arena(self.game_paused() || self.ending_hold > 0)
+        };
         // (arena 4's thunder, 0x374D30)
         if let (Some(audio), Some(sound)) = (self.audio.as_mut(), self.sound.as_ref()) {
             for s in thunder.into_iter().filter_map(|code| sound.tag_entry(code, 0, 4)) {
@@ -7039,6 +7124,7 @@ impl App {
     }
 
     fn draw(&mut self) {
+        kumite_game::probe::draw_begin();
         self.debug.frame_tick();
         self.mirror_arena();
         let page_full = self.page_full_screen();
@@ -7484,11 +7570,12 @@ impl App {
             let root = |i: usize| g.display.map_or(g.fight.fighters[i].root(), |d| d[i].root) / kumite_game::UNITS;
             (cam.eye, forward, (root(0) - cam.eye).dot(forward).max((root(1) - cam.eye).dot(forward)) + 1.0)
         });
+        let mut people_stats = PlacePeopleStats::default();
         if let Some(s) = self.scene.as_mut() {
             s.arena = glam::Vec3::new(cam.sky.w_axis.x, 0.0, cam.sky.w_axis.z);
             s.eye = cam.eye - s.arena;
             s.view_proj = cam.projection(r.aspect()) * cam.view() * glam::Mat4::from_translation(s.arena);
-            s.place_people(r, s.arena, hud, people_cut);
+            people_stats = s.place_people(r, s.arena, hud, people_cut);
         }
         if scene_profiling {
             r.mark_phase("scene-lists");
@@ -7667,6 +7754,19 @@ impl App {
                     counts.backdrop as f64 / n,
                     counts.grass as f64 / n,
                 );
+                log::info!(
+                    "draw-people counts {} per frame over {} frames: total {:.1}, no-walker-body {:.1}, hidden {:.1}, no-clip {:.1}, posed {:.1} (skipped {:.1}, queued {:.1}, direct {:.1})",
+                    counts.mode,
+                    counts.frames,
+                    counts.people_total as f64 / n,
+                    counts.people_no_walker_body as f64 / n,
+                    counts.people_hidden as f64 / n,
+                    counts.people_no_clip as f64 / n,
+                    counts.people_posed as f64 / n,
+                    counts.people_skipped as f64 / n,
+                    counts.people_queued as f64 / n,
+                    counts.people_direct as f64 / n,
+                );
                 *counts = DrawSceneCounts::default();
             }
             if counts.frames == 0 {
@@ -7679,6 +7779,14 @@ impl App {
             counts.models += models_before_people as u64;
             counts.strips += strips.len() as u64;
             counts.people += (models.len() - models_before_people) as u64;
+            counts.people_total += people_stats.total;
+            counts.people_no_walker_body += people_stats.no_walker_body;
+            counts.people_hidden += people_stats.hidden;
+            counts.people_no_clip += people_stats.no_clip;
+            counts.people_posed += people_stats.posed;
+            counts.people_skipped += people_stats.skipped;
+            counts.people_queued += people_stats.queued;
+            counts.people_direct += people_stats.direct;
             counts.flare += flare.len() as u64;
             counts.backdrop += r.backdrop.len() as u64;
             counts.grass += cam.grass.map_or(0, |g| u64::from(g.rows) * u64::from(g.row));
@@ -9251,6 +9359,34 @@ fn parse_play(s: &str) -> Result<Vec<(u64, usize, String)>> {
     Ok(out)
 }
 
+/// A background person's built character, cached process-wide by its model
+/// and motion files (round 31). Immutable once built; `None` (a missing or
+/// bad file) is cached too and warned once, where before every stage load
+/// re-parsed the glb and re-warned.
+fn people_character(model_file: &Path, motion_files: &[std::path::PathBuf], stage: usize, k: u64) -> Option<Arc<kumite_assets::Character>> {
+    use std::sync::{Mutex, OnceLock};
+    static CACHE: OnceLock<Mutex<std::collections::HashMap<(std::path::PathBuf, Vec<std::path::PathBuf>), Option<Arc<kumite_assets::Character>>>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
+    let key = (model_file.to_path_buf(), motion_files.to_vec());
+    if let Ok(guard) = cache.lock() {
+        if let Some(hit) = guard.get(&key) {
+            return hit.clone();
+        }
+    }
+    let built = kumite_assets::Character::load(model_file).map_err(|e| log::warn!("stage {stage}'s person {k}: {e:#}")).ok().map(|mut ch| {
+        for file in motion_files {
+            if let Err(e) = kumite_fs::read(file).map_err(anyhow::Error::from).and_then(|b| ch.add_motions(&b)) {
+                log::warn!("stage {stage}'s motion {}: {e:#}", file.display());
+            }
+        }
+        Arc::new(ch)
+    });
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(key, built.clone());
+    }
+    built
+}
+
 /// The effect atlas from the converted hit-spark sheets' index maps (EXE pictures 007 / 008); `smooth`: filtered, as
 /// the PS2 draws Tekken Tag's characters' sheets (PCSX2's Devil's eye flare shows no texel steps).
 fn effect_atlas(r: &Renderer, file: &Path, smooth: bool) -> Option<Arc<kumite_render::Texture>> {
@@ -9975,6 +10111,13 @@ impl App {
                 // amplifies. Recorded and logged only while profiling, with the frame
                 // profile; `animate` runs in `draw`, once a frame, not inside a step.)
                 let profiling = self.renderer.as_ref().is_some_and(|r| r.profiling());
+                // (round 31: the game-step probe follows the frame profiler —
+                // off by default, no clock reads when off)
+                kumite_game::probe::set_enabled(profiling);
+                if profiling && !self.probe_baselines_logged {
+                    self.probe_baselines_logged = true;
+                    log::info!("{}", kumite_game::probe::baselines());
+                }
                 let step_start = Instant::now();
                 for _ in 0..steps {
                     if self.debug.rewinding {
@@ -9990,6 +10133,9 @@ impl App {
                         self.step_stats_log = Some(Instant::now());
                         if let Some(summary) = self.step_stats.summary(STEP.as_secs_f64() * 1000.0) {
                             log::info!("{summary}");
+                        }
+                        if let Some(line) = kumite_game::probe::take_report() {
+                            log::info!("{line}");
                         }
                         self.step_stats.reset();
                     }
@@ -11291,6 +11437,7 @@ fn new_app(root: std::path::PathBuf, args: Vec<String>) -> Result<Option<App>> {
         steps: 0,
         step_stats: Default::default(),
         step_stats_log: None,
+        probe_baselines_logged: false,
         records,
         key_script: arg("--keys").map(|k| parse_keys(&k)).transpose()?.unwrap_or_default(),
         quit_after: arg("--quit-after").and_then(|v| v.parse().ok()),
@@ -11796,5 +11943,19 @@ mod tests {
         assert_eq!((path, text.as_str()), (beside.join("kumite_skip.txt"), "write_probe"), "beside the log wins");
         assert!(read_config_in(&dirs, "kumite_missing.txt").is_none());
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Round 31: the place_people partition is exact, and a miscount breaks it.
+    #[test]
+    fn place_people_stats_partition_exactly() {
+        let ok = super::PlacePeopleStats { total: 10, no_walker_body: 2, hidden: 3, no_clip: 1, posed: 4, skipped: 1, queued: 2, direct: 1 };
+        assert!(ok.partitions());
+        assert!(super::PlacePeopleStats::default().partitions());
+        let mut bad = ok;
+        bad.posed += 1;
+        assert!(!bad.partitions(), "posed must be accounted in total and in outcomes");
+        let mut bad2 = ok;
+        bad2.queued += 1;
+        assert!(!bad2.partitions());
     }
 }

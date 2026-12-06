@@ -1150,7 +1150,10 @@ impl Bout {
         // the round setup of both CPUs comes before either thinks (Tekken 3's of a human too: 0x800595D4's randint(30))
         for (i, ai) in self.cpu.iter_mut().enumerate() {
             match ai {
-                Some(ai) => ai.prepare(&self.ai_data, &mut self.ai_rng, &sight(i)),
+                Some(ai) => {
+                    let _s = crate::probe::span(crate::probe::Phase::AiPrepare);
+                    ai.prepare(&self.ai_data, &mut self.ai_rng, &sight(i))
+                }
                 None if !think => {
                     self.ai_rng.randint(30);
                 }
@@ -1162,7 +1165,12 @@ impl Bout {
         }
         for (i, (pad, cpu)) in out.iter_mut().zip(self.cpu.iter_mut()).enumerate() {
             if let Some(ai) = cpu {
-                *pad = if f.fighters[i].health > 0 { ai.think(&self.ai_data, &mut self.ai_rng, &sight(i)) } else { Pad::default() };
+                *pad = if f.fighters[i].health > 0 {
+                    let _s = crate::probe::span(crate::probe::Phase::AiThink);
+                    ai.think(&self.ai_data, &mut self.ai_rng, &sight(i))
+                } else {
+                    Pad::default()
+                };
             }
         }
         // Force's other soldier: against the player (or, in co-op, its pick)

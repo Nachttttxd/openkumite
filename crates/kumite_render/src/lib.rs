@@ -76,6 +76,25 @@ struct WriteCounts {
     mip_rebuilds: AtomicU64,
     mip_levels: AtomicU64,
     spin_skipped: AtomicU64,
+    bone_skipped: AtomicU64,
+    bone_queued: AtomicU64,
+    bone_direct: AtomicU64,
+}
+
+/// What one `update_bones` call did (round 31): the exact bytes were already
+/// on the GPU (or queued for it), gathered into the frame's one staging
+/// upload, or written directly.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BoneWrite {
+    Skipped,
+    Queued { bytes: usize },
+    Direct { bytes: usize },
+}
+
+/// The exact-bytes skip test: bit equality, so `-0.0` against `0.0` is a
+/// change and a length change is never skippable.
+fn bones_unchanged(last: Option<&[u8]>, bytes: &[u8]) -> bool {
+    last.is_some_and(|l| l == bytes)
 }
 
 /// A captured frame: tightly packed RGBA8.
@@ -485,6 +504,11 @@ pub struct SkinnedModel {
     shadow: Option<(wgpu::Buffer, wgpu::Buffer, u32)>,
     /// Smooth motion: the step of its last skinning matrices, the step's before and its own.
     motion: std::sync::Mutex<(u64, Vec<Mat4>, Vec<Mat4>)>,
+    /// Round 31: the exact bone bytes last sent (or queued) for this model,
+    /// for the unchanged skip. `None` until the first write, which is always
+    /// direct. Disjoint from `set_fill`'s last bone: updates write at most
+    /// `MAX_BONES - 1` matrices from offset 0.
+    last_bones: std::sync::Mutex<Option<Vec<u8>>>,
     /// Drawn with the stage, before the overlay's under part (Tekken Tag's arenas' people farther than the HUD's
     /// depth, 1 m behind the farther fighter, 0x3C0098: the HUD covers them).
     early: std::sync::atomic::AtomicBool,
@@ -1004,6 +1028,16 @@ pub struct Renderer {
     anim: std::sync::Mutex<sky_upload::AnimQueue<wgpu::Buffer>>,
     /// The persistent staging buffer for the gathered animation writes.
     anim_staging: Option<wgpu::Buffer>,
+    /// Round 31: this frame's bone writes, gathered like `anim` but in their
+    /// own queue and staging buffer, so a bone copy can never be reordered
+    /// against an animation copy to the same buffer (they never share a
+    /// destination: bones buffers are per-model uniforms). Recorded by
+    /// `record_bone_uploads` in the frame's encoder before any pass, beside
+    /// `record_anim_uploads`; a lost frame's copies replay in the next
+    /// encoder, exactly as the animation queue's do.
+    bone_anim: std::sync::Mutex<sky_upload::AnimQueue<wgpu::Buffer>>,
+    /// The persistent staging buffer for the gathered bone writes.
+    bone_staging: Option<wgpu::Buffer>,
     /// Animation queue-traffic counters (counted only while profiling).
     counts: WriteCounts,
     /// The write-cost probe (round 28): made on first use, only with the `write_probe`
@@ -1570,6 +1604,8 @@ impl Renderer {
             sky_unsubmitted: false,
             anim: Default::default(),
             anim_staging: None,
+            bone_anim: Default::default(),
+            bone_staging: None,
             counts: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
             probe: None,
@@ -2027,7 +2063,20 @@ impl Renderer {
         let count = indices.len() as u32;
         let blend_from = (blend_from as u32).min(count);
         let layers = layers.map(|l| (l as u32).clamp(blend_from, count));
-        SkinnedModel { vbuf, ibuf, count, blend_from, layers: [layers[0], layers[1].max(layers[0])], bones, bones_group, texture, shadow: None, motion: Default::default(), early: Default::default() }
+        SkinnedModel {
+            vbuf,
+            ibuf,
+            count,
+            blend_from,
+            layers: [layers[0], layers[1].max(layers[0])],
+            bones,
+            bones_group,
+            texture,
+            shadow: None,
+            motion: Default::default(),
+            last_bones: Default::default(),
+            early: Default::default(),
+        }
     }
 
     /// Give a model its shadow mesh (skinned to the model's joints).
@@ -2051,10 +2100,24 @@ impl Renderer {
 
     /// Skinning matrices (joint world × inverse bind, including the fighter's placement), index = joint (the last
     /// bone kept for [`Self::set_fill`]).
-    pub fn update_bones(&self, model: &SkinnedModel, bones: &[Mat4]) {
+    ///
+    /// Round 31 (DeepSeek reply, verified): `place_people`'s per-person
+    /// `write_buffer` was the scene-place cost (13.30 ms on stage 3, the
+    /// per-call fixed cost rounds 28-29 convicted). Now: exact unchanged
+    /// bytes skip entirely; changed bytes gather into the bone queue for one
+    /// staging upload in the frame's encoder. The first write for a model
+    /// and any length change go direct and reset the remembered bytes; a
+    /// poisoned lock goes direct. Smooth motion still steps its state
+    /// machine and materialises the blend before the byte compare, so its
+    /// picture is unchanged. Wasm keeps direct writes (`ANIM_CONSOLIDATE`
+    /// is false there) but still skips exact repeats.
+    pub fn update_bones(&self, model: &SkinnedModel, bones: &[Mat4]) -> BoneWrite {
         let n = bones.len().min(MAX_BONES - 1);
         let (step, k) = self.motion;
-        if let (true, Ok(mut m)) = (self.settings.smooth_motion, model.motion.lock()) {
+        // Materialise the bytes to send: the smooth-motion blend, or the
+        // matrices as given.
+        let blended;
+        let bytes: &[u8] = if let (true, Ok(mut m)) = (self.settings.smooth_motion, model.motion.lock()) {
             // smooth motion: between the last step's matrices and these, by the time since this step
             if m.0 != step || m.2.len() != n {
                 let first = m.2.len() != n;
@@ -2062,11 +2125,110 @@ impl Renderer {
                 m.1 = if first { bones[..n].to_vec() } else { std::mem::take(&mut m.2) };
             }
             m.2 = bones[..n].to_vec();
-            let blended: Vec<Mat4> = m.1.iter().zip(&m.2).map(|(a, b)| *a + (*b - *a) * k).collect();
-            self.queue.write_buffer(&model.bones, 0, bytemuck::cast_slice(&blended));
+            blended = m.1.iter().zip(&m.2).map(|(a, b)| *a + (*b - *a) * k).collect::<Vec<Mat4>>();
+            bytemuck::cast_slice(&blended)
+        } else {
+            bytemuck::cast_slice(&bones[..n])
+        };
+        let len = bytes.len();
+        // Exact-bytes skip against the last bytes sent or queued. The
+        // remembered buffer is reused, so a changed frame pays one memcpy.
+        let fresh_or_resized = match model.last_bones.lock() {
+            Ok(mut last) => {
+                if bones_unchanged(last.as_deref(), bytes) {
+                    self.count(|c| {
+                        c.bone_skipped.fetch_add(1, Relaxed);
+                    });
+                    return BoneWrite::Skipped;
+                }
+                let fresh = last.as_ref().is_none_or(|l| l.len() != len);
+                match last.as_mut() {
+                    Some(buf) => {
+                        buf.clear();
+                        buf.extend_from_slice(bytes);
+                    }
+                    None => *last = Some(bytes.to_vec()),
+                }
+                fresh
+            }
+            Err(_) => {
+                // Poisoned: never trust the remembered bytes.
+                self.queue.write_buffer(&model.bones, 0, bytes);
+                self.count(|c| {
+                    c.bone_direct.fetch_add(1, Relaxed);
+                });
+                return BoneWrite::Direct { bytes: len };
+            }
+        };
+        if !fresh_or_resized && self.queue_bones(&model.bones, bytes) {
+            self.count(|c| {
+                c.bone_queued.fetch_add(1, Relaxed);
+            });
+            return BoneWrite::Queued { bytes: len };
+        }
+        self.queue.write_buffer(&model.bones, 0, bytes);
+        self.count(|c| {
+            c.bone_direct.fetch_add(1, Relaxed);
+        });
+        BoneWrite::Direct { bytes: len }
+    }
+
+    /// Queue bone `bytes` for `dst` to be copied in when the frame's encoder
+    /// is made, as `queue_anim` does for animation writes. False: the caller
+    /// writes it now.
+    fn queue_bones(&self, dst: &wgpu::Buffer, bytes: &[u8]) -> bool {
+        if !Self::ANIM_CONSOLIDATE || self.toggles.anim_per_mesh {
+            return false;
+        }
+        let Ok(mut q) = self.bone_anim.lock() else { return false };
+        q.push(dst.clone(), 0, bytes);
+        if q.pending_bytes() > Self::ANIM_BLOB_CAP {
+            // Flush oldest first, or a lost frame's copies would replay in a
+            // later encoder over these newer bytes.
+            let taken = q.take_all();
+            drop(q);
+            self.drain_anim_direct(&taken);
+        }
+        true
+    }
+
+    /// Beside `record_anim_uploads`, before any pass reads a bones buffer:
+    /// the frame's gathered bone writes, one staging write plus GPU copies.
+    fn record_bone_uploads(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        bone_anim: &std::sync::Mutex<sky_upload::AnimQueue<wgpu::Buffer>>,
+        staging_slot: &mut Option<wgpu::Buffer>,
+        enc: &mut wgpu::CommandEncoder,
+    ) {
+        let Ok(mut guard) = bone_anim.lock() else { return };
+        let up = guard.for_encoder();
+        if up.is_empty() {
             return;
         }
-        self.queue.write_buffer(&model.bones, 0, bytemuck::cast_slice(&bones[..n]));
+        let need = up.bytes() as u64;
+        let have = staging_slot.as_ref().map_or(0, wgpu::Buffer::size);
+        if have < need {
+            *staging_slot = Some(device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("bone staging"),
+                size: sky_upload::staging_capacity(need, have),
+                usage: wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }));
+        }
+        let Some(staging) = staging_slot.as_ref() else { return };
+        queue.write_buffer(staging, 0, up.blob());
+        for c in up.copies() {
+            enc.copy_buffer_to_buffer(staging, c.src, &c.dst, c.dst_offset, c.len);
+        }
+        guard.recorded();
+    }
+
+    /// After the frame's `queue.submit`, beside `anim_submitted`.
+    fn bone_submitted(&self) {
+        if let Ok(mut q) = self.bone_anim.lock() {
+            q.submitted();
+        }
     }
 
     /// Smooth motion: the game's step now and the share of the next one gone (0..1); the fighters and the camera
@@ -2239,6 +2401,9 @@ impl Renderer {
             mip_rebuilds: c.mip_rebuilds.swap(0, Relaxed),
             mip_levels: c.mip_levels.swap(0, Relaxed),
             spin_skipped: c.spin_skipped.swap(0, Relaxed),
+            bone_skipped: c.bone_skipped.swap(0, Relaxed),
+            bone_queued: c.bone_queued.swap(0, Relaxed),
+            bone_direct: c.bone_direct.swap(0, Relaxed),
         }
     }
 
@@ -2853,6 +3018,8 @@ impl Renderer {
         Self::record_sky_uploads(&self.device, &self.queue, &mut self.sky_uploads, &mut self.sky_staging, &mut self.sky_unsubmitted, &mut enc);
         diag::mark(&mut self.profiler, "anim-upload");
         Self::record_anim_uploads(&self.device, &self.queue, &self.anim, &mut self.anim_staging, &mut enc);
+        diag::mark(&mut self.profiler, "bone-upload");
+        Self::record_bone_uploads(&self.device, &self.queue, &self.bone_anim, &mut self.bone_staging, &mut enc);
         // the stage's fill (sRGB) in the frame's linear colour, else the default
         let fill = cam.background.map_or(self.clear, |c| {
             let lin = |v: u8| {
@@ -3228,7 +3395,13 @@ impl Renderer {
                 }
                 // (a mesh wholly off the picture would only be multiplied by 1: #418, 5616 meshes on stage 0;
                 // and one the camera cannot see darkens nothing on screen — its `visible` bit)
-                for (_, m) in statics.iter().enumerate().filter(|(i, m)| (!m.batched || batched.is_none()) && (tog.no_shadow_cull || (!shadow_cull.off(m.bounds) && visible[*i]))) {
+                for (_, m) in statics.iter().enumerate().filter(|(i, m)| {
+                    // (round 31: keep cell meshes, mirroring the batched side's
+                    // `has_cells` keep — the predicate mismatch Claude's round-30
+                    // isolation convicted for stage 14's 158,224 px diff. A cell
+                    // mesh's bounds do not say where the shader draws it.)
+                    (!m.batched || batched.is_none()) && (tog.no_shadow_cull || m.cells || (!shadow_cull.off(m.bounds) && visible[*i]))
+                }) {
                     pass.set_vertex_buffer(0, m.vbuf.slice(..));
                     pass.set_index_buffer(m.ibuf.slice(..), wgpu::IndexFormat::Uint32);
                     pass.draw_indexed(0..m.count, 0, 0..1);
@@ -3445,6 +3618,7 @@ impl Renderer {
         self.queue.submit([enc.finish()]);
         self.sky_unsubmitted = false;
         self.anim_submitted();
+        self.bone_submitted();
         // (shown before the readback: a failed capture does not drop the frame)
         if let Some(f) = frame {
             self.queue.present(f);
@@ -3913,5 +4087,42 @@ mod tests {
     #[test]
     fn top_n_by_triangles_empty_input_is_empty() {
         assert!(super::top_n_by_triangles(vec![], 5).is_empty());
+    }
+
+    // (Round 31: the bone exact-bytes skip, DeepSeek's design strengthened —
+    // bit equality, not float equality.)
+    #[test]
+    fn bones_unchanged_is_bit_equality() {
+        let a = bytemuck::bytes_of(&Mat4::IDENTITY).to_vec();
+        assert!(super::bones_unchanged(Some(&a), &a));
+        // -0.0 against 0.0 differs in bits: not skippable.
+        let mut neg = Mat4::IDENTITY;
+        neg.x_axis.x = -0.0;
+        let pos = Mat4::from_cols(glam::Vec4::new(0.0, 0.0, 0.0, 0.0), neg.y_axis, neg.z_axis, neg.w_axis);
+        assert!(!super::bones_unchanged(Some(bytemuck::bytes_of(&pos)), bytemuck::bytes_of(&neg)));
+        // A changed element is not skippable.
+        let mut moved = Mat4::IDENTITY;
+        moved.w_axis.x = 1.0;
+        assert!(!super::bones_unchanged(Some(&a), bytemuck::bytes_of(&moved)));
+    }
+
+    #[test]
+    fn bones_unchanged_never_skips_fresh_or_resized() {
+        let a = vec![0u8; 64];
+        assert!(!super::bones_unchanged(None, &a), "first write is never a skip");
+        assert!(!super::bones_unchanged(Some(&a), &a[..32]), "n shrinking is not skippable");
+        let bigger = vec![0u8; 128];
+        assert!(!super::bones_unchanged(Some(&a), &bigger), "n growing is not skippable");
+        assert!(super::bones_unchanged(Some(&[]), &[]), "empty against empty is unchanged");
+    }
+
+    #[test]
+    fn bone_updates_stay_disjoint_from_the_fill_bone() {
+        // update_bones writes at most MAX_BONES-1 matrices from offset 0;
+        // set_fill writes the last bone. They must never overlap.
+        assert_eq!(super::MAX_BONES, 161);
+        let update_end = (super::MAX_BONES - 1) * std::mem::size_of::<Mat4>();
+        let fill_at = (super::MAX_BONES - 1) * 64;
+        assert_eq!(update_end, fill_at, "update range ends exactly where the fill bone begins");
     }
 }

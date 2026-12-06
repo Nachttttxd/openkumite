@@ -20,6 +20,7 @@ pub mod floor;
 pub mod force;
 pub mod hands;
 pub mod head;
+pub mod probe;
 pub mod rumble;
 pub mod scene;
 pub mod sound;
@@ -1721,12 +1722,20 @@ impl Game {
     /// A step's fight frame and, in Tekken Tag, its sounds (0x375B60): where the PS2 runs the CPUs' input for the next
     /// frame (0x36C4C0), before the task runner; [`Game::step_after`] the rest.
     pub fn step_fight(&mut self, pads: [Pad; 2]) {
+        // (round 31: the game-step probe, off by default; spans read no clock
+        // when off. `step_begin` here, not in `step`, because the bout calls
+        // `step_fight`/`step_after` separately for Tekken Tag's ordering.)
+        probe::step_begin();
+        let _total = probe::span(probe::Phase::StepFight);
         let intro = self.camera.in_intro();
         let (pads, clock) = if intro { ([Pad::default(); 2], self.fight.clock) } else { (pads, 0) };
         if self.fight.coop.is_some() && self.fight.partner.is_some() {
             self.step_coop(pads);
         } else {
-            let spheres = self.spheres();
+            let spheres = {
+                let _s = probe::span(probe::Phase::Spheres);
+                self.spheres()
+            };
             let [b0, b1] = &self.bodies;
             let (a0, a1) = (FighterAnims { own: b0, other: b1, springs: &self.springs[0], flap: self.flaps[0] }, FighterAnims { own: b1, other: b0, springs: &self.springs[1], flap: self.flaps[1] });
             // Force's other soldier
@@ -1739,14 +1748,21 @@ impl Game {
             let active = self.fight.teams.as_ref().map(|t| [t[0].active, t[1].active]);
             // (Unknown's draw reads the CPUs' generator, the bout's: [`crate::bout::Bout`] lends it to the camera)
             self.fight.objects.lcg = self.camera.rng.lcg;
-            self.fight.step_with(pads, &spheres, [&a0 as &dyn Animations, &a1 as &dyn Animations], extra);
+            {
+                let _s = probe::span(probe::Phase::Sim);
+                self.fight.step_with(pads, &spheres, [&a0 as &dyn Animations, &a1 as &dyn Animations], extra);
+            }
             self.camera.rng.lcg = self.fight.objects.lcg;
-            for i in 0..2 {
-                self.follow_mimic(i);
+            {
+                let _s = probe::span(probe::Phase::Follow);
+                for i in 0..2 {
+                    self.follow_mimic(i);
+                }
             }
             // a tag swap: the bodies follow; the replay ring holds the other body's clips, so it starts again
             let now = self.fight.teams.as_ref().map(|t| [t[0].active, t[1].active]);
             for i in (0..2).filter(|&i| active.zip(now).is_some_and(|(a, b)| a[i] != b[i])) {
+                probe::tag_trade();
                 self.tag_trade(i);
                 self.recorded.clear();
             }
@@ -1757,9 +1773,18 @@ impl Game {
         // (Tekken Tag: the blinks (0x362C28) draw before the fight frame's sounds (0x375B60), and those before the CPUs'
         // input and the task runner (0x346608): one rand(), PCSX2's order in a CPU fight)
         if self.fight.data.tag_moves {
-            self.step_hands();
-            self.spawn_dust();
-            self.step_sound();
+            {
+                let _s = probe::span(probe::Phase::Hands);
+                self.step_hands();
+            }
+            {
+                let _s = probe::span(probe::Phase::Dust);
+                self.spawn_dust();
+            }
+            {
+                let _s = probe::span(probe::Phase::Sound);
+                self.step_sound();
+            }
         }
     }
 
@@ -1796,22 +1821,38 @@ impl Game {
 
     /// A step after [`Game::step_fight`]: the fighters' draw, Tekken Tag's task runner (0x346608), the camera.
     pub fn step_after(&mut self) {
+        let _total = probe::span(probe::Phase::StepAfter);
         let tag = self.fight.data.tag_moves;
-        self.step_faces();
-        self.step_heads();
+        {
+            let _s = probe::span(probe::Phase::Faces);
+            self.step_faces();
+        }
+        {
+            let _s = probe::span(probe::Phase::Heads);
+            self.step_heads();
+        }
         if !tag {
+            let _s = probe::span(probe::Phase::Hands);
             self.step_hands();
         }
-        self.step_springs();
+        {
+            let _s = probe::span(probe::Phase::Springs);
+            self.step_springs();
+        }
         // (the arena's tasks come first in the task list, started as it loads: person 71's draw before the dust's)
         if tag {
+            let _s = probe::span(probe::Phase::ArenaTasks);
             self.step_arena_tasks();
         }
         if let Some((striking, struck)) = self.fight.objects.pending.take() {
+            let _s = probe::span(probe::Phase::Objects);
             self.place_burns();
             self.fight.objects.step(&striking, &struck, false);
         }
-        let shot = [self.snapshot(0), self.snapshot(1)];
+        let shot = {
+            let _s = probe::span(probe::Phase::Snapshot);
+            [self.snapshot(0), self.snapshot(1)]
+        };
         if self.recorded.len() >= REPLAY_RING {
             self.recorded.pop_front();
         }
@@ -1824,8 +1865,10 @@ impl Game {
         }
         self.recorded_total += 1;
         if !tag {
+            let _s = probe::span(probe::Phase::Sound);
             self.step_sound();
         }
+        let _s = probe::span(probe::Phase::Camera);
         self.step_camera();
     }
 
@@ -2269,7 +2312,17 @@ impl Game {
     /// Node world matrices (metres) and the placement transform for fighter `i` (as shown: the replay's
     /// frame while one plays), the head turned to the opponent when it follows.
     pub fn pose(&self, i: usize) -> (Vec<Mat4>, Mat4) {
-        let (mut pose, place) = self.pose_animated(i);
+        probe::count(probe::Count::GamePoseFull, 1);
+        let (pose, place) = self.pose_animated(i);
+        (self.layer_pose(i, pose, place), place)
+    }
+
+    /// The layers over an animated pose (head split/turn, wolves, face, hands,
+    /// wings, looks), moved verbatim out of `pose` (round 31) so `spheres` can
+    /// layer the pose it already computed instead of posing again from the
+    /// same `&self`. The picture is identical by construction.
+    fn layer_pose(&self, i: usize, mut pose: Vec<Mat4>, place: Mat4) -> Vec<Mat4> {
+        let _t = probe::span(probe::Phase::PoseLayers);
         let nodes = &self.bodies[i].character.nodes;
         if !self.bodies[i].bones.is_empty() && head::TagLook::fits(|n| nodes.get(n)?.parent) {
             head::split_neck(nodes, &mut pose);
@@ -2293,7 +2346,7 @@ impl Game {
                 head::set_local(&self.bodies[i].character.nodes, &mut pose, n, rot);
             }
         }
-        (pose, place)
+        pose
     }
 
     /// The clip fighter `i` shows (clip index, borrowed from the opponent), for [`SecondaryBlend`].
@@ -2310,6 +2363,8 @@ impl Game {
 
     /// The pose as animated.
     fn pose_animated(&self, i: usize) -> (Vec<Mat4>, Mat4) {
+        let _t = probe::span(probe::Phase::PoseAnimated);
+        probe::count(probe::Count::GamePoseAnimated, 1);
         // (live, a borrowed clip is its owner's, as `clip` took it: in Force's co-op, any foe's)
         let (shown, other) = self.display.map_or_else(|| (self.snapshot(i), self.clip_owner(i)), |d| (d[i], &self.bodies[1 - i]));
         let (mut pose, place) = shown_pose(&self.bodies[i], other, &shown);
@@ -2370,9 +2425,14 @@ impl Game {
                 let (pose, place) = self.pose(i);
                 return volumes(&self.bodies[i], &pose, place);
             }
+            // (round 31: one `pose_animated`, layered for `slots[0]`. Before,
+            // `pose(i)` re-ran `pose_animated(i)` from the same `&self` — no
+            // interior mutability in the pose path, `snapshot`/`clip_owner`
+            // are `&self` with no RNG — so the second result equalled the
+            // first bit for bit and layering the retained pose is identical.)
             let (pose, place) = self.pose_animated(i);
             let mut v = volumes(&self.bodies[i], &pose, place);
-            v.slots[0] = volumes(&self.bodies[i], &self.pose(i).0, place).slots[0];
+            v.slots[0] = volumes(&self.bodies[i], &self.layer_pose(i, pose, place), place).slots[0];
             v
         })
     }
@@ -2560,6 +2620,7 @@ pub fn turn_head(b: &Body, pose: &mut [Mat4], local: Mat3) {
 
 /// A body's collision volumes for a pose (game units).
 pub fn volumes(body: &Body, pose: &[Mat4], place: Mat4) -> BodyVolumes {
+    probe::count(probe::Count::Volumes, 1);
     // Tekken Tag's slots (0x3AFAA0, 0x34EF20): each on its parent slot at the game's place for it, turned as the parent
     // (the drawn skeleton's bones are other lengths for a few bodies); then the strike slots past them, those the body
     // does not set at the origin (their matrices stay cleared)

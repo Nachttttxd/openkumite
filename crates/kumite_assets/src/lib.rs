@@ -8,6 +8,7 @@
 //! Space: glTF metres, y up (the converters already applied the original hardware → glTF axis change).
 
 pub mod avi;
+pub mod probe;
 
 use anyhow::{bail, Context, Result};
 use glam::{Mat4, Quat, Vec3};
@@ -486,6 +487,9 @@ impl Character {
     /// World matrix of every node for frame `frame` of clip `clip` (rest pose for nodes without a track).
     /// `lock_root_xz` removes horizontal root motion (the simulation moves the fighter itself).
     pub fn pose(&self, clip: usize, frame: usize, lock_root_xz: bool) -> Vec<Mat4> {
+        // (round 31: exact-repeat counting for the game-step probe; off by
+        // default, one relaxed load when off, nothing reads it back)
+        crate::probe::note_pose(self.nodes.len(), std::ptr::from_ref(self) as usize, 0, clip, frame, lock_root_xz);
         let c = &self.clips[clip];
         let f = frame.min(c.frames.saturating_sub(1));
         let mut world = vec![Mat4::IDENTITY; self.nodes.len()];
@@ -510,6 +514,7 @@ impl Character {
     /// node name (the original's skeletons share their joint names); bones the other character lacks keep their
     /// rest pose, and only the root takes the other clip's translation (bone lengths stay this character's).
     pub fn pose_from(&self, other: &Character, clip: usize, frame: usize, lock_root_xz: bool) -> Vec<Mat4> {
+        crate::probe::note_pose(self.nodes.len(), std::ptr::from_ref(self) as usize, std::ptr::from_ref(other) as usize, clip, frame, lock_root_xz);
         let c = &other.clips[clip];
         let f = frame.min(c.frames.saturating_sub(1));
         let mut world = vec![Mat4::IDENTITY; self.nodes.len()];
