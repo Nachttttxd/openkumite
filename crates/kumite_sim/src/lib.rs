@@ -3126,6 +3126,12 @@ impl Walls {
     }
 }
 
+/// The x/z-only correction for a root entering a blocked cell from a free one. `None` walls never stop a fighter.
+fn wall_correction(walls: Option<&Walls>, now: Vec3, before: Vec3) -> Option<Vec3> {
+    let walls = walls?;
+    (walls.blocked(now) && !walls.blocked(before)).then(|| Vec3::new(before.x - now.x, 0.0, before.z - now.z))
+}
+
 /// Who can be K.O.'d to end the round.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum KoRule {
@@ -4043,15 +4049,14 @@ impl Fight {
     /// An arena with walls: a fighter whose root moved into a blocked cell stays where it was (on the floor plan;
     /// its height moves on). Whether one was stopped.
     fn keep_off_walls(&mut self, before: [Vec3; 2]) -> bool {
-        let Some(w) = self.walls.clone() else { return false };
+        let Some(w) = self.walls.as_deref() else { return false };
         let mut stopped = false;
         for (f, b) in self.fighters.iter_mut().zip(before) {
             let now = f.root();
-            if !w.blocked(now) || w.blocked(b) {
-                continue;
+            if let Some(delta) = wall_correction(Some(w), now, b) {
+                f.position += delta;
+                stopped = true;
             }
-            f.position += Vec3::new(b.x - now.x, 0.0, b.z - now.z);
-            stopped = true;
         }
         stopped
     }
@@ -5073,6 +5078,23 @@ pub(crate) fn step_objects(objects: &mut objects::Objects, gd: &GameData, fighte
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wall_correction_restores_only_entries_from_free_cells_and_preserves_height() {
+        let walls = Walls { origin: [0.0, 0.0], cell: 1.0, size: [2, 1], rows: vec![vec![0b10]] };
+        let before = Vec3::new(500.0, 300.0, 500.0);
+        let now = Vec3::new(1500.0, 900.0, 500.0);
+        assert!(walls.blocked(now));
+        assert!(!walls.blocked(before));
+        assert_eq!(wall_correction(Some(&walls), now, before), Some(Vec3::new(-1000.0, 0.0, 0.0)));
+        assert_eq!(now + wall_correction(Some(&walls), now, before).unwrap(), Vec3::new(500.0, 900.0, 500.0));
+
+        assert_eq!(wall_correction(Some(&walls), now, now), None, "a blocked prior root is not restored");
+        let outside = Vec3::new(2500.0, 0.0, 500.0);
+        assert!(walls.blocked(outside), "off-grid roots count as blocked");
+        assert_eq!(wall_correction(Some(&walls), outside, before), Some(Vec3::new(-2000.0, 0.0, 0.0)));
+        assert_eq!(wall_correction(None, now, before), None, "without configured walls there is no correction");
+    }
 
     #[test]
     fn tekken_tags_root_is_scaled_and_cut_as_the_ps2s() {

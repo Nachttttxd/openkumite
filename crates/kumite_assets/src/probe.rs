@@ -125,7 +125,7 @@ impl Phase {
     }
 }
 
-pub const COUNTS: usize = 15;
+pub const COUNTS: usize = 16;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Count {
@@ -152,6 +152,9 @@ pub enum Count {
     SpringSlots,
     /// Hands whose finger mix was skipped as settled, weight 0 (round 38).
     HandsSettled,
+    /// Live effect objects when `Objects::step` ran (round 40, DeepSeek
+    /// objects/vfx audit: the objects phase's denominator).
+    ObjectsLive,
 }
 
 impl Count {
@@ -172,6 +175,7 @@ impl Count {
             Self::SoundEvents => "SoundEvents",
             Self::SpringSlots => "SpringSlots",
             Self::HandsSettled => "HandsSettled",
+            Self::ObjectsLive => "ObjectsLive",
         }
     }
 }
@@ -451,6 +455,16 @@ pub fn render(s: &Sample) -> Option<String> {
         max_ms(Phase::Springs),
         per_step(Count::HandsSettled),
         max_ms(Phase::Hands),
+    ));
+    // Objects/vfx cadence (round 40): objects-step calls and live effect
+    // objects per step with its worst step, and the dust spawn's calls/max.
+    out.push_str(&format!(
+        " | objects/step: calls {:.1}, live {:.1}, max {:.2} ms | dust/step: calls {:.1}, max {:.2} ms",
+        s.hits[Phase::Objects.index()] as f64 / steps as f64,
+        per_step(Count::ObjectsLive),
+        max_ms(Phase::Objects),
+        s.hits[Phase::Dust.index()] as f64 / steps as f64,
+        max_ms(Phase::Dust),
     ));
     Some(out.trim_end().to_owned())
 }

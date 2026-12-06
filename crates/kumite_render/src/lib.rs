@@ -701,8 +701,35 @@ pub fn off_screen_guarded([lo, hi]: [Vec3; 2], place: Mat4, view_proj: Mat4, gua
     if !(lo.is_finite() && hi.is_finite() && place.is_finite() && view_proj.is_finite()) {
         return false;
     }
+    off_screen_with_clip([lo, hi], view_proj * place, guard)
+}
+
+/// Reusable exact-input transform for a set of bounds tested against the same `place` and camera.
+/// Construction preserves the original finite-input guard and multiplication order; only the
+/// repeated `view_proj * place` product is hoisted out of per-copy/per-mesh cull tests
+/// (round 40, Manus strip-cull job).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct OffScreenTransform {
+    clip_from_local: Mat4,
+    inputs_finite: bool,
+}
+
+impl OffScreenTransform {
+    pub(crate) fn new(place: Mat4, view_proj: Mat4) -> Self {
+        let inputs_finite = place.is_finite() && view_proj.is_finite();
+        Self { clip_from_local: if inputs_finite { view_proj * place } else { Mat4::ZERO }, inputs_finite }
+    }
+
+    pub(crate) fn off_screen(self, bounds: [Vec3; 2], guard: f32) -> bool {
+        if !self.inputs_finite || !(bounds[0].is_finite() && bounds[1].is_finite()) {
+            return false;
+        }
+        off_screen_with_clip(bounds, self.clip_from_local, guard)
+    }
+}
+
+fn off_screen_with_clip([lo, hi]: [Vec3; 2], m: Mat4, guard: f32) -> bool {
     let guard = if guard.is_finite() && guard >= 1.0 { guard } else { CULL_GUARD };
-    let m = view_proj * place;
     // bit 0/1: left/right of the picture, bit 2/3: below/above, bit 4: before the near plane, bit 5:
     // past the far one (z lives in 0..w). A corner proves "outside" only when w > 0; a corner at
     // w <= 0 clears every bit (the mesh straddles or is behind the camera). The guard widens the
@@ -798,8 +825,8 @@ pub fn build_strips(statics: &[StaticMesh], sky: &[StaticMesh], strips: &mut Vec
 /// DeepSeek reply #2, MEASURE-FIRST): the same predicate the would-cull count uses, run
 /// per strip inside the strips pass. The cull is gated behind `STRIP_CELL_CULL`
 /// below (enabled round 27) and the `no_strip_cell_cull` A/B toggle.
-fn strip_cell_culled(m: &StaticMesh, win: &cell_cull::CellWindow, floor: Mat4, view_proj: Mat4) -> bool {
-    cell_cull::cell_mesh_off(m.bounds, m.cell_span, win, floor, view_proj)
+fn strip_cell_culled(m: &StaticMesh, cull: &cell_cull::PreparedFrameCull) -> bool {
+    cull.off(m.bounds, m.cell_span)
 }
 
 /// (Round 27: enabled — the round-26 probe showed 73–89% of static strips would be culled
@@ -3304,7 +3331,15 @@ impl Renderer {
             let strip_probe = if !tog.strips && !strips.is_empty() {
                 let cell_window = cell_cull::CellWindow::from_globals(g.floor_cell, g.floor_window, g.floor_centre, 0.0);
                 let grass_lattice = cam.grass.map(|gr| gr.moves.iter().map(|mv| (mv[0] * mv[0] + mv[1] * mv[1] + mv[2] * mv[2]).sqrt()).fold(0.0, f32::max));
-                let mut strip_cull_probe = (0usize, 0usize, std::time::Duration::ZERO); // (culled, static_strips, predicate CPU)
+                // (round 40, Manus strip-cull job: the predicate timing below was two
+                // unconditional `Instant::now` per strip per frame; time it only
+                // while the profiler is on, as every other probe here does)
+                let measure_strip_cull = self.profiler.is_some();
+                // (round 40, Manus: prepare view_proj * floor once for every strip
+                // check in this pass, merged members and individual strips alike)
+                let cull_prepare_t0 = measure_strip_cull.then(std::time::Instant::now);
+                let strip_cull = cell_cull::FrameCull { view_proj, place: cam.floor, window: cell_window, grass_lattice }.prepare();
+                let mut strip_cull_probe = (0usize, 0usize, cull_prepare_t0.map_or(std::time::Duration::ZERO, |t0| t0.elapsed())); // (culled, static_strips, predicate CPU)
                 let mut draw_strips = |pass: &mut wgpu::RenderPass<'static>| {
                     pass.set_bind_group(0, &self.globals_group, &[]);
                     // (round 14: the strips repeat pipelines — a stage_blends entry is shared by
@@ -3326,11 +3361,11 @@ impl Renderer {
                                         break;
                                     }
                                     let m = &statics[member];
-                                    let mut w = cell_window;
-                                    w.grass_pad = grass_lattice.map_or(0.0, |l| l + m.bounds[1].y.max(0.0));
-                                    let cull_t0 = std::time::Instant::now();
-                                    let culled = strip_cell_culled(m, &w, cam.floor, view_proj);
-                                    strip_cull_probe.2 += cull_t0.elapsed();
+                                    let cull_t0 = measure_strip_cull.then(std::time::Instant::now);
+                                    let culled = strip_cell_culled(m, &strip_cull);
+                                    if let Some(t0) = cull_t0 {
+                                        strip_cull_probe.2 += t0.elapsed();
+                                    }
                                     if culled {
                                         would_cull += 1;
                                         if STRIP_CELL_CULL && !tog.no_strip_cell_cull {
@@ -3372,11 +3407,11 @@ impl Renderer {
                         // are skipped by the pipeline match below and are never passed here.)
                         if base == 0 {
                             strip_cull_probe.1 += 1;
-                            let mut w = cell_window;
-                            w.grass_pad = grass_lattice.map_or(0.0, |l| l + m.bounds[1].y.max(0.0));
-                            let cull_t0 = std::time::Instant::now();
-                            let culled = strip_cell_culled(m, &w, cam.floor, view_proj);
-                            strip_cull_probe.2 += cull_t0.elapsed();
+                            let cull_t0 = measure_strip_cull.then(std::time::Instant::now);
+                            let culled = strip_cell_culled(m, &strip_cull);
+                            if let Some(t0) = cull_t0 {
+                                strip_cull_probe.2 += t0.elapsed();
+                            }
                             if culled {
                                 strip_cull_probe.0 += 1;
                                 if STRIP_CELL_CULL && !tog.no_strip_cell_cull {

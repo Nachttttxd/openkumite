@@ -1797,6 +1797,17 @@ impl Game {
         for landing in [true, false] {
             for i in [0, 1, 3] {
                 let Some(f) = self.fight.actor(i) else { continue };
+                // (round 40, DeepSeek objects/vfx audit: no matching effect, no
+                // collect allocation and no bone pose — the common step)
+                let any = f.effects.iter().any(|e| match *e {
+                    kumite_sim::MoveEffect::LandingImpact => landing,
+                    kumite_sim::MoveEffect::GroundImpact => !landing,
+                    kumite_sim::MoveEffect::AtBone { op: 0xA, .. } => !landing,
+                    _ => false,
+                });
+                if !any {
+                    continue;
+                }
                 let root = f.root();
                 let bone = |slot: u32| {
                     let node = self.body_of(i)?.character.nodes.iter().position(|n| BONE_SLOTS.get(slot as usize) == Some(&n.name.as_str()))?;
@@ -1847,6 +1858,9 @@ impl Game {
         }
         if let Some((striking, struck)) = self.fight.objects.pending.take() {
             let _s = probe::span(probe::Phase::Objects);
+            // (round 40, DeepSeek objects/vfx audit: live effect objects beside
+            // the objects phase's calls/max, so its cost has a denominator)
+            probe::count(probe::Count::ObjectsLive, self.fight.objects.list.len() as u64);
             self.place_burns();
             self.fight.objects.step(&striking, &struck, false);
         }
