@@ -580,6 +580,7 @@ impl TagGame {
                 let _s = probe::span(probe::Phase::AiThink);
                 ai.think(&self.ai_data, &mut self.ai_rng, &s)
             } else {
+                probe::count(probe::Count::AiDeadSkips, 1);
                 Pad::default()
             };
         }

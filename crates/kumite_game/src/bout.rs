@@ -1169,6 +1169,7 @@ impl Bout {
                     let _s = crate::probe::span(crate::probe::Phase::AiThink);
                     ai.think(&self.ai_data, &mut self.ai_rng, &sight(i))
                 } else {
+                    crate::probe::count(crate::probe::Count::AiDeadSkips, 1);
                     Pad::default()
                 };
             }
@@ -1182,22 +1183,34 @@ impl Bout {
                 let facing_right = (e.root() - f.fighters[0].root()).dot(f.screen_right) < 0.0;
                 Sight { gd: &f.data, me: e, op: &f.fighters[0], facing_right, opp_chest: chest[0].max(1425.0), ball: None, force: None, melee: false, partner: None }
             };
-            ai.prepare(&self.ai_data, &mut self.ai_rng, &s);
+            {
+                let _s = crate::probe::span(crate::probe::Phase::AiPrepare);
+                ai.prepare(&self.ai_data, &mut self.ai_rng, &s);
+            }
+            let _s = crate::probe::span(crate::probe::Phase::AiThink);
             extra_pad = ai.think(&self.ai_data, &mut self.ai_rng, &s);
         }
         self.game.extra_pad = extra_pad;
         // Ball 2 ON 2: the players' partner
         if let (Some(ai), Some(_)) = (self.partner_cpu.as_mut(), f.partner.as_deref().filter(|p| p.health > 0)) {
             let s = sight(3);
-            ai.prepare(&self.ai_data, &mut self.ai_rng, &s);
+            {
+                let _s = crate::probe::span(crate::probe::Phase::AiPrepare);
+                ai.prepare(&self.ai_data, &mut self.ai_rng, &s);
+            }
+            let _s = crate::probe::span(crate::probe::Phase::AiThink);
             self.game.partner_pad = ai.think(&self.ai_data, &mut self.ai_rng, &s);
         }
         // Force for more than two: the soldiers and bosses of the wider melee
         for (k, cpu) in self.more_cpu.iter_mut().enumerate() {
             let (Some(ai), Some(_)) = (cpu.as_mut(), f.actor(4 + k).filter(|a| !a.inactive && a.health > 0)) else { continue };
             let s = sight(4 + k);
-            ai.prepare(&self.ai_data, &mut self.ai_rng, &s);
+            {
+                let _s = crate::probe::span(crate::probe::Phase::AiPrepare);
+                ai.prepare(&self.ai_data, &mut self.ai_rng, &s);
+            }
             if let Some(pad) = self.game.more_pad.get_mut(k) {
+                let _s = crate::probe::span(crate::probe::Phase::AiThink);
                 *pad = ai.think(&self.ai_data, &mut self.ai_rng, &s);
             }
         }

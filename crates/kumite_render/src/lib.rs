@@ -3427,13 +3427,18 @@ impl Renderer {
         let draw_skinned = |pass: &mut wgpu::RenderPass<'static>, models: &[&SkinnedModel], stats: &mut RenderStats, calls: &mut crate::diag::CallBreakdown| {
             pass.set_pipeline(&pipes.skinned_pipeline);
             for m in models {
-                pass.set_bind_group(1, m.texture.group(smooth), &[]);
-                pass.set_bind_group(2, &m.bones_group, &[]);
-                pass.set_vertex_buffer(0, m.vbuf.slice(..));
-                pass.set_index_buffer(m.ibuf.slice(..), wgpu::IndexFormat::Uint32);
-                pass.draw_indexed(0..m.blend_from, 0, 0..1);
-                stats.draw_calls += 1;
-                calls.fighters += 1;
+                // (round 36, Manus submit-audit2: a model whose primitives are all blended has an
+                // empty opaque range — skip its setters and draw; triangles still count, the
+                // blended layers below draw them)
+                if m.blend_from > 0 {
+                    pass.set_bind_group(1, m.texture.group(smooth), &[]);
+                    pass.set_bind_group(2, &m.bones_group, &[]);
+                    pass.set_vertex_buffer(0, m.vbuf.slice(..));
+                    pass.set_index_buffer(m.ibuf.slice(..), wgpu::IndexFormat::Uint32);
+                    pass.draw_indexed(0..m.blend_from, 0, 0..1);
+                    stats.draw_calls += 1;
+                    calls.fighters += 1;
+                }
                 stats.triangles += m.count / 3;
             }
             // (Law's satin: the environment-mapped opaque layer, multiplied by the next one's alpha, the third added)
@@ -3756,7 +3761,7 @@ impl Renderer {
                     calls.glow += 1;
                 }
                 pass.set_pipeline(&gp.skinned_pipeline);
-                for m in models {
+                for m in models.iter().filter(|m| m.blend_from > 0) {
                     pass.set_bind_group(1, m.texture.group(smooth), &[]);
                     pass.set_bind_group(2, &m.bones_group, &[]);
                     pass.set_vertex_buffer(0, m.vbuf.slice(..));

@@ -125,7 +125,7 @@ impl Phase {
     }
 }
 
-pub const COUNTS: usize = 11;
+pub const COUNTS: usize = 12;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Count {
@@ -140,6 +140,9 @@ pub enum Count {
     TagPoseFull,
     TagPoseAnimated,
     Volumes,
+    /// CPU fighters whose think was skipped because they are dead (round 36,
+    /// DeepSeek AI-step audit: cadence vs decisions, without touching the AI).
+    AiDeadSkips,
 }
 
 impl Count {
@@ -156,6 +159,7 @@ impl Count {
             Self::TagPoseFull => "TagPoseFull",
             Self::TagPoseAnimated => "TagPoseAnimated",
             Self::Volumes => "Volumes",
+            Self::AiDeadSkips => "AiDeadSkips",
         }
     }
 }
@@ -405,6 +409,15 @@ pub fn render(s: &Sample) -> Option<String> {
         per_step(Count::TagPoseAnimated),
         per_step(Count::Volumes),
     ));
+    // AI cadence (round 36): prepare/think calls per step from the phase hits,
+    // dead-fighter think skips from the count. Calls >> steps means several
+    // CPUs think per step; dead skips name the already-skipped share.
+    out.push_str(&format!(
+        " | ai/step: prepare {:.1}, think {:.1}, dead-skips {:.1}",
+        s.hits[Phase::AiPrepare.index()] as f64 / steps as f64,
+        s.hits[Phase::AiThink.index()] as f64 / steps as f64,
+        per_step(Count::AiDeadSkips),
+    ));
     Some(out.trim_end().to_owned())
 }
 
@@ -438,6 +451,7 @@ mod tests {
         assert!(text.contains("spheres 1.00 ms (12%)"), "{text}");
         assert!(text.contains("other 3.00 ms (38%)"), "{text}");
         assert!(text.contains("| pose-animated 0.50 ms"), "{text}");
+        assert!(text.contains("ai/step: prepare 0.0, think 0.0, dead-skips 0.0"), "{text}");
     }
 
     #[test]

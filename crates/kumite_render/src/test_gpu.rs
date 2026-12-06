@@ -810,4 +810,35 @@ mod gpu_tests {
         assert!(!cell_mesh_off([glam::Vec3::ZERO, glam::Vec3::ONE], Some(CellSpan::UNBOUNDED), &win, glam::Mat4::IDENTITY, glam::Mat4::IDENTITY));
         assert!(!cell_mesh_off([glam::Vec3::ZERO, glam::Vec3::ONE], None, &win, glam::Mat4::IDENTITY, glam::Mat4::IDENTITY));
     }
+
+    /// Round 36 (Manus submit-audit2): a skinned model whose primitives are all blended
+    /// (`blend_from == 0`) records no opaque draw — only its two blended-layer draws —
+    /// while triangle accounting still counts the whole model. (Skips with no adapter.)
+    #[test]
+    fn all_blended_model_skips_the_empty_opaque_draw() {
+        let Some((mut renderer, log)) = pollster::block_on(capture_validation()) else {
+            eprintln!("no adapter: skipping the all-blended model test");
+            return;
+        };
+        let tex = renderer.texture(2, 2, &[255, 0, 0, 255, 0, 255, 0, 255, 255, 0, 0, 255, 0, 0, 255, 255]);
+        let verts = [
+            crate::SkinVertex { pos: [-1.0, 0.0, 0.0], uv: [0.0, 0.0], joints: [0; 4], weights: [1.0, 0.0, 0.0, 0.0], normal: [0.0, 0.0, 1.0], look: [0.0; 4] },
+            crate::SkinVertex { pos: [1.0, 0.0, 0.0], uv: [1.0, 0.0], joints: [0; 4], weights: [1.0, 0.0, 0.0, 0.0], normal: [0.0, 0.0, 1.0], look: [0.0; 4] },
+            crate::SkinVertex { pos: [1.0, 2.0, 0.0], uv: [1.0, 1.0], joints: [0; 4], weights: [1.0, 0.0, 0.0, 0.0], normal: [0.0, 0.0, 1.0], look: [0.0; 4] },
+            crate::SkinVertex { pos: [-1.0, 2.0, 0.0], uv: [0.0, 1.0], joints: [0; 4], weights: [1.0, 0.0, 0.0, 0.0], normal: [0.0, 0.0, 1.0], look: [0.0; 4] },
+        ];
+        let indices = [0u32, 1, 2, 0, 2, 3];
+        let model = renderer.skinned(&verts, &indices, 0, [0, 0], tex);
+        let cam = crate::Camera::new(glam::Vec3::new(0.0, 1.0, 5.0), glam::Vec3::new(0.0, 1.0, 0.0), 0.8);
+        let models = [&model];
+        let rendered = renderer.render_with(&cam, &[], &[], &[], None, &models, None, &[], None);
+        let stats = rendered.expect("an all-blended model frame renders");
+        assert_eq!(stats.draw_calls, 2, "only the two blended-layer draws, no empty opaque draw");
+        assert_eq!(stats.triangles, 2, "triangle accounting still counts the whole model");
+        let device = renderer.device();
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        let errors = log.take();
+        assert!(errors.is_empty(), "validation errors on the headless device: {errors:?}");
+        drop(renderer);
+    }
 }
