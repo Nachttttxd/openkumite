@@ -1545,6 +1545,7 @@ impl Game {
             let side = screen_side(body, &pose, place, &self.camera.view).unwrap_or(f.side);
             Some(Sample { x: f.root().x.round() as i64, y: -(chest.y.round() as i64) - 290, z: -(f.root().z.round() as i64), side: side as i64 })
         };
+        let mut throw = None;
         std::array::from_fn(|i| {
             if let Some(s) = (self.fight.ball_doubles() && !stand(i) && stand(3 - i)).then(|| partner(3 - i)).flatten() {
                 return s;
@@ -1554,7 +1555,7 @@ impl Game {
             let f = &self.fight.fighters[i];
             // Tekken 3's: the root in a throw (either's +0x74) or on a move with flags bit 29, else the place (+0x0);
             // Tekken Tag's sampler picks its own
-            let throw = self.fight.fighters.iter().take(2).any(|f| f.chain != 0);
+            let throw = cached_or_init(&mut throw, || self.fight.fighters.iter().take(2).any(|f| f.chain != 0));
             let root = if self.camera.data().director.is_some() || throw || f.current_move(&self.fight.data).flags24.raw & 1 << 29 != 0 { f.root() } else { f.position };
             Sample { x: root.x.round() as i64, y: -(chest.y.round() as i64) - 290, z: -(root.z.round() as i64), side: f.side as i64 }
         })
@@ -1900,6 +1901,9 @@ impl Game {
         if let Some(mut s) = self.sound.take() {
             s.state.seed = self.fight.objects.seed;
             s.step(self);
+            // Round 37 (DeepSeek sound audit): events started per step, beside
+            // the Phase::Sound timing; the spike is the prize, not the average.
+            probe::count(probe::Count::SoundEvents, s.heard.len() as u64);
             self.fight.objects.seed = s.state.seed;
             self.sound = Some(s);
         }
@@ -2874,6 +2878,10 @@ pub fn parse_script(s: &str) -> Result<Vec<Pad>> {
     Ok(out)
 }
 
+fn cached_or_init<T: Copy>(cache: &mut Option<T>, init: impl FnOnce() -> T) -> T {
+    *cache.get_or_insert_with(init)
+}
+
 #[cfg(test)]
 mod send_checks {
     // Compile-time only (round 24, from Claude's reply #7): fails to build if Actor/Body/Moveset
@@ -2912,5 +2920,23 @@ mod game_data_cache_tests {
         let retried = cached_value(&cache, PathBuf::from("c"), || Ok(13))?;
         assert_eq!(*retried, 13);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod camera_sample_cache_tests {
+    #[test]
+    fn reused_camera_predicate_is_evaluated_once() {
+        let mut cached = None;
+        let mut evaluations = 0;
+        assert!(super::cached_or_init(&mut cached, || {
+            evaluations += 1;
+            true
+        }));
+        assert!(super::cached_or_init(&mut cached, || {
+            evaluations += 1;
+            false
+        }));
+        assert_eq!(evaluations, 1);
     }
 }

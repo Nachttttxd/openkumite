@@ -125,7 +125,7 @@ impl Phase {
     }
 }
 
-pub const COUNTS: usize = 12;
+pub const COUNTS: usize = 13;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Count {
@@ -143,6 +143,9 @@ pub enum Count {
     /// CPU fighters whose think was skipped because they are dead (round 36,
     /// DeepSeek AI-step audit: cadence vs decisions, without touching the AI).
     AiDeadSkips,
+    /// Sounds started by `Game::step_sound` (round 37, DeepSeek sound audit:
+    /// events/step beside the sound phase's average and max).
+    SoundEvents,
 }
 
 impl Count {
@@ -160,6 +163,7 @@ impl Count {
             Self::TagPoseAnimated => "TagPoseAnimated",
             Self::Volumes => "Volumes",
             Self::AiDeadSkips => "AiDeadSkips",
+            Self::SoundEvents => "SoundEvents",
         }
     }
 }
@@ -418,6 +422,19 @@ pub fn render(s: &Sample) -> Option<String> {
         s.hits[Phase::AiThink.index()] as f64 / steps as f64,
         per_step(Count::AiDeadSkips),
     ));
+    // Sound cadence + spike (round 37): calls/events per step and the worst
+    // single sound step in the window (max_us was tracked but never shown);
+    // camera/heads/faces worst steps beside it (Manus camera/heads audit).
+    let max_ms = |p: Phase| s.max_us[p.index()] as f64 / 1000.0;
+    out.push_str(&format!(
+        " | sound/step: calls {:.1}, events {:.1}, max {:.2} ms | step-max: camera {:.2} ms, heads {:.2} ms, faces {:.2} ms",
+        s.hits[Phase::Sound.index()] as f64 / steps as f64,
+        per_step(Count::SoundEvents),
+        max_ms(Phase::Sound),
+        max_ms(Phase::Camera),
+        max_ms(Phase::Heads),
+        max_ms(Phase::Faces),
+    ));
     Some(out.trim_end().to_owned())
 }
 
@@ -452,6 +469,8 @@ mod tests {
         assert!(text.contains("other 3.00 ms (38%)"), "{text}");
         assert!(text.contains("| pose-animated 0.50 ms"), "{text}");
         assert!(text.contains("ai/step: prepare 0.0, think 0.0, dead-skips 0.0"), "{text}");
+        assert!(text.contains("sound/step: calls 0.0, events 0.0, max 0.00 ms"), "{text}");
+        assert!(text.contains("step-max: camera 0.00 ms, heads 0.00 ms, faces 0.00 ms"), "{text}");
     }
 
     #[test]
