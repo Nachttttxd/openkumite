@@ -19,7 +19,7 @@
 //! already in the ledger. `kumite_batch_ab.txt` always forces a run regardless.
 
 /// Bump when a round changes batching and the A/B must re-verify every stage once.
-pub const LEDGER_VERSION: u32 = 41; // round 41: prepared strip cull transform — stages re-verify once
+pub const LEDGER_VERSION: u32 = 42; // round 42: fused static-vertex metadata summary — stages re-verify once
 
 /// What the gate decided for one stage load.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

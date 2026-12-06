@@ -599,7 +599,8 @@ struct Spin {
     group: wgpu::BindGroup,
 }
 
-/// The points' lowest and highest corners.
+/// The points' lowest and highest corners. (Reference for the fused summary's differential test.)
+#[cfg(test)]
 fn bounds(vertices: &[StaticVertex]) -> [Vec3; 2] {
     vertices.iter().fold([Vec3::splat(f32::MAX), Vec3::splat(f32::MIN)], |[lo, hi], v| [lo.min(Vec3::from(v.pos)), hi.max(Vec3::from(v.pos))])
 }
@@ -845,10 +846,55 @@ fn top_n_by_triangles(mut sizes: Vec<(usize, usize)>, n: usize) -> Vec<(usize, u
     sizes
 }
 
-/// Whether the points lie level ([`StaticMesh::flat`]).
+/// Whether the points lie level ([`StaticMesh::flat`]). (Reference for the fused summary's differential test.)
+#[cfg(test)]
 fn level(vertices: &[StaticVertex]) -> bool {
     let [lo, hi] = bounds(vertices);
     hi.y - lo.y <= 0.01 * (hi.x - lo.x).max(hi.z - lo.z)
+}
+
+/// Static-mesh metadata that is computed together during stage loading.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct StaticVertexSummary {
+    flat: bool,
+    bounds: [Vec3; 2],
+    cells: bool,
+    cell_span: Option<cell_cull::CellSpan>,
+}
+
+/// Compute the four per-vertex summaries in one pass rather than rescanning the same
+/// converted stage vertices for level, bounds, cell presence, and cell span.
+fn summarize_static_vertices(vertices: &[StaticVertex]) -> StaticVertexSummary {
+    let (mut lo, mut hi) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
+    let (mut cell_lo, mut cell_hi) = ([f32::INFINITY; 2], [f32::NEG_INFINITY; 2]);
+    let (mut has_cells, mut has_cell_vertices, mut plain, mut valid_cell_span) = (false, false, false, true);
+
+    for vertex in vertices {
+        let pos = Vec3::from(vertex.pos);
+        lo = lo.min(pos);
+        hi = hi.max(pos);
+
+        let c = vertex.cell;
+        has_cells |= c[3] > 0.5;
+        if !(c[0].is_finite() && c[1].is_finite() && c[3].is_finite()) {
+            valid_cell_span = false;
+        } else if c[3] > 0.5 {
+            has_cell_vertices = true;
+            cell_lo = [cell_lo[0].min(c[0]), cell_lo[1].min(c[1])];
+            cell_hi = [cell_hi[0].max(c[0]), cell_hi[1].max(c[1])];
+        } else {
+            plain = true;
+        }
+    }
+
+    let cell_span = if !valid_cell_span {
+        Some(cell_cull::CellSpan::UNBOUNDED)
+    } else if has_cell_vertices {
+        Some(cell_cull::CellSpan { lo: cell_lo, hi: cell_hi, plain })
+    } else {
+        None
+    };
+    StaticVertexSummary { flat: hi.y - lo.y <= 0.01 * (hi.x - lo.x).max(hi.z - lo.z), bounds: [lo, hi], cells: has_cells, cell_span }
 }
 
 impl StaticMesh {
@@ -2351,6 +2397,7 @@ impl Renderer {
     }
 
     pub fn static_mesh(&self, vertices: &[StaticVertex], indices: &[u32], texture: Arc<Texture>) -> StaticMesh {
+        let summary = summarize_static_vertices(vertices);
         StaticMesh {
             vbuf: self.buffer(bytemuck::cast_slice(vertices), wgpu::BufferUsages::VERTEX),
             ibuf: self.buffer(bytemuck::cast_slice(indices), wgpu::BufferUsages::INDEX),
@@ -2360,10 +2407,10 @@ impl Renderer {
             blend: 0,
             late: false,
             first: false,
-            flat: level(vertices),
-            bounds: bounds(vertices),
-            cells: vertices.iter().any(|v| v.cell[3] > 0.5),
-            cell_span: cell_cull::CellSpan::of(vertices.iter().map(|v| v.cell)),
+            flat: summary.flat,
+            bounds: summary.bounds,
+            cells: summary.cells,
+            cell_span: summary.cell_span,
             spin: None,
             generation: 0,
             sort_meter: std::cell::RefCell::new(crate::sort_cache::SortSkipMeter::default()),
@@ -2381,6 +2428,7 @@ impl Renderer {
     pub fn sorted_mesh(&self, vertices: &[StaticVertex], indices: &[u32], texture: Arc<Texture>) -> StaticMesh {
         let positions = vertices.iter().map(|v| Vec3::from_array(v.pos)).collect();
         let tris = indices.as_chunks::<3>().0.to_vec();
+        let summary = summarize_static_vertices(vertices);
         StaticMesh {
             vbuf: self.buffer(bytemuck::cast_slice(vertices), wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST),
             ibuf: self.buffer(bytemuck::cast_slice(indices), wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST),
@@ -2390,10 +2438,10 @@ impl Renderer {
             blend: 0,
             late: false,
             first: false,
-            flat: level(vertices),
-            bounds: bounds(vertices),
-            cells: vertices.iter().any(|v| v.cell[3] > 0.5),
-            cell_span: cell_cull::CellSpan::of(vertices.iter().map(|v| v.cell)),
+            flat: summary.flat,
+            bounds: summary.bounds,
+            cells: summary.cells,
+            cell_span: summary.cell_span,
             spin: None,
             generation: 0,
             sort_meter: std::cell::RefCell::new(crate::sort_cache::SortSkipMeter::default()),
@@ -4107,6 +4155,59 @@ mod test_gpu;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn metadata_test_vertex(pos: [f32; 3], cell: [f32; 4]) -> StaticVertex {
+        StaticVertex { pos, uv: [0.0; 2], color: [0.0; 4], cell, normal: [0.0; 4] }
+    }
+
+    fn assert_static_vertex_summary_matches_reference(vertices: &[StaticVertex]) {
+        let expected = StaticVertexSummary {
+            flat: level(vertices),
+            bounds: bounds(vertices),
+            cells: vertices.iter().any(|v| v.cell[3] > 0.5),
+            cell_span: cell_cull::CellSpan::of(vertices.iter().map(|v| v.cell)),
+        };
+        let actual = summarize_static_vertices(vertices);
+        assert_eq!(actual.flat, expected.flat);
+        assert_eq!(actual.bounds.map(|v| v.to_array().map(f32::to_bits)), expected.bounds.map(|v| v.to_array().map(f32::to_bits)));
+        assert_eq!(actual.cells, expected.cells);
+        assert_eq!(actual.cell_span, expected.cell_span);
+    }
+
+    #[test]
+    fn fused_static_vertex_summary_matches_reference_for_empty_varied_and_edge_inputs() {
+        assert_static_vertex_summary_matches_reference(&[]);
+        assert_static_vertex_summary_matches_reference(&[
+            metadata_test_vertex([f32::NAN, 1.0, 2.0], [0.0, 0.0, 0.0, 0.0]),
+            metadata_test_vertex([f32::INFINITY, -3.0, f32::NEG_INFINITY], [2.0, -1.0, 0.0, 1.0]),
+            metadata_test_vertex([4.0, 7.0, 8.0], [f32::NAN, 0.0, 0.0, 1.0]),
+            metadata_test_vertex([-2.0, 5.0, 3.0], [1.0, 4.0, 0.0, f32::INFINITY]),
+        ]);
+
+        let mut seed = 0xD1B5_4A32_D192_ED03u64;
+        let mut next = || {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            (seed >> 32) as u32
+        };
+        for len in 0..192 {
+            let mut vertices = Vec::with_capacity(len);
+            for i in 0..len {
+                let pos = [next() as i32 as f32 / 97.0, next() as i32 as f32 / 131.0, next() as i32 as f32 / 173.0];
+                let mut cell = [next() as i32 as f32 / 101.0, next() as i32 as f32 / 109.0, 0.0, if i % 3 == 0 { 1.0 } else { 0.0 }];
+                if i % 37 == 0 {
+                    cell[0] = f32::NAN;
+                }
+                if i % 41 == 0 {
+                    cell[1] = f32::INFINITY;
+                }
+                if i % 43 == 0 {
+                    cell[3] = f32::NEG_INFINITY;
+                }
+                vertices.push(metadata_test_vertex(pos, cell));
+            }
+            assert_static_vertex_summary_matches_reference(&vertices);
+        }
+    }
 
     /// Law-A's floor light (an added plane 360 m wide) is level, its lanterns' glow (51 m high) not: only those glow.
     #[test]
