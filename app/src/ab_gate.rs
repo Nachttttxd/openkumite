@@ -19,7 +19,7 @@
 //! already in the ledger. `kumite_batch_ab.txt` always forces a run regardless.
 
 /// Bump when a round changes batching and the A/B must re-verify every stage once.
-pub const LEDGER_VERSION: u32 = 38; // round 38: arena walker branch + settled-hands skip + springs/hands counts — stages re-verify once
+pub const LEDGER_VERSION: u32 = 39; // round 39: direct bone writes default (queue opt-in) — stages re-verify once
 
 /// What the gate decided for one stage load.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

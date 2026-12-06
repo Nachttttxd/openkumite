@@ -121,7 +121,7 @@ impl FrameProfiler {
 }
 
 /// Passes to skip, to bisect a slow frame on device. `true` = skip it.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PassToggles {
     pub statics: bool,
     pub strips: bool,
@@ -173,6 +173,40 @@ pub struct PassToggles {
     /// 0/11/2 (round-30 isolation convicted draw order there). `ordered` in the
     /// skip list turns it on; it is read at stage load, when the batches build.
     pub ordered: bool,
+    /// Bone-write route (round 39, submit-regression bisect): DEFAULT ON —
+    /// each changed model's bones go out as its own direct `write_buffer`
+    /// (the exact-unchanged skip still applies), as before the round-31
+    /// bone queue. The build-37 device log showed submit 25-32 ms with low
+    /// call counts after rounds 31-37; the queue's staging write + GPU
+    /// copies are a suspect, so direct is the default again and
+    /// `no_bone_per_mesh` in the skip list re-enables the round-31 queue
+    /// for the A/B pair. `bone_per_mesh` in the list is explicit default.
+    pub bone_per_mesh: bool,
+}
+
+impl Default for PassToggles {
+    fn default() -> Self {
+        Self {
+            statics: false,
+            strips: false,
+            glow: false,
+            floor_shadow: false,
+            fighters: false,
+            shadow_picture: false,
+            no_cull: false,
+            sky_per_mesh: false,
+            write_probe: false,
+            no_cell_cull: false,
+            no_strip_cell_cull: false,
+            anim_per_mesh: false,
+            mips_each: false,
+            no_shadow_cull: false,
+            no_shadow_cell_cull: false,
+            no_strip_batches: false,
+            ordered: false,
+            bone_per_mesh: true,
+        }
+    }
 }
 
 impl PassToggles {
@@ -198,6 +232,8 @@ impl PassToggles {
                 "no_shadow_cell_cull" => t.no_shadow_cell_cull = true,
                 "no_strip_batches" => t.no_strip_batches = true,
                 "ordered" => t.ordered = true,
+                "bone_per_mesh" => t.bone_per_mesh = true,
+                "no_bone_per_mesh" => t.bone_per_mesh = false,
                 other => return Err(format!("unknown pass {other:?}")),
             }
         }
@@ -240,6 +276,7 @@ impl PassToggles {
             ("no_shadow_cell_cull", self.no_shadow_cell_cull),
             ("no_strip_batches", self.no_strip_batches),
             ("ordered", self.ordered),
+            ("no_bone_per_mesh", !self.bone_per_mesh),
         ];
         all.iter().filter(|(_, on)| *on).map(|(name, _)| *name).collect()
     }
@@ -518,6 +555,8 @@ pub struct WriteCounters {
     pub bone_skipped: u64,
     pub bone_queued: u64,
     pub bone_direct: u64,
+    /// GPU copies recorded for queued bone writes (0 on the direct default).
+    pub bone_copies: u64,
 }
 
 impl WriteCounters {
@@ -525,7 +564,7 @@ impl WriteCounters {
         let n = f64::from(frames.max(1));
         let per = |x: u64| x as f64 / n;
         format!(
-            "queue writes per frame: {:.1} direct buffer + {:.1} queued ({:.1} KB) + {:.1} texture rects, {:.1} mip rebuilds ({:.1} levels); {:.1} unchanged spin matrices skipped; bones {:.1} skipped + {:.1} queued + {:.1} direct",
+            "queue writes per frame: {:.1} direct buffer + {:.1} queued ({:.1} KB) + {:.1} texture rects, {:.1} mip rebuilds ({:.1} levels); {:.1} unchanged spin matrices skipped; bones {:.1} skipped + {:.1} queued + {:.1} direct + {:.1} copies",
             per(self.direct),
             per(self.queued),
             per(self.queued_bytes) / 1024.0,
@@ -535,7 +574,8 @@ impl WriteCounters {
             per(self.spin_skipped),
             per(self.bone_skipped),
             per(self.bone_queued),
-            per(self.bone_direct)
+            per(self.bone_direct),
+            per(self.bone_copies)
         )
     }
 }
@@ -572,6 +612,11 @@ mod tests {
     fn ordered_toggle_is_off_by_default_and_parses() {
         assert!(!PassToggles::default().ordered);
         assert!(PassToggles::parse("ordered").unwrap().ordered);
+        // Round 39: direct bone writes are the default; the queue is opt-in.
+        assert!(PassToggles::default().bone_per_mesh);
+        assert!(!PassToggles::parse("no_bone_per_mesh").unwrap().bone_per_mesh);
+        assert!(PassToggles::parse("no_bone_per_mesh bone_per_mesh").unwrap().bone_per_mesh);
+        assert_eq!(PassToggles::parse("no_bone_per_mesh").unwrap().active_names(), ["no_bone_per_mesh"]);
         let t = PassToggles::parse("ordered,no_cull").unwrap();
         assert!(t.ordered && t.no_cull);
         assert_eq!(t.active_names(), ["no_cull", "ordered"]);
@@ -682,11 +727,22 @@ mod tests {
 
     #[test]
     fn write_counters_report_per_frame_averages() {
-        let c =
-            WriteCounters { direct: 20, queued: 100, queued_bytes: 20_480, texture_rects: 10, mip_rebuilds: 5, mip_levels: 40, spin_skipped: 30, bone_skipped: 40, bone_queued: 50, bone_direct: 10 };
+        let c = WriteCounters {
+            direct: 20,
+            queued: 100,
+            queued_bytes: 20_480,
+            texture_rects: 10,
+            mip_rebuilds: 5,
+            mip_levels: 40,
+            spin_skipped: 30,
+            bone_skipped: 40,
+            bone_queued: 50,
+            bone_direct: 10,
+            bone_copies: 20,
+        };
         let s = c.summary(10);
         assert!(
-            s.contains("2.0 direct buffer + 10.0 queued (2.0 KB) + 1.0 texture rects, 0.5 mip rebuilds (4.0 levels); 3.0 unchanged spin matrices skipped; bones 4.0 skipped + 5.0 queued + 1.0 direct"),
+            s.contains("2.0 direct buffer + 10.0 queued (2.0 KB) + 1.0 texture rects, 0.5 mip rebuilds (4.0 levels); 3.0 unchanged spin matrices skipped; bones 4.0 skipped + 5.0 queued + 1.0 direct + 2.0 copies"),
             "{s}"
         );
         assert!(WriteCounters::default().summary(0).contains("0.0 direct"));

@@ -79,6 +79,7 @@ struct WriteCounts {
     bone_skipped: AtomicU64,
     bone_queued: AtomicU64,
     bone_direct: AtomicU64,
+    bone_copies: AtomicU64,
 }
 
 /// What one `update_bones` call did (round 31): the exact bytes were already
@@ -2166,8 +2167,9 @@ impl Renderer {
     /// Round 31 (DeepSeek reply, verified): `place_people`'s per-person
     /// `write_buffer` was the scene-place cost (13.30 ms on stage 3, the
     /// per-call fixed cost rounds 28-29 convicted). Now: exact unchanged
-    /// bytes skip entirely; changed bytes gather into the bone queue for one
-    /// staging upload in the frame's encoder. The first write for a model
+    /// bytes skip entirely; changed bytes go direct per mesh by default
+    /// (round 39; `no_bone_per_mesh` gathers them into the bone queue for
+    /// one staging upload in the frame's encoder). The first write for a model
     /// and any length change go direct and reset the remembered bytes; a
     /// poisoned lock goes direct. Smooth motion still steps its state
     /// machine and materialises the blend before the byte compare, so its
@@ -2239,7 +2241,9 @@ impl Renderer {
     /// is made, as `queue_anim` does for animation writes. False: the caller
     /// writes it now.
     fn queue_bones(&self, dst: &wgpu::Buffer, bytes: &[u8]) -> bool {
-        if !Self::ANIM_CONSOLIDATE || self.toggles.anim_per_mesh {
+        // Round 39: direct per-mesh writes are the default (submit-regression
+        // bisect); only `no_bone_per_mesh` re-enables this queue.
+        if !Self::ANIM_CONSOLIDATE || self.toggles.anim_per_mesh || self.toggles.bone_per_mesh {
             return false;
         }
         let Ok(mut q) = self.bone_anim.lock() else { return false };
@@ -2262,6 +2266,8 @@ impl Renderer {
         bone_anim: &std::sync::Mutex<sky_upload::AnimQueue<wgpu::Buffer>>,
         staging_slot: &mut Option<wgpu::Buffer>,
         enc: &mut wgpu::CommandEncoder,
+        counts: &WriteCounts,
+        counting: bool,
     ) {
         let Ok(mut guard) = bone_anim.lock() else { return };
         let up = guard.for_encoder();
@@ -2282,6 +2288,9 @@ impl Renderer {
         queue.write_buffer(staging, 0, up.blob());
         for c in up.copies() {
             enc.copy_buffer_to_buffer(staging, c.src, &c.dst, c.dst_offset, c.len);
+            if counting {
+                counts.bone_copies.fetch_add(1, Relaxed);
+            }
         }
         guard.recorded();
     }
@@ -2466,6 +2475,7 @@ impl Renderer {
             bone_skipped: c.bone_skipped.swap(0, Relaxed),
             bone_queued: c.bone_queued.swap(0, Relaxed),
             bone_direct: c.bone_direct.swap(0, Relaxed),
+            bone_copies: c.bone_copies.swap(0, Relaxed),
         }
     }
 
@@ -3083,7 +3093,7 @@ impl Renderer {
         diag::mark(&mut self.profiler, "anim-upload");
         Self::record_anim_uploads(&self.device, &self.queue, &self.anim, &mut self.anim_staging, &mut enc);
         diag::mark(&mut self.profiler, "bone-upload");
-        Self::record_bone_uploads(&self.device, &self.queue, &self.bone_anim, &mut self.bone_staging, &mut enc);
+        Self::record_bone_uploads(&self.device, &self.queue, &self.bone_anim, &mut self.bone_staging, &mut enc, &self.counts, self.profiler.is_some());
         // the stage's fill (sRGB) in the frame's linear colour, else the default
         let fill = cam.background.map_or(self.clear, |c| {
             let lin = |v: u8| {
