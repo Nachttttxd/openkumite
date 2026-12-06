@@ -1702,12 +1702,13 @@ impl App {
 
     /// Whether a stage mesh of `blend` with these converted vertices goes into the batcher, and
     /// whether it is a floor-cell mesh. Only blend 0 (opaque) and 4 (cut-out) batch
-    /// (`static_batch::batchable`); a floor-cell mesh (any vertex's `cell.w > 0.5`) batches too
-    /// and its batch is never culled — the shader moves its vertices by whole windows, so a
-    /// batch's bounds would misjudge it (the same cell test `static_mesh` uses). Round 23: every
-    /// stage mesh on device has `cell.w > 0.5`, so excluding floor-cell meshes emptied the
-    /// batcher entirely (0 meshes in, 0 batches out, on every stage) while the stage held
-    /// thousands of meshes.
+    /// (`static_batch::batchable`); a floor-cell mesh (any vertex's `cell.w > 0.5`) batches too.
+    /// Round 23: every stage mesh on device has `cell.w > 0.5`, so excluding floor-cell meshes
+    /// emptied the batcher entirely (0 meshes in, 0 batches out, on every stage) while the stage
+    /// held thousands of meshes. Round 27: a floor-cell batch is no longer never culled — the
+    /// main pass drops it when the frame's cell cull says every member is off-screen; only the
+    /// floor-shadow pass keeps cell batches outright, because it renders to the shadow picture
+    /// rather than the screen.
     fn batch_cells(blend: u8, vertices: &[kumite_render::StaticVertex]) -> Option<bool> {
         if !kumite_render::static_batch::batchable(blend, false, false, false) {
             return None;
@@ -1715,20 +1716,18 @@ impl App {
         Some(vertices.iter().any(|v| v.cell[3] > 0.5))
     }
 
-    /// The batch grid cell size for a stage load (round 24, from Claude's reply #7): a batch
-    /// holding a floor-cell mesh is never culled — its bounds do not cover where the shader
-    /// moves it — so spatial tiles buy nothing and only add draw calls. When every input is a
-    /// floor-cell mesh (every stage on device: all 5616 of stage 0's meshes have cells == true),
-    /// use one tile (a huge finite cell size), so each material key becomes one batch per
-    /// 65,535 vertices instead of one per tile. (A huge size still splits a key in two when
-    /// its meshes straddle x/z = 0 — floor(-ε) is -1 — so "one tile" is at most two cells
-    /// per key; that is ~74 batches for stage 0, not thousands.)
-    fn batch_cell_size(all_cells: bool, bounds: &[[glam::Vec3; 2]], tiles: f32) -> f32 {
-        if all_cells {
-            1.0e9
-        } else {
-            kumite_render::static_batch::auto_cell_size(bounds, tiles)
-        }
+    /// The batch grid cell size for a stage load (round 27, Claude reply #10): tiles by cell
+    /// centre, ~reach/2 wide, so a batch's meshes sit in one cell window and the CPU cell cull
+    /// can drop whole batches. With a floor reach, the tile is `reach * cfg.reach_tile`, never
+    /// finer than the 1024-tile grid and clamped to 2..512 m; without one — or with
+    /// `reach_tile` 0 (`noreach`), which turns the reach path off — the size comes from the
+    /// stage's extent and the tile target, as before. The round-24 one-tile rule for
+    /// all-floor-cell stages is gone: it made one batch per material key, which the cell cull
+    /// could never drop (and its "at most two cells per key" claim was wrong — the plan tiles
+    /// in 3D, so a key can straddle up to 8 cells).
+    fn batch_cell_size(reach: Option<f32>, cfg: &kumite_render::static_batch::BatchConfig, bounds: &[[glam::Vec3; 2]]) -> f32 {
+        kumite_render::static_batch::reach_tile_size(reach, cfg.reach_tile, kumite_render::static_batch::auto_cell_size(bounds, kumite_render::static_batch::MAX_REACH_TILES))
+            .unwrap_or_else(|| kumite_render::static_batch::auto_cell_size(bounds, cfg.tiles))
     }
 
     /// A stage's meshes and the effect atlas (no fighters yet).
@@ -1954,10 +1953,10 @@ impl App {
                                 // first=false by construction (sky meshes use sorted_mesh, and only
                                 // they ever move) — so only blend decides here. A floor-cell mesh
                                 // batches too (round 23: every stage mesh on device has cell.w > 0.5,
-                                // so excluding them emptied the batcher entirely); its batch is never
-                                // culled, because its vertices are moved by whole windows and a batch's
-                                // bounds would misjudge it. Flat is fine: it only gates the glow colour
-                                // pass, which never sees blend 0/4.
+                                // so excluding them emptied the batcher entirely); its batch carries
+                                // the meshes' cell span, and the main pass culls it when the frame's
+                                // cell cull says every member is off-screen (round 27). Flat is fine:
+                                // it only gates the glow colour pass, which never sees blend 0/4.
                                 let Some(cells) = Self::batch_cells(m.blend, v) else { continue };
                                 inputs.push(kumite_render::batched_statics::BatchInput {
                                     texture: &tex[m.texture],
@@ -1971,7 +1970,7 @@ impl App {
                                 input_statics.push(i);
                             }
                             let bounds: Vec<[glam::Vec3; 2]> = inputs.iter().map(|i| i.bounds).collect();
-                            let limits = cfg.limits(Self::batch_cell_size(!inputs.is_empty() && inputs.iter().all(|i| i.cells), &bounds, cfg.tiles));
+                            let limits = cfg.limits(Self::batch_cell_size(scene.floor_levels.as_ref().map(|l| l.reach), &cfg, &bounds));
                             // (the build runs on the phone CPU during a load screen: time it, so a
                             // slow hazard sweep shows up in logcat; wasm has no Instant)
                             #[cfg(not(target_arch = "wasm32"))]
@@ -5312,6 +5311,28 @@ impl App {
                 records.push(model(p.partners[1]));
             }
         }
+        if setup.mode == Mode::Force {
+            // (round 27, Manus Job 3: this stage's two soldier kinds, and the final
+            // stage's boss — preloaded like the fighters, so the Force load stops
+            // re-parsing them synchronously. The run may not exist yet on the VS screen,
+            // in which case the arm is a no-op and `load_fight` requests them instead.)
+            if let Some(run) = self.force.as_ref() {
+                let data = &run.data;
+                let i = run.index.min(data.final_index());
+                let costumes = data.soldier_costumes.get(i).copied().unwrap_or([0, 1]);
+                for costume in costumes {
+                    if let Some(record) = self.roster.by_selection.get(&(data.soldier_selection_base + costume.min(3))).map(|s| s.1) {
+                        records.push(record);
+                    }
+                }
+                if i == data.final_index() {
+                    let boss = data.constants.last.character;
+                    if let Some(record) = self.roster.by_id(boss).and_then(|c| c.costumes.first().copied()) {
+                        records.push(record);
+                    }
+                }
+            }
+        }
         records
     }
 
@@ -5352,18 +5373,25 @@ impl App {
     /// blocks the load — and its record goes into `failed`, so it is not re-requested
     /// every fight (round 25).
     fn drain_fighter_preload(&mut self) {
-        while let Some((record, result)) = self.fighter_preload.poll_one() {
+        Self::drain_preload(&mut self.fighter_preload, &self.actor_cache, &mut self.failed);
+    }
+
+    /// The drain itself (round 27, Manus Job 3): the fields are passed in because
+    /// `start_tag_inner` holds `roster: &self.roster` while it loads, so a `&mut self`
+    /// call there would not compile — the borrow checker only allows the three fields.
+    fn drain_preload(preload: &mut Preloader<usize, anyhow::Result<kumite_game::Actor>>, cache: &std::cell::RefCell<HashMap<usize, kumite_game::Actor>>, failed: &mut HashSet<usize>) {
+        while let Some((record, result)) = preload.poll_one() {
             match result {
                 Some(Ok(actor)) => {
-                    self.actor_cache.borrow_mut().insert(record, actor);
+                    cache.borrow_mut().insert(record, actor);
                 }
                 Some(Err(e)) => {
                     log::warn!("fighter preload: record {record} failed: {e:#}");
-                    self.failed.insert(record);
+                    failed.insert(record);
                 }
                 None => {
                     log::warn!("fighter preload: record {record}'s job panicked");
-                    self.failed.insert(record);
+                    failed.insert(record);
                 }
             }
         }
@@ -5454,10 +5482,25 @@ impl App {
         let costumes = data.soldier_costumes.get(i).copied().unwrap_or([0, 1]);
         // the soldiers: selections soldier_selection_base + costume (force.json)
         let soldier_of = |k: usize| self.roster.by_selection.get(&(data.soldier_selection_base + costumes[k].min(3))).copied().context("no soldier in roster.json");
-        let soldier = |k: usize| kumite_game::Actor::load(&self.assets, soldier_of(k)?.1);
+        // (round 27, Manus Job 3: the soldiers come from the cache when the worker
+        // finished them, else load synchronously — exactly `load_actor`'s rule, inlined
+        // field by field because `run` holds `self.force` mutably here, so a
+        // `self.load_actor` call would not compile. Without the cache the preloaded
+        // soldiers would be parsed twice and the Force load would not drop.)
+        let soldier = |k: usize| {
+            let record = soldier_of(k)?.1;
+            match self.actor_cache.borrow().get(&record).cloned() {
+                Some(actor) => Ok(actor),
+                None => kumite_game::Actor::load(&self.assets, record),
+            }
+        };
         let soldiers = [soldier(0)?, soldier(1)?];
         let (soldier_char, soldier_record) = soldier_of(0)?;
-        let mut game = kumite_render::watchdog::scope("load-fighters", || Game::load(&self.assets, [player_model, soldier_record]))?;
+        // (round 27, Manus Job 3: the player and the first soldier preloaded — a job
+        // that finished during the wait is drained into the cache by `load_fight` just
+        // before this runs, so this is the load that used to re-parse them.)
+        let preloaded = [self.actor_cache.borrow().get(&player_model).cloned(), self.actor_cache.borrow().get(&soldier_record).cloned()];
+        let mut game = kumite_render::watchdog::scope("load-fighters", || Game::load_with(&self.assets, [player_model, soldier_record], preloaded))?;
         game.round_frames = run.clock;
         // Force co-op's balance (the game's own numbers for one player)
         if run.partner.is_some() {
@@ -5487,7 +5530,12 @@ impl App {
             // the final stage: Force's final character, waiting
             let boss = data.constants.last.character;
             let model = self.roster.by_id(boss).and_then(|c| c.costumes.first().copied()).with_context(|| format!("no character {boss}: the final stage's boss"))?;
-            let actor = kumite_game::Actor::load(&self.assets, model)?;
+            // (round 27, Manus Job 3: the boss from the cache when preloaded — the
+            // `load_actor` rule inlined, because `run` still holds `self.force` here.)
+            let actor = match self.actor_cache.borrow().get(&model).cloned() {
+                Some(actor) => actor,
+                None => kumite_game::Actor::load(&self.assets, model)?,
+            };
             st.final_start(&mut bout.game, &actor, (boss, 0));
         }
         run.stage = Some(st);
@@ -5950,6 +5998,11 @@ impl App {
                 self.fighter_preload.cancel(r);
             }
         }
+        // (round 27, Manus Job 3: drain the jobs that finished during the wait, so
+        // `load_with` below finds them in the cache instead of re-parsing them. The
+        // field form — `roster` is borrowed above, so a `&mut self` call would not
+        // compile here.)
+        Self::drain_preload(&mut self.fighter_preload, &self.actor_cache, &mut self.failed);
         let Some(r) = self.renderer.take() else { return };
         let level = tagrun::TagRun::cpu_level(setup.difficulty);
         let picks = setup.match_slots();
@@ -6203,11 +6256,11 @@ impl App {
         // forever. On give-up the pending records are cancelled, so the gate re-arms, and
         // the fight loads synchronously. A record that is not pending is either cached,
         // failed (logged by the drain, and the fight falls back to a synchronous load for
-        // it), or never requested. Force's fighters are not preloaded, so Force never
-        // waits here.)
+        // it), or never requested. Round 27: Force's fighters are preloaded too, so Force
+        // waits here as well.)
         let records = self.fight_records(&setup);
         let pending = records.iter().any(|r| self.fighter_preload.is_pending(r));
-        if setup.mode != Mode::Force && self.preload_gate.should_wait(self.started.elapsed(), pending) {
+        if self.preload_gate.should_wait(self.started.elapsed(), pending) {
             self.waiting = Some(Waiting::Fight(Box::new(setup), ladder));
             return;
         }
@@ -6217,6 +6270,10 @@ impl App {
                 self.fighter_preload.cancel(r);
             }
         }
+        // (round 27, Manus Job 3: drain the jobs that finished during the wait — the
+        // last one used to finish ~25 ms before this load and get re-parsed
+        // synchronously. `load_force`/`load` read the cache right after this.)
+        self.drain_fighter_preload();
         let is_force = setup.mode == Mode::Force;
         let Some(r) = self.renderer.take() else { return };
         let result = if is_force { self.load_force(&r, setup) } else { self.load(&r, Some(setup), ladder) };
@@ -8070,6 +8127,14 @@ fn project_point(cam: &Camera, size: [u32; 2], window: egui::Rect, view: &art::S
 /// `request_capture`/`take_capture`, which only work on a presented window
 /// frame and so could never capture here; every A/B silently reported "no
 /// capture". The offscreen renders present nothing, so there is no flicker.)
+/// (Round 27, Manus Job 4: the round-18 claim was wrong — `render_with` presents to the
+/// window surface, so at scale 1x the 3D draws went straight into the presented frame and
+/// `capture()` read an offscreen texture the renders never touched; every A/B reported a
+/// vacuous 0 diff. The renders now go through `render_offscreen_with`, which draws into
+/// the offscreen texture `capture()` reads — so a 0 diff now means the two renders really
+/// produced the same pixels. It still does NOT prove the centroid safe: the centroid only
+/// changes the sort key, and a key change that leaves this frame's pixels identical is
+/// still a different key.)
 fn batch_ab_once(
     r: &mut kumite_render::Renderer,
     cam: &kumite_render::Camera,
@@ -8088,11 +8153,11 @@ fn batch_ab_once(
     // (round 21: the draw-call counts of the A and B renders — the 0-diff line is trivial when
     // the batched render quietly used the per-mesh path, so the verdict now says whether
     // batching actually drew fewer calls.)
-    let calls_per_mesh = r.render_with(cam, sky, statics, strips, None, models, particles, lines, None).map(|s| s.draw_calls).unwrap_or(0);
+    let calls_per_mesh = r.render_offscreen_with(cam, sky, statics, strips, None, models, particles, lines).map(|s| s.draw_calls).unwrap_or(0);
     let a1 = r.capture();
-    let _ = r.render_with(cam, sky, statics, strips, None, models, particles, lines, None);
+    let _ = r.render_offscreen_with(cam, sky, statics, strips, None, models, particles, lines);
     let a2 = r.capture();
-    let calls_batched = r.render_with(cam, sky, statics, strips, Some(batched), models, particles, lines, None).map(|s| s.draw_calls).unwrap_or(0);
+    let calls_batched = r.render_offscreen_with(cam, sky, statics, strips, Some(batched), models, particles, lines).map(|s| s.draw_calls).unwrap_or(0);
     let b = r.capture();
     match (a1, a2, b) {
         (Ok(a1), Ok(a2), Ok(b)) if a1.width == b.width && a1.height == b.height && a2.width == b.width && a2.height == b.height => {
@@ -10154,7 +10219,13 @@ fn log_menu(ctx: &egui::Context, open: &mut bool, export_msg: &mut Option<String
                 crate::filelog::flush();
                 *export_msg = Some(match std::fs::read(crate::filelog::log_path()) {
                     Ok(bytes) => match crate::android::save_to_downloads(crate::filelog::LOG_FILE, &bytes) {
-                        Some(path) => format!("saved to {path}"),
+                        Some(path) => {
+                            // (round 27: a successful save used to write no log line — only a UI
+                            // label — so a tap that succeeded was invisible in the file. Log it,
+                            // so the next device log proves the save happened.)
+                            log::info!("log export: saved to Downloads ({path})");
+                            format!("saved to {path}")
+                        }
                         None => {
                             // (round 23: the save's failure used to leave nothing in the log file —
                             // the JNI error above names the cause, but nothing tied it to this tap.
@@ -11132,18 +11203,31 @@ mod tests {
         assert_eq!(super::App::batch_cells(0, &[]), Some(false), "no vertices: not floor-cell");
     }
 
-    /// Round 24, from Claude's reply #7: when every batch input is a floor-cell mesh, the
-    /// grid is one tile (a huge cell size), so each material key becomes one batch per
-    /// 65,535 vertices instead of one per tile. Otherwise the size comes from the stage's
-    /// extent and the tile target, as before.
+    /// Round 27, Claude reply #10: the batch grid follows the floor reach — a tile is
+    /// `reach * reach_tile` (~reach/2 by default), never finer than the 1024-tile grid.
+    /// Without a reach, or with `noreach`, the size comes from the stage's extent and the
+    /// tile target, as before. (The old one-tile rule for all-floor-cell stages is gone:
+    /// it made one batch per material key, which the cell cull could never drop.)
     #[test]
-    fn all_floor_cell_inputs_use_one_tile() {
+    fn batch_cell_size_follows_the_floor_reach() {
         use glam::Vec3;
+        use kumite_render::static_batch::BatchConfig;
         let b = |x: f32| [Vec3::new(x, 0.0, 0.0), Vec3::new(x, 0.0, 0.0)];
         let bounds = [b(-17.0), b(17.0)];
-        assert_eq!(super::App::batch_cell_size(true, &bounds, 128.0), 1.0e9, "all cells: one tile");
-        let sized = super::App::batch_cell_size(false, &bounds, 128.0);
-        assert!((sized - kumite_render::static_batch::auto_cell_size(&bounds, 128.0)).abs() < f32::EPSILON, "not all cells: the extent-sized grid");
-        assert!(sized < 1.0e9, "the extent-sized grid is far smaller than one tile");
+        let cfg = BatchConfig::default();
+        // reach 80, default reach_tile 0.5: a 40 m tile
+        assert_eq!(super::App::batch_cell_size(Some(80.0), &cfg, &bounds), 40.0, "reach * reach_tile");
+        // no reach: the extent-sized grid (34 m across, 128 tiles -> the 2 m clamp)
+        let sized = super::App::batch_cell_size(None, &cfg, &bounds);
+        assert!((sized - kumite_render::static_batch::auto_cell_size(&bounds, cfg.tiles)).abs() < f32::EPSILON, "no reach: the extent-sized grid");
+        // `noreach` turns the reach path off even when a reach is given
+        let noreach = BatchConfig::parse("noreach").unwrap();
+        assert_eq!(super::App::batch_cell_size(Some(80.0), &noreach, &bounds), sized, "noreach: the extent-sized grid");
+        // a tiny reach never goes finer than the 1024-tile grid
+        assert_eq!(
+            super::App::batch_cell_size(Some(1.0), &cfg, &bounds),
+            kumite_render::static_batch::auto_cell_size(&bounds, kumite_render::static_batch::MAX_REACH_TILES),
+            "tiny reach: the finest grid"
+        );
     }
 }

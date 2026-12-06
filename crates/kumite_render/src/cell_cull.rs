@@ -152,6 +152,27 @@ pub fn cell_mesh_off(bounds: [Vec3; 2], cells: Option<CellSpan>, win: &CellWindo
     true
 }
 
+/// Per-frame inputs of every cell-aware cull. The per-static probe and the batch cull share it, so
+/// a batch is never culled unless every member would be.
+#[derive(Clone, Copy, Debug)]
+pub struct FrameCull {
+    pub view_proj: Mat4,
+    /// The matrix the shader applies to statics after the wrap (`cam.floor`).
+    pub place: Mat4,
+    pub window: CellWindow,
+    /// The largest length of a grass lattice move, or None with no grass.
+    pub grass_lattice: Option<f32>,
+}
+
+impl FrameCull {
+    /// Certainly not visible this frame. `bounds` and `cells` are one mesh's, or a batch's union of its members'.
+    pub fn off(&self, bounds: [Vec3; 2], cells: Option<CellSpan>) -> bool {
+        let mut w = self.window;
+        w.grass_pad = self.grass_lattice.map_or(0.0, |l| l + bounds[1].y.max(0.0));
+        cell_mesh_off(bounds, cells, &w, self.place, self.view_proj)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -252,5 +273,91 @@ mod tests {
         let w = CellWindow::from_globals([4.0, 4.0, 1.0, 80.0], [2.0, 3.0, 5.0, 7.0], [10.0, 20.0, 0.0, 0.0], 0.1);
         assert_eq!((w.active, w.span, w.centre, w.reach), (true, [10.0, 21.0], [10.0, 20.0], 80.0));
         assert!(!CellWindow::from_globals([0.0; 4], [1.0; 4], [0.0; 4], 0.0).active);
+    }
+
+    // (Round 27, Claude reply #10: the batch cull shares the per-static probe's formula
+    // through FrameCull, so a batch is only culled when every member would be.)
+    fn tbox(x0: f32, x1: f32) -> [Vec3; 2] {
+        [Vec3::new(x0, -0.5, 0.2), Vec3::new(x1, 0.5, 0.8)]
+    }
+    fn twin(centre_x: f32, span_x: f32, reach: f32) -> CellWindow {
+        CellWindow { active: true, span: [span_x, 1000.0], centre: [centre_x, 0.0], reach, grass_pad: 0.0 }
+    }
+    fn frame(window: CellWindow) -> FrameCull {
+        FrameCull { view_proj: Mat4::IDENTITY, place: Mat4::IDENTITY, window, grass_lattice: None }
+    }
+    fn span(lo: [f32; 2], hi: [f32; 2], plain: bool) -> Option<CellSpan> {
+        Some(CellSpan { lo, hi, plain })
+    }
+    /// What the batcher does for a batch: the union of its members' bounds and spans.
+    fn union_of(members: &[([Vec3; 2], Option<CellSpan>)]) -> ([Vec3; 2], Option<CellSpan>) {
+        let bounds = members.iter().map(|m| m.0).reduce(|a, c| [a[0].min(c[0]), a[1].max(c[1])]).unwrap_or([Vec3::ZERO; 2]);
+        (bounds, CellSpan::union_all(members.iter().map(|m| m.1)))
+    }
+
+    #[test]
+    fn a_batch_far_from_the_window_is_culled_and_one_overlapping_it_is_kept() {
+        let w = twin(1000.0, 1.0e6, 50.0);
+        let far = union_of(&[(tbox(-0.5, 0.0), span([0.0, 0.0], [0.0, 0.0], false)), (tbox(0.0, 0.5), span([10.0, 0.0], [10.0, 0.0], false))]);
+        assert!(frame(w).off(far.0, far.1));
+        let near = union_of(&[(tbox(-0.5, 0.0), span([980.0, 0.0], [980.0, 0.0], false)), (tbox(0.0, 0.5), span([1010.0, 0.0], [1010.0, 0.0], false))]);
+        assert!(!frame(w).off(near.0, near.1));
+        // one member far, one at the window: the union spans it, so the batch stays
+        let mixed = union_of(&[(tbox(-0.5, 0.0), span([0.0, 0.0], [0.0, 0.0], false)), (tbox(0.0, 0.5), span([1000.0, 0.0], [1000.0, 0.0], false))]);
+        assert!(!frame(w).off(mixed.0, mixed.1));
+    }
+
+    #[test]
+    fn plain_and_unbounded_batches_are_never_reach_culled() {
+        let w = twin(1000.0, 1.0e6, 50.0);
+        let plain = union_of(&[(tbox(-0.5, 0.5), span([0.0, 0.0], [0.0, 0.0], true))]);
+        assert!(!frame(w).off(plain.0, plain.1)); // far beyond reach, but its non-cell vertices are never dropped by distance
+        let mixed = union_of(&[(tbox(-0.5, 0.0), span([0.0, 0.0], [0.0, 0.0], false)), (tbox(0.0, 0.5), None)]);
+        assert_eq!(mixed.1.map(|s| s.plain), Some(true)); // a member without cell vertices makes the batch plain
+        assert!(!frame(w).off(mixed.0, mixed.1));
+        assert!(!frame(w).off(tbox(-0.5, 0.5), Some(CellSpan::UNBOUNDED)));
+        assert!(!frame(w).off(tbox(-0.5, 0.5), None)); // no cell vertices: the plain bounds cull
+        assert!(frame(w).off(tbox(5.0, 6.0), None));
+    }
+
+    #[test]
+    fn a_culled_batch_never_contains_a_member_the_per_static_probe_would_keep() {
+        let mut s = 0x1234_5678_9ABC_DEF0u64;
+        let mut next = move || {
+            s = s.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            (s >> 40) as f32 / (1u64 << 24) as f32
+        };
+        let (mut batches_off, mut batches) = (0u32, 0u32);
+        for _ in 0..3000 {
+            let w = CellWindow {
+                active: next() < 0.9,
+                span: [10.0 + next() * 200.0, 10.0 + next() * 200.0],
+                centre: [next() * 400.0 - 200.0, next() * 400.0 - 200.0],
+                reach: 5.0 + next() * 150.0,
+                grass_pad: 0.0,
+            };
+            let lattice = if next() < 0.5 { Some(next() * 0.3) } else { None };
+            let fc = FrameCull { view_proj: Mat4::IDENTITY, place: Mat4::IDENTITY, window: w, grass_lattice: lattice };
+            let count = 1 + (next() * 4.0) as usize;
+            let mut members: Vec<([Vec3; 2], Option<CellSpan>)> = Vec::new();
+            for _ in 0..count {
+                let (cx, cz) = (next() * 400.0 - 200.0, next() * 400.0 - 200.0);
+                let (hx, hz) = (next() * 20.0, next() * 20.0);
+                let x = next() * 4.0 - 2.0;
+                let bounds = [Vec3::new(x - 0.5, -0.5, 0.2), Vec3::new(x + 0.5 + next(), 0.5, 0.8)];
+                let kind = (next() * 10.0) as u32;
+                let cs = CellSpan { lo: [cx, cz], hi: [cx + hx, cz + hz], plain: kind == 1 };
+                members.push((bounds, if kind == 0 { None } else { Some(cs) }));
+            }
+            let (ub, us) = union_of(&members);
+            batches += 1;
+            if fc.off(ub, us) {
+                batches_off += 1;
+                for (mb, ms) in &members {
+                    assert!(fc.off(*mb, *ms), "batch culled but a member kept: {mb:?} {ms:?} {w:?}");
+                }
+            }
+        }
+        assert!(batches_off > 0 && batches_off < batches, "{batches_off} of {batches}: the cases must hit both outcomes");
     }
 }

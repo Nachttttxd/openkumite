@@ -102,15 +102,33 @@ pub fn triangle_order(pos: &[Vec3], tris: &[[u32; 3]], centroids: Option<&[Vec3]
     out.extend(keys.iter().flat_map(|&(_, i)| tris[i as usize]));
 }
 
+/// The index range that differs from `last`, or `None` when `now` is bit-identical to `last`.
+/// Exact `u32` comparison, no epsilon. Updates `last` to `now` when the result is `Some`.
+/// (Round 27, DeepSeek reply #3: extends the exact write-skip from "no change" to "partial
+/// change", so a one-index swap re-uploads only the changed range instead of the whole buffer.
+/// `rposition` already returns the index from the start — do NOT mirror it, or the range
+/// comes out backwards and the caller slices `lo..hi` with `lo > hi`.)
+pub fn changed_range(last: &mut Vec<u32>, now: &[u32]) -> Option<core::ops::Range<usize>> {
+    if last.as_slice() == now {
+        return None;
+    }
+    let range = if last.len() != now.len() {
+        // Length changed: the tail is new, write the whole thing.
+        0..now.len()
+    } else {
+        let lo = last.iter().zip(now.iter()).position(|(a, b)| a != b).unwrap_or(0);
+        let hi = last.iter().zip(now.iter()).rposition(|(a, b)| a != b).unwrap_or(lo);
+        lo..hi + 1
+    };
+    last.clear();
+    last.extend_from_slice(now);
+    Some(range)
+}
+
 /// True if `now` differs from `last` (what the GPU index buffer holds); then `last` takes `now`.
 /// The comparison is exact: a changed order, a changed length, or a first write (empty `last`) all write.
 pub fn needs_write(last: &mut Vec<u32>, now: &[u32]) -> bool {
-    if last.as_slice() == now {
-        return false;
-    }
-    last.clear();
-    last.extend_from_slice(now);
-    true
+    changed_range(last, now).is_some()
 }
 
 #[cfg(test)]
@@ -281,5 +299,67 @@ mod tests {
         assert!(needs_write(&mut last, &[3, 4, 5, 0, 1, 2])); // same triangles, new order
         assert!(needs_write(&mut last, &[3, 4, 5])); // shorter
         assert_eq!(last, vec![3, 4, 5]);
+    }
+
+    // (Round 27, DeepSeek reply #3: the partial-write range.)
+    #[test]
+    fn changed_range_identical_is_none_and_leaves_last_unchanged() {
+        let mut last = vec![1, 2, 3, 4, 5];
+        assert_eq!(changed_range(&mut last, &[1, 2, 3, 4, 5]), None);
+        assert_eq!(last, vec![1, 2, 3, 4, 5]);
+    }
+
+    #[test]
+    fn changed_range_one_change_is_a_one_element_range() {
+        let mut last = vec![1, 2, 3, 4, 5];
+        assert_eq!(changed_range(&mut last, &[1, 2, 9, 4, 5]), Some(2..3));
+        assert_eq!(last, vec![1, 2, 9, 4, 5]);
+    }
+
+    #[test]
+    fn changed_range_first_and_last_change_span_the_whole_range() {
+        let mut last = vec![1, 2, 3, 4, 5];
+        assert_eq!(changed_range(&mut last, &[9, 2, 3, 4, 8]), Some(0..5));
+        // (corrected: `changed_range` updates `last` to the new order on any change — the
+        // as-sent assertion expected the old order, which contradicts every other test
+        // here and the `needs_write` contract it wraps.)
+        assert_eq!(last, vec![9, 2, 3, 4, 8]);
+    }
+
+    #[test]
+    fn changed_range_asymmetric_end_change_does_not_panic() {
+        // ([1,2,3] vs [1,2,9]: the mirrored `hi` came out 0, so the range was 2..1 and the
+        // caller sliced it — a panic. The range must be 2..3.)
+        let mut last = vec![1, 2, 3];
+        assert_eq!(changed_range(&mut last, &[1, 2, 9]), Some(2..3));
+        assert_eq!(last, vec![1, 2, 9]);
+        let mut last = vec![1, 2, 3];
+        assert_eq!(changed_range(&mut last, &[9, 2, 3]), Some(0..1));
+        assert_eq!(last, vec![9, 2, 3]);
+    }
+
+    #[test]
+    fn changed_range_length_change_writes_the_whole_buffer() {
+        let mut last = vec![1, 2, 3, 4, 5];
+        assert_eq!(changed_range(&mut last, &[1, 2, 3]), Some(0..3));
+        assert_eq!(last, vec![1, 2, 3]);
+        assert_eq!(changed_range(&mut last, &[1, 2, 3, 4]), Some(0..4));
+        assert_eq!(last, vec![1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn changed_range_empty_to_empty_and_empty_to_non_empty() {
+        let mut last = Vec::new();
+        assert_eq!(changed_range(&mut last, &[]), None);
+        assert_eq!(changed_range(&mut last, &[7, 8]), Some(0..2));
+        assert_eq!(last, vec![7, 8]);
+    }
+
+    #[test]
+    fn needs_write_matches_changed_range() {
+        let mut last = vec![1, 2, 3];
+        assert!(!needs_write(&mut last, &[1, 2, 3]));
+        assert!(needs_write(&mut last, &[1, 2, 9]));
+        assert_eq!(last, vec![1, 2, 9]);
     }
 }

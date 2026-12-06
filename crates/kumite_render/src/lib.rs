@@ -689,6 +689,8 @@ pub fn off_screen_guarded([lo, hi]: [Vec3; 2], place: Mat4, view_proj: Mat4, gua
 /// static per frame before — the main loop, the floor shadow, and the glow depth/colour passes
 /// when glow is on). `out` is reused across frames (grown as needed); entries are in the
 /// statics list's order, so a pass reads `out[i]` for `statics[i]` — never for a sky mesh.
+/// (The per-mesh path only: a batched static is drawn by its batch, and the batch is culled
+/// as a whole by the frame's cell cull instead — round 27.)
 fn statics_visible<'a>(meshes: impl Iterator<Item = (&'a [Vec3; 2], bool)>, floor: Mat4, view_proj: Mat4, out: &mut Vec<bool>) {
     out.clear();
     out.extend(meshes.map(|(bounds, cells)| cells || !off_screen(*bounds, floor, view_proj)));
@@ -729,8 +731,21 @@ fn strip_cell_culled(m: &StaticMesh, win: &cell_cull::CellWindow, floor: Mat4, v
     cell_cull::cell_mesh_off(m.bounds, m.cell_span, win, floor, view_proj)
 }
 
-/// Measure-first. Flip to `true` only after the probe log shows a material count.
-const STRIP_CELL_CULL: bool = false;
+/// (Round 27: enabled — the round-26 probe showed 73–89% of static strips would be culled
+/// on every stage, far above the 5–10% threshold, so the cull is on and the probe line
+/// counts what it drops.)
+const STRIP_CELL_CULL: bool = true;
+
+/// The `n` largest sky meshes by triangle count, as `(triangles, indices)`, largest first.
+/// (Round 27, DeepSeek reply #3: the next log shows whether stage 3's 18,577 triangles are
+/// one huge mesh or spread across many small ones. The caller is non-wasm only, so the
+/// helper is too — otherwise the wasm build warns it is never used.)
+#[cfg(not(target_arch = "wasm32"))]
+fn top_n_by_triangles(mut sizes: Vec<(usize, usize)>, n: usize) -> Vec<(usize, usize)> {
+    sizes.sort_by_key(|a| std::cmp::Reverse(a.0));
+    sizes.truncate(n);
+    sizes
+}
 
 /// Whether the points lie level ([`StaticMesh::flat`]).
 fn level(vertices: &[StaticVertex]) -> bool {
@@ -915,8 +930,13 @@ pub struct Renderer {
     last_calls: diag::CallBreakdown,
     /// How many of this frame's statics the CPU cell cull WOULD have culled (round 25,
     /// measure-first only): (culled, total). Logged with the profiler report; the cull
-    /// itself is not enabled, so the frame still draws them all.
+    /// itself is not enabled for per-mesh statics, so the frame still draws them all —
+    /// but the batch cull IS enabled in the main pass (round 27), so `last_would_cull_batches`
+    /// counts what it drops.
     last_would_cull: (u32, u32),
+    /// How many of this frame's main-pass batches (blend 0 or 4) the cell cull dropped:
+    /// (culled, total). Logged with the profiler report (round 27).
+    last_would_cull_batches: (u32, u32),
     scene: Option<SceneTarget>,
     /// The 3D pass's pipelines: drawing in the frame's linear colour, and (Tekken Tag's) in its sRGB bytes, so that
     /// blending and modulation happen on them as on the PS2's GS ([`Camera::gamma`]).
@@ -1483,6 +1503,7 @@ impl Renderer {
             watchdog,
             last_calls: diag::CallBreakdown::default(),
             last_would_cull: (0, 0),
+            last_would_cull_batches: (0, 0),
             scene: None,
             pipes,
             make_pipes: Box::new(make_pipes),
@@ -2109,6 +2130,10 @@ impl Renderer {
         // shader applies to its vertices, so the order is the turned mesh's — one matrix multiply, not one
         // per vertex)
         let view = m.spin.as_ref().map_or(view_proj, |s| view_proj * s.matrix);
+        // (round 27, DeepSeek reply #3: the prep-sort split — the sort and the write get
+        // their own profiler phases, so the next log shows which one stage 3's 93 ms is.
+        // The marks sequence, never nest, and are inert when profiling is off.)
+        diag::mark(&mut self.profiler, "prep-sort-sort");
         let use_sums = CENTROID_DEPTH && !cull;
         let mut cache = m.centroids.borrow_mut();
         if use_sums && !cache.as_ref().is_some_and(|(g, v)| *g == m.generation && v.len() == tris.len()) {
@@ -2119,12 +2144,20 @@ impl Renderer {
         let indices = &mut self.sort_indices;
         // (culled ones: degenerate triangles in their places)
         indices.resize(m.count as usize, 0);
-        if !crate::sort_order::needs_write(&mut m.last_indices.borrow_mut(), indices.as_slice()) {
-            m.order_same.set(m.order_same.get() + 1);
-            return;
+        diag::mark(&mut self.profiler, "prep-sort-write");
+        // (round 27: write only the changed index range — the exact write-skip extended
+        // from "no change" to "partial change". Same final buffer bytes, same stable order.)
+        match crate::sort_order::changed_range(&mut m.last_indices.borrow_mut(), indices.as_slice()) {
+            Some(range) => {
+                m.order_changed.set(m.order_changed.get() + 1);
+                let offset = (range.start * 4) as u64;
+                let bytes = bytemuck::cast_slice(&indices[range]);
+                self.queue.write_buffer(&m.ibuf, offset, bytes);
+            }
+            None => {
+                m.order_same.set(m.order_same.get() + 1);
+            }
         }
-        m.order_changed.set(m.order_changed.get() + 1);
-        self.queue.write_buffer(&m.ibuf, 0, bytemuck::cast_slice(indices));
     }
 
     fn buffer(&self, data: &[u8], usage: wgpu::BufferUsages) -> wgpu::Buffer {
@@ -2171,7 +2204,48 @@ impl Renderer {
         models: &[&SkinnedModel],
         particles: Option<&Particles>,
         lines: &[LineVertex],
+        overlay: Option<&mut dyn Overlay>,
+    ) -> Result<RenderStats> {
+        self.render_with_target(cam, sky, statics, strips, batched, models, particles, lines, overlay, false)
+    }
+
+    /// The A/B harness's entry point (round 27, Manus Job 4): the same frame as
+    /// `render_with`, but drawn into the offscreen texture `capture()` reads, so the pixel
+    /// comparison compares what was actually rendered. No overlay: the A/B compares the 3D
+    /// frame only.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_offscreen_with(
+        &mut self,
+        cam: &Camera,
+        sky: &[&StaticMesh],
+        statics: &[&StaticMesh],
+        strips: &[(usize, bool, usize)],
+        batched: Option<&batched_statics::BatchedStatics>,
+        models: &[&SkinnedModel],
+        particles: Option<&Particles>,
+        lines: &[LineVertex],
+    ) -> Result<RenderStats> {
+        self.render_with_target(cam, sky, statics, strips, batched, models, particles, lines, None, true)
+    }
+
+    /// The shared frame implementation behind `render_with` and `render_offscreen_with`.
+    /// `offscreen` draws into the offscreen texture instead of the window surface.
+    #[allow(clippy::too_many_arguments)] // one frame's independent parts
+    fn render_with_target(
+        &mut self,
+        cam: &Camera,
+        sky: &[&StaticMesh],
+        statics: &[&StaticMesh],
+        // the stage's strips, built once at stage load and cached on the scene (round 25):
+        // (the pipeline's base, whether the mesh is one of the sky's, its index in its list)
+        strips: &[(usize, bool, usize)],
+        // the stage's merged statics, when batching is on (None: every static draws per-mesh)
+        batched: Option<&batched_statics::BatchedStatics>,
+        models: &[&SkinnedModel],
+        particles: Option<&Particles>,
+        lines: &[LineVertex],
         mut overlay: Option<&mut dyn Overlay>,
+        offscreen: bool,
     ) -> Result<RenderStats> {
         let mut stats = RenderStats::default();
         // (round 21: the per-pass draw-call breakdown — what the frame's call count is made of.
@@ -2220,6 +2294,11 @@ impl Renderer {
                     kept + rewritten,
                     sky.iter().filter(|_| !cam.sky_cull).count()
                 );
+                // (round 27, DeepSeek reply #3: the largest sky meshes, so the next log
+                // shows whether one huge mesh or many small ones carry the triangles)
+                let sizes: Vec<(usize, usize)> = sky.iter().filter_map(|m| m.sorted.as_ref().map(|(_, t)| (t.len(), m.count as usize))).collect();
+                let top = top_n_by_triangles(sizes, 5);
+                log::info!("sort-largest: top-5 sky meshes by triangles: {}", top.iter().map(|(t, c)| format!("{t}t/{c}i")).collect::<Vec<_>>().join(", "));
             }
         }
         // (round 25: the strips list arrives prebuilt — `build_strips` at stage load, cached on
@@ -2309,45 +2388,46 @@ impl Renderer {
             floor_grid: cam.floor_shades.map_or([0.0; 4], |f| [f.centre[0], f.centre[1], f.tile, (self.config.height as f32 * self.settings.scale).round().max(1.0) / 480.0]),
             floor_shades: std::array::from_fn(|i| std::array::from_fn(|k| cam.floor_shades.and_then(|f| f.shades.get(4 * i + k).copied()).map_or(0.0, f32::from))),
         };
-        // (round 25: the CPU cell cull, MEASURE-FIRST ONLY — count how many statics it
-        // would cull, and log the count with the profiler report, but keep the old
-        // behaviour (the mesh stays visible). The window is built from the same vectors
-        // the Globals above are built from. The grass pad is per mesh: the lattice's
-        // largest vector plus the mesh's own max height — `grass_move` moves a vertex by
-        // a lattice vector (at most L) and down by up to its own height (its second term
-        // is `y * (1 - h)`, `h` in [0,1]), so L + max(hi.y, 0) bounds it; when there is
-        // no grass the pad is exactly 0. `cam.floor` is a pure translation (the app sets
-        // it from one, the default is the identity), so the local pad maps 1:1 to world
-        // space. The shader's cell-LEVEL drop is not modelled — it only drops more, so
-        // ignoring it keeps the count conservative. Runs only while profiling, so the
-        // measurement costs nothing when logging is off.)
+        // (round 27: the frame's cell cull, shared by the per-static probe and the batch
+        // cull — one formula, so a batch is only culled when every member would be. The
+        // window is built from the same vectors the Globals above are built from. The grass
+        // pad is per mesh (or per batch union): the lattice's largest vector plus the
+        // mesh's own max height — `grass_move` moves a vertex by a lattice vector (at most
+        // L) and down by up to its own height (its second term is `y * (1 - h)`, `h` in
+        // [0,1]), so L + max(hi.y, 0) bounds it; when there is no grass the pad is exactly
+        // 0. `cam.floor` is a pure translation (the app sets it from one, the default is the
+        // identity), so the local pad maps 1:1 to world space. The shader's cell-LEVEL drop
+        // is not modelled — it only drops more, so ignoring it keeps the cull conservative.
+        // The per-static count is still measure-only, but the batch cull IS enabled in the
+        // main pass; the counts are logged only while profiling, so the measurement costs
+        // nothing when logging is off.)
+        let grass_lattice = cam.grass.map(|g| g.moves.iter().map(|m| (m[0] * m[0] + m[1] * m[1] + m[2] * m[2]).sqrt()).fold(0.0, f32::max));
+        let frame_cull = cell_cull::FrameCull { view_proj, place: cam.floor, window: cell_cull::CellWindow::from_globals(g.floor_cell, g.floor_window, g.floor_centre, 0.0), grass_lattice };
         if self.profiler.is_some() {
-            let grass_lattice = cam.grass.map(|g| g.moves.iter().map(|m| (m[0] * m[0] + m[1] * m[1] + m[2] * m[2]).sqrt()).fold(0.0, f32::max));
-            let win = cell_cull::CellWindow::from_globals(g.floor_cell, g.floor_window, g.floor_centre, 0.0);
-            let mut would_cull = 0u32;
-            for m in statics {
-                let mut w = win;
-                w.grass_pad = grass_lattice.map_or(0.0, |l| l + m.bounds[1].y.max(0.0));
-                if cell_cull::cell_mesh_off(m.bounds, m.cell_span, &w, cam.floor, view_proj) {
-                    would_cull += 1;
-                }
-            }
-            self.last_would_cull = (would_cull, statics.len() as u32);
+            let would_cull = statics.iter().filter(|m| frame_cull.off(m.bounds, m.cell_span)).count();
+            self.last_would_cull = (u32::try_from(would_cull).unwrap_or(u32::MAX), u32::try_from(statics.len()).unwrap_or(u32::MAX));
+            self.last_would_cull_batches = batched.map_or((0, 0), |bs| bs.count_off(&frame_cull, |b| b == 0 || b == 4));
         }
         self.queue.write_buffer(&self.globals, 0, bytemuck::bytes_of(&g));
 
         diag::mark(&mut self.profiler, "surface");
-        let frame = match &self.surface {
-            Some(surface) => match surface.get_current_texture() {
-                wgpu::CurrentSurfaceTexture::Success(f) | wgpu::CurrentSurfaceTexture::Suboptimal(f) => Some(f),
-                wgpu::CurrentSurfaceTexture::Occluded => return Ok(RenderStats { skipped: 1, ..stats }), // window hidden: skip the frame
-                other => {
-                    log::warn!("surface: {other:?}; reconfiguring");
-                    surface.configure(&self.device, &self.config);
-                    return Ok(stats);
-                }
-            },
-            None => None,
+        // (round 27, Manus Job 4: the offscreen A/B path skips the surface entirely, so the
+        // frame lands in the offscreen texture `capture()` reads.)
+        let frame = if offscreen {
+            None
+        } else {
+            match &self.surface {
+                Some(surface) => match surface.get_current_texture() {
+                    wgpu::CurrentSurfaceTexture::Success(f) | wgpu::CurrentSurfaceTexture::Suboptimal(f) => Some(f),
+                    wgpu::CurrentSurfaceTexture::Occluded => return Ok(RenderStats { skipped: 1, ..stats }), // window hidden: skip the frame
+                    other => {
+                        log::warn!("surface: {other:?}; reconfiguring");
+                        surface.configure(&self.device, &self.config);
+                        return Ok(stats);
+                    }
+                },
+                None => None,
+            }
         };
         let frame_view = match &frame {
             Some(f) => f.texture.create_view(&wgpu::TextureViewDescriptor { format: Some(self.frame_format), ..Default::default() }),
@@ -2581,13 +2661,18 @@ impl Renderer {
                     if is_statics && matches!(blend, 0 | 4) && !tog.statics {
                         if let Some(bs) = batched {
                             // (round 20: the layout split — the static pipeline's layout is the
-                            // two-group one now, so no group-2 binding is passed)
-                            let c = bs.draw(&mut pass, blend, view_proj, !tog.no_cull, None, |t| t.group(smooth));
+                            // two-group one now, so no group-2 binding is passed. Round 27: the
+                            // batches are culled by the frame's cell cull, unless `no_cull`.)
+                            let c = bs.draw(&mut pass, blend, (!tog.no_cull).then_some(&frame_cull), None, |t| t.group(smooth));
                             stats.draw_calls += c.drawn;
                             calls.main_batches += c.drawn;
                         }
                     }
-                    for (_, m) in meshes.iter().enumerate().filter(|(i, m)| m.blend == blend && !m.late && !m.first && !m.batched && (!tog.statics || !is_statics) && (!is_statics || visible[*i])) {
+                    for (_, m) in meshes
+                        .iter()
+                        .enumerate()
+                        .filter(|(i, m)| m.blend == blend && !m.late && !m.first && (!m.batched || batched.is_none()) && (!tog.statics || !is_statics) && (!is_statics || visible[*i]))
+                    {
                         // (sky meshes are never culled, so the `visible` index is only ever read for
                         // a static — the `!is_statics` short-circuit keeps it from touching the bitset
                         // for a sky index)
@@ -2813,13 +2898,16 @@ impl Renderer {
                 // blend, so both batchable blends (0 and 4) are covered. It does not honour
                 // tog.statics — pre-existing; the batched draw mirrors it.)
                 if let Some(bs) = batched {
-                    let c = bs.draw_with(&mut pass, |b| b == 0 || b == 4, |b| !shadow_cull.off(b.bounds) && (tog.no_cull || !off_screen(b.bounds, Mat4::IDENTITY, view_proj)), None);
+                    // (round 27: cell batches are kept outright — this pass renders to the
+                    // shadow picture, not the screen, so the screen-space FrameCull does
+                    // not apply here; the picture cull still drops off-picture batches.)
+                    let c = bs.draw_with(&mut pass, |b| b == 0 || b == 4, |b| b.has_cells() || (!shadow_cull.off(b.bounds) && (tog.no_cull || !off_screen(b.bounds, Mat4::IDENTITY, view_proj))), None);
                     stats.draw_calls += c.drawn;
                     calls.floor_shadow_batches += c.drawn;
                 }
                 // (a mesh wholly off the picture would only be multiplied by 1: #418, 5616 meshes on stage 0;
                 // and one the camera cannot see darkens nothing on screen — its `visible` bit)
-                for (_, m) in statics.iter().enumerate().filter(|(i, m)| !m.batched && !shadow_cull.off(m.bounds) && visible[*i]) {
+                for (_, m) in statics.iter().enumerate().filter(|(i, m)| (!m.batched || batched.is_none()) && !shadow_cull.off(m.bounds) && visible[*i]) {
                     pass.set_vertex_buffer(0, m.vbuf.slice(..));
                     pass.set_index_buffer(m.ibuf.slice(..), wgpu::IndexFormat::Uint32);
                     pass.draw_indexed(0..m.count, 0, 0..1);
@@ -2902,9 +2990,11 @@ impl Renderer {
                 // (pre-existing — the glow passes don't increment it), but the breakdown counts
                 // them, so an engaged batcher does not make `glow` read 0.)
                 if let Some(bs) = batched {
-                    calls.glow += bs.draw_with(&mut pass, |b| b == 0 || b == 4, |b| tog.no_cull || !off_screen(b.bounds, Mat4::IDENTITY, view_proj), Some(&|t: &Texture| t.group(smooth))).drawn;
+                    // (round 27: the glow depth pass uses `vs_static` with the same view_proj
+                    // as the main pass, so the frame's cell cull applies here too.)
+                    calls.glow += bs.draw_with(&mut pass, |b| b == 0 || b == 4, |b| tog.no_cull || !b.off(&frame_cull), Some(&|t: &Texture| t.group(smooth))).drawn;
                 }
-                for (_, m) in statics.iter().enumerate().filter(|(i, m)| !m.batched && matches!(m.blend, 0 | 4) && visible[*i]) {
+                for (_, m) in statics.iter().enumerate().filter(|(i, m)| (!m.batched || batched.is_none()) && matches!(m.blend, 0 | 4) && visible[*i]) {
                     pass.set_bind_group(1, m.texture.group(smooth), &[]);
                     pass.set_vertex_buffer(0, m.vbuf.slice(..));
                     pass.set_index_buffer(m.ibuf.slice(..), wgpu::IndexFormat::Uint32);
@@ -3041,8 +3131,13 @@ impl Renderer {
         if let Some(report) = diag::end_frame(&mut self.profiler) {
             log::info!("frame profile:\n{report}");
             log::info!("{}", self.last_calls.summary(stats.draw_calls));
-            let (culled, total) = self.last_would_cull;
-            log::info!("would cull {culled} of {total} statics (cell cull, measure only — the cull is not enabled)");
+            log::info!(
+                "would cull {} of {} statics, {} of {} main-pass batches (cell cull; batches are culled in the main pass)",
+                self.last_would_cull.0,
+                self.last_would_cull.1,
+                self.last_would_cull_batches.0,
+                self.last_would_cull_batches.1
+            );
         }
         if let Some((buf, padded)) = readback {
             self.captured = Some(self.read_back(&buf, padded));
@@ -3468,5 +3563,23 @@ mod tests {
         let cam = Camera { roll: 0.2, ..Camera::new(Vec3::new(0.0, 1.0, 5.0), Vec3::new(0.0, 1.0, 0.0), 0.8) };
         let p = cam.view().transform_point3(Vec3::new(1.0, 1.0, 0.0));
         assert!(p.x > 0.9 && p.y > 0.15 && (p.z + 5.0).abs() < 1e-5, "{p:?}");
+    }
+
+    // (Round 27, DeepSeek reply #3: the top-5 largest sky meshes log.)
+    #[test]
+    fn top_n_by_triangles_takes_the_largest_in_descending_order() {
+        let v = super::top_n_by_triangles(vec![(10, 30), (500, 1500), (7, 21), (250, 750), (99, 297)], 3);
+        assert_eq!(v, vec![(500, 1500), (250, 750), (99, 297)]);
+    }
+
+    #[test]
+    fn top_n_by_triangles_fewer_than_n_returns_all() {
+        let v = super::top_n_by_triangles(vec![(3, 9), (1, 3)], 5);
+        assert_eq!(v, vec![(3, 9), (1, 3)]);
+    }
+
+    #[test]
+    fn top_n_by_triangles_empty_input_is_empty() {
+        assert!(super::top_n_by_triangles(vec![], 5).is_empty());
     }
 }

@@ -213,17 +213,18 @@ mod gpu_tests {
         drop(renderer);
     }
 
-    /// Regression (round 23): floor-cell statics batch, and their batch is never culled. Every
-    /// stage mesh on device has `cell.w > 0.5`, so the old input filter (which excluded
+    /// Regression (round 27, Claude reply #10): floor-cell statics batch, and their batch
+    /// IS culled by the frame's cell cull — the round-23 "never culled" premise is gone.
+    /// Every stage mesh on device has `cell.w > 0.5`, so the old input filter (which excluded
     /// floor-cell meshes) gave the batcher 0 meshes and 0 batches on every stage while the
     /// stage held thousands of meshes — the "batching never engaged" the device log proved.
-    /// Two off-screen floor-cell quads merge into one batch (marked `cells`), and the batch
-    /// still draws when its bounds are off-screen (the shader moves its vertices by whole
-    /// windows, so its bounds do not say where it is drawn — the per-mesh `cells` flag's
-    /// treatment); the same quads as non-floor-cell batch into a batch that IS culled
+    /// Two off-screen floor-cell quads merge into one batch (holding floor cells), and the
+    /// batch is culled when its bounds are off-screen and the window is inactive; with floor
+    /// levels, an on-screen batch whose cell span is beyond reach is culled, and one within
+    /// reach draws; the same quads as non-floor-cell batch into a batch that IS culled
     /// off-screen. (Skips with no adapter.)
     #[test]
-    fn floor_cell_statics_batch_and_are_never_culled() {
+    fn floor_cell_statics_batch_and_are_cell_culled() {
         let Some((mut renderer, log)) = pollster::block_on(capture_validation()) else {
             eprintln!("no adapter: skipping the floor-cell batch test");
             return;
@@ -241,7 +242,9 @@ mod gpu_tests {
         let idx = [0, 1, 2, 0, 2, 3];
         let limits = crate::static_batch::BatchLimits { cell_size: 10.0, max_vertices: 65_535, max_indices: 600_000 };
         let cam = crate::Camera::new(glam::Vec3::new(0.0, 1.0, 5.0), glam::Vec3::new(0.0, 1.0, 0.0), 0.8);
-        // floor-cell (cell.w = 1): they batch, the batch is marked cells, and it draws off-screen
+        // (a) floor-cell (cell.w = 1): they batch, the batch holds floor cells, and it is
+        // culled off-screen — with no floor levels the window is inactive, so the plain
+        // bounds cull applies
         let (qa, qb) = (quad(4.0, 5.0, 1.0), quad(5.0, 6.0, 1.0));
         let mut ma = renderer.static_mesh(&qa, &idx, tex.clone());
         let mut mb = renderer.static_mesh(&qb, &idx, tex.clone());
@@ -253,14 +256,41 @@ mod gpu_tests {
         assert_eq!(bs.stats.batches, 1, "the two floor-cell quads merge into one batch");
         assert_eq!(bs.batched, vec![true, true], "both floor-cell meshes are drawn by the batch");
         assert_eq!(bs.batches.len(), 1, "one batch");
-        assert!(bs.batches[0].cells, "the batch holding floor-cell meshes is marked cells");
+        assert!(bs.batches[0].has_cells(), "the batch holding floor-cell meshes holds floor cells");
         ma.set_batched(bs.batched[0]);
         mb.set_batched(bs.batched[1]);
         let statics = [&ma, &mb];
-        let drawn = renderer.render_with(&cam, &[], &statics, &[], Some(&bs), &[], None, &[], None);
-        assert!(drawn.is_ok(), "a frame with the floor-cell batch renders");
-        assert_eq!(drawn.map_or(0, |s| s.draw_calls), 1, "the off-screen floor-cell batch still draws (never culled)");
-        // the control: the same quads as non-floor-cell batch, but the batch IS culled off-screen
+        let culled = renderer.render_with(&cam, &[], &statics, &[], Some(&bs), &[], None, &[], None);
+        assert!(culled.is_ok(), "a frame with the off-screen floor-cell batch renders");
+        assert_eq!(culled.map_or(0, |s| s.draw_calls), 0, "the off-screen floor-cell batch is culled");
+        // (b/c) on-screen floor-cell quads with floor levels: the cell span is (0, 0), so the
+        // window's centre decides — 1000 m away is beyond the 50 m reach, the origin is
+        // within it. The window is 100x100 cells of 10000 m, so no wrap copy moves them.
+        let (qe, qf) = (quad(-0.5, 0.5, 1.0), quad(0.5, 1.5, 1.0));
+        let mut me = renderer.static_mesh(&qe, &idx, tex.clone());
+        let mut mf = renderer.static_mesh(&qf, &idx, tex.clone());
+        let inputs = [
+            crate::batched_statics::BatchInput { texture: &tex, blend: 0, flags: 0, cells: true, bounds: me.bounds(), vertices: &qe, indices: Some(&idx) },
+            crate::batched_statics::BatchInput { texture: &tex, blend: 0, flags: 0, cells: true, bounds: mf.bounds(), vertices: &qf, indices: Some(&idx) },
+        ];
+        let bs2 = renderer.build_batches(&inputs, limits, true).expect("two on-screen floor-cell quads batch");
+        assert_eq!(bs2.stats.batches, 1, "the two on-screen floor-cell quads merge into one batch");
+        assert!(bs2.batches[0].has_cells(), "the on-screen batch holds floor cells");
+        me.set_batched(bs2.batched[0]);
+        mf.set_batched(bs2.batched[1]);
+        let statics = [&me, &mf];
+        let levels = |centre: [f32; 2]| crate::FloorLevels { limits: [0.0; 4], half: [1.0, 1.0], cell: [10000.0, 10000.0], window: [100.0, 100.0], reach: 50.0, centre };
+        let mut far_cam = crate::Camera::new(glam::Vec3::new(0.0, 1.0, 5.0), glam::Vec3::new(0.0, 1.0, 0.0), 0.8);
+        far_cam.floor_levels = Some(levels([1000.0, 0.0]));
+        let beyond = renderer.render_with(&far_cam, &[], &statics, &[], Some(&bs2), &[], None, &[], None);
+        assert!(beyond.is_ok(), "a frame with the beyond-reach batch renders");
+        assert_eq!(beyond.map_or(0, |s| s.draw_calls), 0, "the on-screen batch beyond reach is culled");
+        let mut near_cam = crate::Camera::new(glam::Vec3::new(0.0, 1.0, 5.0), glam::Vec3::new(0.0, 1.0, 0.0), 0.8);
+        near_cam.floor_levels = Some(levels([0.0, 0.0]));
+        let within = renderer.render_with(&near_cam, &[], &statics, &[], Some(&bs2), &[], None, &[], None);
+        assert!(within.is_ok(), "a frame with the within-reach batch renders");
+        assert_eq!(within.map_or(0, |s| s.draw_calls), 1, "the on-screen batch within reach draws");
+        // (d) the control: the same quads as non-floor-cell batch, but the batch IS culled off-screen
         let (qc, qd) = (quad(4.0, 5.0, 0.0), quad(5.0, 6.0, 0.0));
         let mut mc = renderer.static_mesh(&qc, &idx, tex.clone());
         let mut md = renderer.static_mesh(&qd, &idx, tex.clone());
@@ -270,7 +300,7 @@ mod gpu_tests {
         ];
         let plain = renderer.build_batches(&inputs, limits, true).expect("two plain quads batch");
         assert_eq!(plain.stats.batches, 1, "the two plain quads merge into one batch");
-        assert!(!plain.batches[0].cells, "the plain batch is not marked cells");
+        assert!(!plain.batches[0].has_cells(), "the plain batch holds no floor cells");
         mc.set_batched(plain.batched[0]);
         md.set_batched(plain.batched[1]);
         let statics = [&mc, &md];

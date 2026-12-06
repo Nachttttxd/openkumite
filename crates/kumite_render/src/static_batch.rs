@@ -10,6 +10,7 @@
 //! draw order between meshes does not matter. Equal `key` must imply the same pipeline, the
 //! same bind groups and the same per-mesh uniform values.
 
+use crate::cell_cull::CellSpan;
 use glam::{IVec3, Mat4, Vec3};
 use std::collections::BTreeMap;
 
@@ -403,16 +404,21 @@ pub fn material_key(parts: &[usize]) -> u64 {
 /// `tiles=64/128/256/512` in four runs. Round 18: batching is ON by default — the device
 /// verdict (beach 7320 calls, harbor 3883) is call-bound and the user cannot set the flag
 /// on Android — so `enabled` defaults to true and `off` is the escape hatch.)
+/// (Round 27: `reachtile=` is the tile width as a fraction of the stage's floor reach —
+/// 0.5 by default, so a tile is the unit the shader's reach test drops — and `noreach`
+/// turns that path off, falling back to the `tiles=` count.)
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BatchConfig {
     pub enabled: bool,
     pub tiles: f32,
     pub max_vertices: u32,
     pub hazards: bool,
+    /// Tile width as a fraction of the floor reach (0: the reach path is off).
+    pub reach_tile: f32,
 }
 impl Default for BatchConfig {
     fn default() -> Self {
-        Self { enabled: true, tiles: 128.0, max_vertices: 65_535, hazards: true }
+        Self { enabled: true, tiles: 128.0, max_vertices: 65_535, hazards: true, reach_tile: 0.5 }
     }
 }
 impl BatchConfig {
@@ -428,12 +434,19 @@ impl BatchConfig {
             } else if let Some(v) = word.strip_prefix("maxverts=") {
                 let n: u32 = v.parse().map_err(|_| format!("bad maxverts value {v:?}"))?;
                 c.max_vertices = n.clamp(3, 65_535);
+            } else if let Some(v) = word.strip_prefix("reachtile=") {
+                let f: f32 = v.parse().map_err(|_| format!("bad reachtile value {v:?}"))?;
+                if !f.is_finite() {
+                    return Err(format!("bad reachtile value {v:?}"));
+                }
+                c.reach_tile = f.clamp(0.05, 4.0);
             } else {
                 match word.to_ascii_lowercase().as_str() {
                     "on" => c.enabled = true,
                     "off" => c.enabled = false,
                     "hazards" => c.hazards = true,
                     "nohazards" => c.hazards = false,
+                    "noreach" => c.reach_tile = 0.0,
                     _ => return Err(format!("unknown batching option {word:?}")),
                 }
             }
@@ -443,6 +456,32 @@ impl BatchConfig {
     pub fn limits(&self, cell_size: f32) -> BatchLimits {
         BatchLimits { cell_size, max_vertices: self.max_vertices, max_indices: self.max_vertices.saturating_mul(10) }
     }
+}
+
+/// How fine reach-sized tiles may get: at most about this many tiles over the stage's extent.
+pub const MAX_REACH_TILES: f32 = 1024.0;
+
+/// What `plan` tiles a mesh by: the centre of its floor-cell anchors (what the shader's wrap and
+/// reach test use), else the centre of its bounds, as a degenerate box at y = 0 so tiles are a flat
+/// x/z grid. Non-finite bounds are returned unchanged, so `plan` sets the mesh aside as loose.
+pub fn tile_anchor(bounds: [Vec3; 2], span: Option<CellSpan>) -> [Vec3; 2] {
+    if !(bounds[0].is_finite() && bounds[1].is_finite()) {
+        return bounds;
+    }
+    let centre = match span {
+        Some(s) if s.lo.iter().chain(&s.hi).all(|v| v.is_finite()) => [(s.lo[0] + s.hi[0]) * 0.5, (s.lo[1] + s.hi[1]) * 0.5],
+        _ => [(bounds[0].x + bounds[1].x) * 0.5, (bounds[0].z + bounds[1].z) * 0.5],
+    };
+    let p = Vec3::new(centre[0], 0.0, centre[1]);
+    [p, p]
+}
+
+/// Tile width for a stage with floor levels: `fraction` of the reach (a tile is the unit the reach cull
+/// drops), never finer than `finest`, clamped to 2..512. None when the reach path does not apply
+/// (no floor levels, a bad reach, or `fraction` of 0 or less), so the caller uses the `tiles` path.
+pub fn reach_tile_size(reach: Option<f32>, fraction: f32, finest: f32) -> Option<f32> {
+    let reach = reach.filter(|r| r.is_finite() && *r > 0.0)?;
+    (fraction.is_finite() && fraction > 0.0).then(|| (reach * fraction).max(finest).clamp(2.0, 512.0))
 }
 
 #[cfg(test)]
@@ -660,5 +699,51 @@ mod tests {
         assert_eq!(BatchConfig::parse("off").map(|c| c.enabled), Ok(false));
         assert_eq!(BatchConfig::parse("off tiles=256").map(|c| (c.enabled, c.tiles)), Ok((false, 256.0)));
         assert_eq!(BatchConfig::parse("off on").map(|c| c.enabled), Ok(true));
+    }
+
+    // (Round 27, Claude reply #10: tiles by cell centre, reach-sized from the floor levels.)
+    #[test]
+    fn tile_anchor_prefers_the_cell_span_and_falls_back_to_bounds() {
+        let bounds = [Vec3::new(100.0, 5.0, 200.0), Vec3::new(104.0, 9.0, 204.0)];
+        let span = CellSpan { lo: [10.0, 20.0], hi: [14.0, 28.0], plain: false };
+        assert_eq!(tile_anchor(bounds, Some(span)), [Vec3::new(12.0, 0.0, 24.0); 2]);
+        assert_eq!(tile_anchor(bounds, None), [Vec3::new(102.0, 0.0, 202.0); 2]);
+        assert_eq!(tile_anchor(bounds, Some(CellSpan::UNBOUNDED)), [Vec3::new(102.0, 0.0, 202.0); 2]);
+        assert!(!tile_anchor([Vec3::NAN; 2], Some(span))[0].is_finite());
+    }
+
+    #[test]
+    fn reach_tiles_follow_the_reach_and_bail_out_on_bad_input() {
+        assert_eq!(reach_tile_size(Some(80.0), 0.5, 2.0), Some(40.0));
+        assert_eq!(reach_tile_size(Some(80.0), 0.5, 60.0), Some(60.0));
+        assert_eq!(reach_tile_size(Some(1.0), 0.5, 0.0), Some(2.0));
+        assert_eq!(reach_tile_size(Some(5000.0), 0.5, 0.0), Some(512.0));
+        assert_eq!(reach_tile_size(None, 0.5, 2.0), None);
+        assert_eq!(reach_tile_size(Some(f32::NAN), 0.5, 2.0), None);
+        assert_eq!(reach_tile_size(Some(0.0), 0.5, 2.0), None);
+        assert_eq!(reach_tile_size(Some(80.0), 0.0, 2.0), None);
+    }
+
+    #[test]
+    fn anchored_tiles_split_by_cell_centre_not_by_bounds_or_height() {
+        let v = [0u8; 12];
+        let spans = [CellSpan { lo: [0.0, 0.0], hi: [4.0, 4.0], plain: false }, CellSpan { lo: [6.0, 0.0], hi: [8.0, 4.0], plain: false }, CellSpan { lo: [90.0, 0.0], hi: [94.0, 4.0], plain: false }];
+        // real bounds that disagree with the anchors: other heights, one far from its cell
+        let real = [[Vec3::new(500.0, -50.0, 0.0), Vec3::new(501.0, -40.0, 1.0)], [Vec3::new(0.0, 30.0, 0.0), Vec3::new(1.0, 40.0, 1.0)], [Vec3::new(2.0, 0.0, 0.0), Vec3::new(3.0, 1.0, 1.0)]];
+        let srcs: Vec<MeshSrc<'_>> = real.iter().zip(&spans).map(|(b, s)| MeshSrc { key: 1, bounds: tile_anchor(*b, Some(*s)), vertices: &v, indices: None }).collect();
+        let p = plan(&srcs, 4, BatchLimits { cell_size: 50.0, ..LIM }).unwrap_or_default();
+        let mut members: Vec<Vec<usize>> = p.batches.iter().map(|b| b.members.clone()).collect();
+        members.sort();
+        assert_eq!(members, vec![vec![0, 1], vec![2]]);
+    }
+
+    #[test]
+    fn batch_config_reach_tile_words() {
+        assert_eq!(BatchConfig::default().reach_tile, 0.5);
+        assert_eq!(BatchConfig::parse("reachtile=0.25").map(|c| c.reach_tile), Ok(0.25));
+        assert_eq!(BatchConfig::parse("noreach").map(|c| c.reach_tile), Ok(0.0));
+        assert_eq!(BatchConfig::parse("reachtile=100").map(|c| c.reach_tile), Ok(4.0));
+        assert!(BatchConfig::parse("reachtile=abc").is_err());
+        assert!(BatchConfig::parse("reachtile=nan").is_err());
     }
 }
