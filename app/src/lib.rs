@@ -1949,6 +1949,7 @@ impl App {
         // (round 30: stage-load is 0.63-1.26 s with only the batch build timed inside
         // it — split it, so the next log names the remainder before anything is
         // cached. One line per load; the marks are load-time only.)
+        r.clear_strip_batches();
         let t_load = Instant::now();
         // (round 31: split people/prelude — effects atlas + scene init, the
         // arcade stage file, people, flare/weather — so the next log names
@@ -2156,6 +2157,14 @@ impl App {
                 t_sky = Some(Instant::now());
                 let convs: Vec<Vec<StaticVertex>> = st.meshes.iter().map(conv).collect();
                 scene.statics = st.meshes.iter().zip(&convs).map(|(m, v)| r.static_mesh(v, &m.indices, tex[m.texture].clone()).blended(m.blend)).collect();
+                let strip_indices: Vec<&[u32]> = st.meshes.iter().map(|m| m.indices.as_slice()).collect();
+                let strip_stats = r.build_strip_batches(&scene.statics, &scene.sky, &convs, &strip_indices);
+                log::info!(
+                    "stage {stage}: ordered strips {} source draws in {} compatible runs; up to {} draw calls saved per frame when every run member is visible",
+                    strip_stats.source_draws,
+                    strip_stats.merged_runs,
+                    strip_stats.max_saved_draws
+                );
                 t_statics = Some(Instant::now());
                 // (round 13: gated static batching. The batches replace the per-mesh draw
                 // for blend 0/4 statics in the main, floor-shadow and glow-depth passes;

@@ -466,6 +466,62 @@ mod gpu_tests {
         drop(renderer);
     }
 
+    /// Adjacent same-material strips merge in their original order. The intervening blend
+    /// pipeline and the final different texture are hard run boundaries. The headless image
+    /// comparison proves that the merged indexed stream renders the same picture.
+    #[test]
+    fn ordered_strip_runs_save_draws_and_match_pixels() {
+        let Some((mut renderer, log)) = pollster::block_on(capture_validation()) else {
+            eprintln!("no adapter: skipping the ordered strip-run A/B test");
+            return;
+        };
+        let white = renderer.texture(1, 1, &[255, 255, 255, 255]);
+        let cyan = renderer.texture(1, 1, &[0, 255, 255, 255]);
+        let quad = |r: f32, g: f32, b: f32, a: f32| {
+            [
+                crate::StaticVertex { pos: [-1.0, 0.0, 0.0], uv: [0.0, 0.0], color: [r, g, b, a], cell: [0.0; 4], normal: [0.0, 0.0, 1.0, 0.0] },
+                crate::StaticVertex { pos: [1.0, 0.0, 0.0], uv: [1.0, 0.0], color: [r, g, b, a], cell: [0.0; 4], normal: [0.0, 0.0, 1.0, 0.0] },
+                crate::StaticVertex { pos: [1.0, 2.0, 0.0], uv: [1.0, 1.0], color: [r, g, b, a], cell: [0.0; 4], normal: [0.0, 0.0, 1.0, 0.0] },
+                crate::StaticVertex { pos: [-1.0, 2.0, 0.0], uv: [0.0, 1.0], color: [r, g, b, a], cell: [0.0; 4], normal: [0.0, 0.0, 1.0, 0.0] },
+            ]
+        };
+        let sources: Vec<Vec<crate::StaticVertex>> =
+            vec![quad(1.0, 0.0, 0.0, 0.45), quad(0.0, 1.0, 0.0, 0.45), quad(0.0, 0.0, 1.0, 0.45), quad(1.0, 1.0, 0.0, 0.45), quad(0.0, 1.0, 1.0, 0.45)].into_iter().map(Vec::from).collect();
+        let indices: &[u32] = &[0, 1, 2, 0, 2, 3];
+        let meshes = vec![
+            renderer.static_mesh(&sources[0], indices, white.clone()).blended(3),
+            renderer.static_mesh(&sources[1], indices, white.clone()).blended(2),
+            renderer.static_mesh(&sources[2], indices, white.clone()).blended(3),
+            renderer.static_mesh(&sources[3], indices, white.clone()).blended(3),
+            renderer.static_mesh(&sources[4], indices, cyan.clone()).blended(3),
+        ];
+        let statics: Vec<&crate::StaticMesh> = meshes.iter().collect();
+        let mut strips = Vec::new();
+        assert_eq!(crate::build_strips(&meshes, &[], &mut strips), meshes.len());
+        assert_eq!(strips, [(0, false, 0), (0, false, 1), (0, false, 2), (0, false, 3), (0, false, 4)], "canonical order is not rearranged");
+        let source_indices = vec![indices; meshes.len()];
+        let mut cam = crate::Camera::new(glam::Vec3::new(0.0, 1.0, 5.0), glam::Vec3::new(0.0, 1.0, 0.0), 0.8);
+        cam.sky_first = false;
+
+        renderer.clear_strip_batches();
+        let individual = renderer.render_offscreen_with(&cam, &[], &statics, &strips, None, &[], None, &[]).expect("individual strip frame renders");
+        let a = renderer.capture().expect("individual strip frame reads back");
+
+        let stats = renderer.build_strip_batches(&meshes, &[], &sources, &source_indices);
+        assert_eq!(stats, crate::strip_batch::StripBatchStats { source_draws: 2, merged_runs: 1, max_saved_draws: 1 }, "only the two adjacent matching blend/texture strips merge");
+        let merged = renderer.render_offscreen_with(&cam, &[], &statics, &strips, None, &[], None, &[]).expect("merged strip frame renders");
+        let b = renderer.capture().expect("merged strip frame reads back");
+        assert_eq!(individual.draw_calls, merged.draw_calls + 1, "the compatible two-strip run saves exactly one draw");
+        assert_eq!((a.width, a.height), (b.width, b.height));
+        let diff = crate::diag::diff_rgba(&a.rgba, &b.rgba, a.width, 0).expect("capture dimensions match");
+        assert_eq!(diff.differing, 0, "ordered merged strips differ: {}", diff.summary());
+        let device = renderer.device();
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        let errors = log.take();
+        assert!(errors.is_empty(), "validation errors on the headless device: {errors:?}");
+        drop(renderer);
+    }
+
     /// Regression (round 19): the scratch pool's buffers are rewritten in place via
     /// `queue.write_buffer` when a slot is reused, so they need COPY_DST. Before the fix the
     /// second frame's backdrop rewrite raised "Usage flags BufferUsages(VERTEX) ... do not

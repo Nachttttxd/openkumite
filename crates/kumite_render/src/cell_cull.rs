@@ -251,6 +251,23 @@ mod tests {
         assert!(!off(near_edge, at(0.0), padded));
     }
 
+    /// Round 33 (DeepSeek floor-shadow culling job, corrected): against a
+    /// shadow-picture-like projection (a 20 m square about the origin), a cell
+    /// batch 15 m out wraps to 5..6 m — kept while the reach allows that copy,
+    /// culled when the reach drops every copy. (A batch 100 m out with span 10
+    /// wraps onto the centre and is kept; distance alone never culls.)
+    #[test]
+    fn shadow_picture_reach_decides_a_wrapped_batch() {
+        let bounds = [Vec3::new(15.0, 0.0, 0.0), Vec3::new(16.0, 1.0, 1.0)];
+        let span = Some(CellSpan { lo: [15.0, 0.0], hi: [16.0, 1.0], plain: false });
+        let picture = Mat4::from_scale(Vec3::splat(1.0 / 10.0));
+        assert!(!cell_mesh_off(bounds, span, &win(0.0, 10.0, 20.0), Mat4::IDENTITY, picture));
+        assert!(cell_mesh_off(bounds, span, &win(0.0, 10.0, 2.0), Mat4::IDENTITY, picture));
+        let far = [Vec3::new(100.0, 0.0, 0.0), Vec3::new(101.0, 1.0, 1.0)];
+        let far_span = Some(CellSpan { lo: [100.0, 0.0], hi: [101.0, 1.0], plain: false });
+        assert!(!cell_mesh_off(far, far_span, &win(0.0, 10.0, 20.0), Mat4::IDENTITY, picture));
+    }
+
     #[test]
     fn cell_span_summarises_only_the_cell_vertices() {
         let s = CellSpan::of([[1.0, 2.0, 0.0, 1.0], [3.0, -4.0, 0.0, 1.0], [9.0, 9.0, 0.0, 0.0]]);

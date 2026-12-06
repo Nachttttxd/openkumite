@@ -157,6 +157,14 @@ pub struct PassToggles {
     /// kept outright, a cell mesh is dropped off-picture), so the A/B isolation chain
     /// runs a pair with this on both sides to convict or clear that predicate.
     pub no_shadow_cull: bool,
+    /// Bisect toggle (round 33, DeepSeek floor-shadow culling job): the floor-shadow
+    /// pass keeps every floor-cell batch outright, as before round 33 — the
+    /// reach-aware cell cull off, for the A/B pair that proves it picture-identical.
+    pub no_shadow_cell_cull: bool,
+    /// Bisect toggle (round 33, Manus merge-strips job): draw every static strip
+    /// individually, as before round 33 — the compatible-run batching off, for
+    /// the A/B pair that proves it picture-identical.
+    pub no_strip_batches: bool,
     /// Bisect toggle (round 32, DeepSeek ordered-planner job): build the ordered plan
     /// (`plan_runs`, contiguous runs) and draw batches and loose meshes interleaved in
     /// the original static index order across main, floor-shadow and glow-depth. Off
@@ -187,6 +195,8 @@ impl PassToggles {
                 "anim_per_mesh" => t.anim_per_mesh = true,
                 "mips_each" => t.mips_each = true,
                 "no_shadow_cull" => t.no_shadow_cull = true,
+                "no_shadow_cell_cull" => t.no_shadow_cell_cull = true,
+                "no_strip_batches" => t.no_strip_batches = true,
                 "ordered" => t.ordered = true,
                 other => return Err(format!("unknown pass {other:?}")),
             }
@@ -227,6 +237,8 @@ impl PassToggles {
             ("anim_per_mesh", self.anim_per_mesh),
             ("mips_each", self.mips_each),
             ("no_shadow_cull", self.no_shadow_cull),
+            ("no_shadow_cell_cull", self.no_shadow_cell_cull),
+            ("no_strip_batches", self.no_strip_batches),
             ("ordered", self.ordered),
         ];
         all.iter().filter(|(_, on)| *on).map(|(name, _)| *name).collect()
@@ -546,6 +558,14 @@ mod tests {
         assert!(report.contains("a: avg 1.00 ms max 1.00 ms"), "{report}");
         assert!(report.contains("b: avg 2.00 ms max 2.00 ms"), "{report}");
         assert!(report.contains("frame: avg 3.00 ms"), "{report}");
+    }
+
+    #[test]
+    fn no_shadow_cell_cull_toggle_is_off_by_default_and_parses() {
+        assert!(!PassToggles::default().no_shadow_cell_cull);
+        let t = PassToggles::parse("no_shadow_cell_cull,no_shadow_cull").unwrap();
+        assert!(t.no_shadow_cell_cull && t.no_shadow_cull);
+        assert_eq!(t.active_names(), ["no_shadow_cull", "no_shadow_cell_cull"]);
     }
 
     #[test]

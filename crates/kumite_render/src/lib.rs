@@ -13,7 +13,7 @@
 
 use anyhow::{Context, Result};
 use bytemuck::{Pod, Zeroable};
-use glam::{Mat4, Vec3};
+use glam::{Mat4, Vec3, Vec4};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::Arc;
 use wgpu::util::DeviceExt;
@@ -644,6 +644,29 @@ impl ShadowPictureCull {
         }
         true
     }
+
+    /// The shadow picture as a clip matrix (round 33, DeepSeek floor-shadow culling
+    /// job, Muse form): world -> (pa / 1.05, pb / 1.05, 0.5, 1), where pa/pb are
+    /// `off`'s picture coordinates, so `off_screen(bounds, floor, picture_view_proj())`
+    /// tests the same picture `off` does (the 0.1% guard widens it a hair — the safe
+    /// direction). There is no stored view_proj to expose: the picture is 2D.
+    fn picture_view_proj(&self) -> Mat4 {
+        let s = self.scale / 1.05;
+        Mat4::from_cols(
+            Vec4::new(self.a.x * s, self.b.x * s, 0.0, 0.0),
+            Vec4::new(self.a.y * s, self.b.y * s, 0.0, 0.0),
+            Vec4::new(self.a.z * s, self.b.z * s, 0.0, 0.0),
+            Vec4::new(-self.a.dot(self.o) * s, -self.b.dot(self.o) * s, 0.5, 1.0),
+        )
+    }
+
+    /// Whether a floor-cell batch is certainly off the shadow picture after the
+    /// shader's wrap (round 33): `cell_mesh_off` against the picture matrix, with
+    /// the shader's place (`floor`, as `vs_floor_shadow` passes `g.floor` to the
+    /// same `static_vertex` the main pass uses — the wrap is identical).
+    fn off_cell(&self, bounds: [Vec3; 2], cells: Option<cell_cull::CellSpan>, win: &cell_cull::CellWindow, picture: Mat4) -> bool {
+        cell_cull::cell_mesh_off(bounds, cells, win, self.floor, picture)
+    }
 }
 
 #[cfg(test)]
@@ -963,6 +986,8 @@ pub struct Renderer {
     /// per-phase timings ([`diag::FrameProfiler`]). Default: nothing skipped, no profiler — the
     /// frame loop is unchanged.
     toggles: diag::PassToggles,
+    /// Cached compatible static-strip runs built once from stage source geometry.
+    strip_batches: std::cell::RefCell<Vec<strip_batch::StripBatch>>,
     profiler: Option<diag::FrameProfiler>,
     /// The heartbeat watchdog (round 21): a side thread that names the phase the main thread
     /// is stuck in, so a ~10 s stall shows up in logcat even if Android kills the app. Started
@@ -984,6 +1009,9 @@ pub struct Renderer {
     /// How many of this frame's main-pass batches (blend 0 or 4) the cell cull dropped:
     /// (culled, total). Logged with the profiler report (round 27).
     last_would_cull_batches: (u32, u32),
+    /// Floor-shadow batches kept / total (blend 0 or 4) this frame (round 33):
+    /// the cell cull's delta, logged with the profiler report.
+    last_floor_shadow_batches: (u32, u32),
     scene: Option<SceneTarget>,
     /// The 3D pass's pipelines: drawing in the frame's linear colour, and (Tekken Tag's) in its sRGB bytes, so that
     /// blending and modulation happen on them as on the PS2's GS ([`Camera::gamma`]).
@@ -1582,11 +1610,13 @@ impl Renderer {
             glow: None,
             settings: RenderSettings::default(),
             toggles: Default::default(),
+            strip_batches: Default::default(),
             profiler: None,
             watchdog,
             last_calls: diag::CallBreakdown::default(),
             last_would_cull: (0, 0),
             last_would_cull_batches: (0, 0),
+            last_floor_shadow_batches: (0, 0),
             scene: None,
             pipes,
             make_pipes: Box::new(make_pipes),
@@ -1689,6 +1719,21 @@ impl Renderer {
         num_statics: usize,
     ) -> Result<batched_statics::BatchedStatics, static_batch::BatchError> {
         batched_statics::BatchedStatics::build(&self.device, inputs, limits, check_hazards, ordered, input_statics, num_statics)
+    }
+
+    /// Prepare stable, same-texture/same-blend runs for the strips pass. Source arrays align
+    /// with `statics`; unsupported or malformed runs remain on the ordinary per-mesh path.
+    /// The returned savings are the maximum per-frame reduction when every run member survives
+    /// the existing per-mesh culls.
+    pub fn build_strip_batches(&self, statics: &[StaticMesh], sky: &[StaticMesh], source_vertices: &[Vec<StaticVertex>], source_indices: &[&[u32]]) -> strip_batch::StripBatchStats {
+        let (batches, stats) = strip_batch::build(&self.device, statics, sky, source_vertices, source_indices);
+        *self.strip_batches.borrow_mut() = batches;
+        stats
+    }
+
+    /// Release the previous scene's cached strip buffers before loading a new stage.
+    pub fn clear_strip_batches(&self) {
+        self.strip_batches.borrow_mut().clear();
     }
 
     /// Per-phase timings for a device bisect run, reported every `every` frames
@@ -2714,6 +2759,8 @@ impl Renderer {
         // (round 21: the per-pass draw-call breakdown — what the frame's call count is made of.
         // Stored in `self.last_calls` at the end of the frame and logged with the profiler report.)
         let mut calls = crate::diag::CallBreakdown::default();
+        // (round 33: floor-shadow batch total for the kept-of-total profile line)
+        let mut fs_batches_total = 0u32;
         // (a device bisect run: the passes to skip, read once; the profiler, inert unless enabled)
         let tog = self.toggles;
         diag::mark(&mut self.profiler, "prep");
@@ -3253,11 +3300,56 @@ impl Renderer {
             // Group 1 also uses the state cache; a pipeline change invalidates its cached
             // groups because the new layout may require a fresh binding.)
             let mut state = crate::draw_state::DrawState::default();
-            for &(base, is_sky, i) in strips.iter() {
+            let strip_batches = self.strip_batches.borrow();
+            let mut strip_index = 0;
+            while strip_index < strips.len() {
+                if let Ok(batch_index) = if tog.no_strip_batches { Err(0) } else { strip_batches.binary_search_by_key(&strip_index, |batch| batch.start) } {
+                    let batch = &strip_batches[batch_index];
+                    if batch.matches(strips, statics) {
+                        let mut all_visible = true;
+                        let mut would_cull = 0usize;
+                        for &member in &batch.members {
+                            if !visible[member] {
+                                all_visible = false;
+                                break;
+                            }
+                            let m = &statics[member];
+                            let mut w = cell_window;
+                            w.grass_pad = grass_lattice.map_or(0.0, |l| l + m.bounds[1].y.max(0.0));
+                            if strip_cell_culled(m, &w, cam.floor, view_proj) {
+                                would_cull += 1;
+                                if STRIP_CELL_CULL && !tog.no_strip_cell_cull {
+                                    all_visible = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if all_visible {
+                            let m = &statics[batch.members[0]];
+                            let pipeline = if batch.blend == 4 { Some(&pipes.static_fringe_pipeline) } else { pipes.stage_blends.get(usize::from(batch.blend) - 1) };
+                            if let Some(pipeline) = pipeline {
+                                strip_cull_probe.0 += would_cull;
+                                strip_cull_probe.1 += batch.members.len();
+                                state.pipeline(&mut pass, pipeline);
+                                state.group(&mut pass, 1, m.texture.group(smooth));
+                                pass.set_vertex_buffer(0, batch.vbuf.slice(..));
+                                pass.set_index_buffer(batch.ibuf.slice(..), wgpu::IndexFormat::Uint32);
+                                pass.draw_indexed(0..batch.index_count, 0, 0..1);
+                                stats.draw_calls += 1;
+                                calls.strips += 1;
+                                stats.triangles += batch.index_count / 3;
+                                strip_index += batch.len;
+                                continue;
+                            }
+                        }
+                    }
+                }
+                let &(base, is_sky, i) = &strips[strip_index];
                 let m = if is_sky { &sky[i] } else { &statics[i] };
                 // (a stage strip the camera cannot see is not drawn either: base 0 is the stage's meshes,
                 // and `visible[i]` is that mesh's bit — base 0 is always a static, so `i` is its index)
                 if base == 0 && !visible[i] {
+                    strip_index += 1;
                     continue;
                 }
                 // (round 26, DeepSeek reply #2: the probe — `visible[i]` only guards statics
@@ -3270,6 +3362,7 @@ impl Renderer {
                     if strip_cell_culled(m, &w, cam.floor, view_proj) {
                         strip_cull_probe.0 += 1;
                         if STRIP_CELL_CULL && !tog.no_strip_cell_cull {
+                            strip_index += 1;
                             continue;
                         }
                     }
@@ -3282,7 +3375,10 @@ impl Renderer {
                     (_, 4) => None,
                     _ => pipes.stage_blends.get(base + usize::from(m.blend) - 1),
                 };
-                let Some(pipeline) = pipeline else { continue };
+                let Some(pipeline) = pipeline else {
+                    strip_index += 1;
+                    continue;
+                };
                 state.pipeline(&mut pass, pipeline);
                 state.group(&mut pass, 1, m.texture.group(smooth));
                 // (a sky strip's turn: its own matrix, or the identity when it never moves)
@@ -3296,6 +3392,7 @@ impl Renderer {
                 stats.draw_calls += 1;
                 calls.strips += 1;
                 stats.triangles += draw_count / 3;
+                strip_index += 1;
             }
             // (round 26, DeepSeek reply #2: the probe line — logged at info level, because the
             // Android tee logger's max level is Info (`app/src/filelog.rs:81`) and a debug line
@@ -3421,6 +3518,39 @@ impl Renderer {
                 // recomputed the light basis and allocated a Vec per mesh)
                 let shadow_cull = ShadowPictureCull::new(cam.floor, g.shadow, g.shadow_map);
                 pass.set_bind_group(1, &self.shadow_map_group, &[]);
+                // (round 33, DeepSeek floor-shadow culling job, adopted with fixes: a
+                // floor-cell batch is no longer kept outright. `vs_floor_shadow` runs
+                // the same `static_vertex` wrap as the main pass, so a cell batch is
+                // dropped when `cell_mesh_off` proves every reachable wrap copy is off
+                // the shadow picture, or (unless `no_cull`) off the main screen via
+                // `frame_cull` — either alone means it darkens no visible pixel.
+                // `no_shadow_cell_cull` restores the outright keep for the A/B pair;
+                // `no_shadow_cull` still keeps everything. Non-cell batches keep the
+                // pre-round-33 predicate verbatim. Both batch loops below share this
+                // one predicate; the per-mesh loop still keeps cell meshes outright,
+                // so the batched-vs-per-mesh A/B proves the cull picture-identical.)
+                let shadow_picture = shadow_cull.picture_view_proj();
+                let floor_shadow_keep = |b: &batched_statics::GpuBatch| -> bool {
+                    if tog.no_shadow_cull {
+                        return true;
+                    }
+                    if b.has_cells() {
+                        if tog.no_shadow_cell_cull {
+                            return true;
+                        }
+                        let mut win = frame_cull.window;
+                        win.grass_pad = frame_cull.grass_lattice.map_or(0.0, |l| l + b.bounds[1].y.max(0.0));
+                        if shadow_cull.off_cell(b.bounds, b.cell_span, &win, shadow_picture) {
+                            return false;
+                        }
+                        tog.no_cull || !frame_cull.off(b.bounds, b.cell_span)
+                    } else {
+                        !shadow_cull.off(b.bounds) && (tog.no_cull || !off_screen(b.bounds, Mat4::IDENTITY, view_proj))
+                    }
+                };
+                if self.profiler.is_some() {
+                    fs_batches_total = batched.map_or(0, |bs| u32::try_from(bs.batches.iter().filter(|b| b.blend == 0 || b.blend == 4).count()).unwrap_or(u32::MAX));
+                }
                 // (round 14: the batched statics replace their per-mesh floor-shadow draws
                 // too — the loop's keep test is exactly `!shadow_cull.off(...) &&
                 // visible[i]`, a pure cull on the mesh bounds (verified: the body uses
@@ -3438,7 +3568,7 @@ impl Renderer {
                         match item {
                             static_batch::DrawItem::Batch(bid) => {
                                 let Some(b) = batched.and_then(|bs| bs.batches.get(*bid)) else { continue };
-                                let keep = tog.no_shadow_cull || b.has_cells() || (!shadow_cull.off(b.bounds) && (tog.no_cull || !off_screen(b.bounds, Mat4::IDENTITY, view_proj)));
+                                let keep = floor_shadow_keep(b);
                                 if !keep {
                                     continue;
                                 }
@@ -3462,17 +3592,11 @@ impl Renderer {
                         }
                     }
                 } else if let Some(bs) = batched {
-                    // (round 27: cell batches are kept outright — this pass renders to the
-                    // shadow picture, not the screen, so the screen-space FrameCull does
-                    // not apply here; the picture cull still drops off-picture batches.)
-                    // (round 30: `no_shadow_cull` keeps every batch, mirroring the per-mesh
-                    // loop below — the A/B isolation pair that tests this predicate)
-                    let c = bs.draw_with(
-                        &mut pass,
-                        |b| b == 0 || b == 4,
-                        |b| tog.no_shadow_cull || b.has_cells() || (!shadow_cull.off(b.bounds) && (tog.no_cull || !off_screen(b.bounds, Mat4::IDENTITY, view_proj))),
-                        None,
-                    );
+                    // (round 33: the shared `floor_shadow_keep` above — cell batches
+                    // are culled reach-aware against the shadow picture and the main
+                    // screen; round 27's outright keep is the `no_shadow_cell_cull`
+                    // bisect, round 30's `no_shadow_cull` still keeps every batch)
+                    let c = bs.draw_with(&mut pass, |b| b == 0 || b == 4, &floor_shadow_keep, None);
                     stats.draw_calls += c.drawn;
                     calls.floor_shadow_batches += c.drawn;
                 }
@@ -3746,15 +3870,18 @@ impl Renderer {
         // (a device bisect run: the per-phase timings, every 60 frames by default; the
         // per-pass call breakdown alongside it, so a frame's call count is explained)
         self.last_calls = calls;
+        self.last_floor_shadow_batches = (calls.floor_shadow_batches, fs_batches_total);
         if let Some(report) = diag::end_frame(&mut self.profiler) {
             log::info!("frame profile:\n{report}");
             log::info!("{}", self.last_calls.summary(stats.draw_calls));
             log::info!(
-                "would cull {} of {} statics, {} of {} main-pass batches (cell cull; batches are culled in the main pass)",
+                "would cull {} of {} statics, {} of {} main-pass batches (cell cull; batches are culled in the main pass), floor-shadow batches kept {} of {}",
                 self.last_would_cull.0,
                 self.last_would_cull.1,
                 self.last_would_cull_batches.0,
-                self.last_would_cull_batches.1
+                self.last_would_cull_batches.1,
+                self.last_floor_shadow_batches.0,
+                self.last_floor_shadow_batches.1
             );
         }
         if let Some((buf, padded)) = readback {
@@ -3897,6 +4024,7 @@ pub mod sky_upload;
 pub mod sort_cache;
 pub mod sort_order;
 pub mod static_batch;
+pub mod strip_batch;
 pub mod vertex_stats;
 pub mod watchdog;
 #[cfg(not(target_arch = "wasm32"))]
@@ -3946,6 +4074,34 @@ mod tests {
             culled += usize::from(want);
         }
         assert!(culled > 0 && culled < 2000, "the random cases must hit both outcomes ({culled} culled)");
+    }
+
+    /// The picture matrix (round 33) tests the same picture as `off`: with the wrap
+    /// inactive, `off_cell` may keep a batch `off` drops (the guard widens the
+    /// picture a hair) but must never drop one `off` keeps.
+    #[test]
+    fn shadow_picture_matrix_never_culls_more_than_off() {
+        let mut s = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = move || {
+            s = s.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            (s >> 40) as f32 / (1u64 << 24) as f32
+        };
+        let win = crate::cell_cull::CellWindow { active: false, span: [0.0; 2], centre: [0.0; 2], reach: 0.0, grass_pad: 0.0 };
+        let mut culled = 0;
+        for _ in 0..2000 {
+            let shadow = [next() * 2.0 - 1.0, next() * 2.0 - 1.0, next() * 10.0, 0.0];
+            let shadow_map = [next() * 20.0 - 10.0, next() * 20.0 - 10.0, 0.01 + next() * 0.2, 0.0];
+            let floor = Mat4::from_translation(Vec3::new(next() * 10.0, 0.0, next() * 10.0));
+            let c = Vec3::new(next() * 100.0 - 50.0, next() * 20.0, next() * 100.0 - 50.0);
+            let h = Vec3::new(next() * 10.0, next() * 10.0, next() * 10.0);
+            let bounds = [c - h, c + h];
+            let sc = super::ShadowPictureCull::new(floor, shadow, shadow_map);
+            if sc.off_cell(bounds, None, &win, sc.picture_view_proj()) {
+                assert!(sc.off(bounds), "off_cell culled a batch off keeps: {bounds:?}");
+                culled += 1;
+            }
+        }
+        assert!(culled > 0, "the random cases must cull some ({culled})");
     }
 
     /// A mesh the camera cannot see is off the screen: wholly behind it, past one edge, nearer than the
