@@ -522,6 +522,55 @@ mod gpu_tests {
         drop(renderer);
     }
 
+    /// The stage and its strips share one pass in production; this A/B uses the test-only
+    /// legacy boundary as reference. Overlapping blue alpha over an opaque red stage also
+    /// verifies that strips still execute after all stage geometry.
+    #[test]
+    fn fused_stage_and_strips_match_two_pass_picture_and_order() {
+        let Some((mut renderer, log)) = pollster::block_on(capture_validation()) else {
+            eprintln!("no adapter: skipping the fused stage/strips A/B test");
+            return;
+        };
+        let red = renderer.texture(1, 1, &[255, 0, 0, 255]);
+        let blue_half_alpha = renderer.texture(1, 1, &[0, 0, 255, 128]);
+        let quad = [
+            crate::StaticVertex { pos: [-1.0, 0.0, 0.0], uv: [0.0, 0.0], color: [1.0; 4], cell: [0.0; 4], normal: [0.0, 0.0, 1.0, 0.0] },
+            crate::StaticVertex { pos: [1.0, 0.0, 0.0], uv: [1.0, 0.0], color: [1.0; 4], cell: [0.0; 4], normal: [0.0, 0.0, 1.0, 0.0] },
+            crate::StaticVertex { pos: [1.0, 2.0, 0.0], uv: [1.0, 1.0], color: [1.0; 4], cell: [0.0; 4], normal: [0.0, 0.0, 1.0, 0.0] },
+            crate::StaticVertex { pos: [-1.0, 2.0, 0.0], uv: [0.0, 1.0], color: [1.0; 4], cell: [0.0; 4], normal: [0.0, 0.0, 1.0, 0.0] },
+        ];
+        let indices = [0u32, 1, 2, 0, 2, 3];
+        let stage = renderer.static_mesh(&quad, &indices, red);
+        let overlay = renderer.static_mesh(&quad, &indices, blue_half_alpha).blended(3);
+        let statics = [&stage, &overlay];
+        let strips = [(0, false, 1)];
+        let mut cam = crate::Camera::new(glam::Vec3::new(0.0, 1.0, 5.0), glam::Vec3::new(0.0, 1.0, 0.0), 0.8);
+        cam.sky_first = false;
+
+        renderer.separate_stage_strips_for_test(true);
+        let two_pass = renderer.render_offscreen_with(&cam, &[], &statics, &strips, None, &[], None, &[]).expect("legacy two-pass frame renders");
+        let reference = renderer.capture().expect("legacy two-pass frame reads back");
+        renderer.separate_stage_strips_for_test(false);
+        let fused = renderer.render_offscreen_with(&cam, &[], &statics, &strips, None, &[], None, &[]).expect("fused stage/strips frame renders");
+        let actual = renderer.capture().expect("fused frame reads back");
+        assert_eq!(two_pass.draw_calls, fused.draw_calls, "pass merging must not change draw count");
+        assert_eq!((reference.width, reference.height), (actual.width, actual.height));
+        let diff = crate::diag::diff_rgba(&reference.rgba, &actual.rgba, reference.width, 0).expect("capture dimensions match");
+        assert_eq!(diff.differing, 0, "fused and separate passes differ: {}", diff.summary());
+
+        let stage_only = renderer.render_offscreen_with(&cam, &[], &[&stage], &[], None, &[], None, &[]).expect("stage-only frame renders");
+        assert_eq!(stage_only.draw_calls + 1, fused.draw_calls, "the strip is still drawn after the stage");
+        let stage_image = renderer.capture().expect("stage-only frame reads back");
+        let overlay_diff = crate::diag::diff_rgba(&stage_image.rgba, &actual.rgba, actual.width, 0).expect("stage-only capture dimensions match");
+        assert!(overlay_diff.differing > 0, "strip overdraw must visibly alter the opaque stage");
+
+        let device = renderer.device();
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        let errors = log.take();
+        assert!(errors.is_empty(), "validation errors on the headless device: {errors:?}");
+        drop(renderer);
+    }
+
     /// Regression (round 19): the scratch pool's buffers are rewritten in place via
     /// `queue.write_buffer` when a slot is reused, so they need COPY_DST. Before the fix the
     /// second frame's backdrop rewrite raised "Usage flags BufferUsages(VERTEX) ... do not

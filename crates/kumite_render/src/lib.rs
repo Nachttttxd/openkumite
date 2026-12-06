@@ -795,8 +795,8 @@ pub fn build_strips(statics: &[StaticMesh], sky: &[StaticMesh], strips: &mut Vec
 
 /// Whether a static mesh's strip is off-screen under the CPU cell cull (round 26,
 /// DeepSeek reply #2, MEASURE-FIRST): the same predicate the would-cull count uses, run
-/// per strip inside the strips pass. The cull itself is gated behind `STRIP_CELL_CULL`
-/// below — `false` until the device log shows a material count, so this is a probe only.
+/// per strip inside the strips pass. The cull is gated behind `STRIP_CELL_CULL`
+/// below (enabled round 27) and the `no_strip_cell_cull` A/B toggle.
 fn strip_cell_culled(m: &StaticMesh, win: &cell_cull::CellWindow, floor: Mat4, view_proj: Mat4) -> bool {
     cell_cull::cell_mesh_off(m.bounds, m.cell_span, win, floor, view_proj)
 }
@@ -988,6 +988,9 @@ pub struct Renderer {
     toggles: diag::PassToggles,
     /// Cached compatible static-strip runs built once from stage source geometry.
     strip_batches: std::cell::RefCell<Vec<strip_batch::StripBatch>>,
+    /// Recreate the pre-round-34 stage/strip pass boundary for the GPU picture A/B only.
+    #[cfg(test)]
+    separate_stage_strips_for_test: bool,
     profiler: Option<diag::FrameProfiler>,
     /// The heartbeat watchdog (round 21): a side thread that names the phase the main thread
     /// is stuck in, so a ~10 s stall shows up in logcat even if Android kills the app. Started
@@ -1611,6 +1614,8 @@ impl Renderer {
             settings: RenderSettings::default(),
             toggles: Default::default(),
             strip_batches: Default::default(),
+            #[cfg(test)]
+            separate_stage_strips_for_test: false,
             profiler: None,
             watchdog,
             last_calls: diag::CallBreakdown::default(),
@@ -1692,6 +1697,12 @@ impl Renderer {
     /// Passes to skip for a device bisect run ([`diag::PassToggles`]): default skips nothing.
     pub fn set_toggles(&mut self, toggles: diag::PassToggles) {
         self.toggles = toggles;
+    }
+
+    /// Select the old two-pass implementation only for an image-equivalence test.
+    #[cfg(test)]
+    pub(crate) fn separate_stage_strips_for_test(&mut self, separate: bool) {
+        self.separate_stage_strips_for_test = separate;
     }
 
     /// Whether the frame profiler is on (round 28: the app's step statistics record and
@@ -3277,129 +3288,139 @@ impl Renderer {
                     }
                 }
             }
-        }
-        // the stage's added, multiplying and blended strips (Tekken Tag's), over the stage it lights, shades or fades
-        // (the grass's blended texels after the floor's strips: the PS2 draws every cell's ground, its overlay and its
-        // painted shadow (ALPHA 0x89) before any cell's grass)
-        diag::mark(&mut self.profiler, "strips");
-        if !tog.strips && !strips.is_empty() {
-            // (round 26, DeepSeek reply #2: the strip-cell-cull probe, MEASURE-FIRST ONLY — count
-            // how many static strips the CPU cell cull would drop, and log the count, but keep the
-            // old behaviour (`STRIP_CELL_CULL` is false, so nothing is skipped). The window is
-            // built from the same Globals vectors as the round-25 would-cull count, and the grass
-            // pad is per mesh like that count (lattice + the mesh's own max height) — a pad of 0
-            // would over-count grass strips whose displaced vertices are still on screen. Enable
-            // only after the device log shows a material count.)
-            let cell_window = cell_cull::CellWindow::from_globals(g.floor_cell, g.floor_window, g.floor_centre, 0.0);
-            let grass_lattice = cam.grass.map(|gr| gr.moves.iter().map(|mv| (mv[0] * mv[0] + mv[1] * mv[1] + mv[2] * mv[2]).sqrt()).fold(0.0, f32::max));
-            let mut strip_cull_probe = (0usize, 0usize); // (would_cull, static_strips)
-            let mut pass = begin(&mut enc, ("stage strips", wgpu::LoadOp::Load, wgpu::LoadOp::Load));
-            pass.set_bind_group(0, &self.globals_group, &[]);
-            // (round 14: the strips repeat pipelines — a stage_blends entry is shared by
-            // every strip of one blend — so the pipeline is set only when it changes.
-            // Group 1 also uses the state cache; a pipeline change invalidates its cached
-            // groups because the new layout may require a fresh binding.)
-            let mut state = crate::draw_state::DrawState::default();
-            let strip_batches = self.strip_batches.borrow();
-            let mut strip_index = 0;
-            while strip_index < strips.len() {
-                if let Ok(batch_index) = if tog.no_strip_batches { Err(0) } else { strip_batches.binary_search_by_key(&strip_index, |batch| batch.start) } {
-                    let batch = &strip_batches[batch_index];
-                    if batch.matches(strips, statics) {
-                        let mut all_visible = true;
-                        let mut would_cull = 0usize;
-                        for &member in &batch.members {
-                            if !visible[member] {
-                                all_visible = false;
-                                break;
-                            }
-                            let m = &statics[member];
-                            let mut w = cell_window;
-                            w.grass_pad = grass_lattice.map_or(0.0, |l| l + m.bounds[1].y.max(0.0));
-                            if strip_cell_culled(m, &w, cam.floor, view_proj) {
-                                would_cull += 1;
-                                if STRIP_CELL_CULL && !tog.no_strip_cell_cull {
-                                    all_visible = false;
-                                    break;
+            // The strips remain the final draws in this attachment pass. They share the stage's
+            // color/depth views and preserve the old clear/load and stage-before-strips order.
+            diag::mark(&mut self.profiler, "strips");
+            let strip_probe = if !tog.strips && !strips.is_empty() {
+                let cell_window = cell_cull::CellWindow::from_globals(g.floor_cell, g.floor_window, g.floor_centre, 0.0);
+                let grass_lattice = cam.grass.map(|gr| gr.moves.iter().map(|mv| (mv[0] * mv[0] + mv[1] * mv[1] + mv[2] * mv[2]).sqrt()).fold(0.0, f32::max));
+                let mut strip_cull_probe = (0usize, 0usize, std::time::Duration::ZERO); // (culled, static_strips, predicate CPU)
+                let mut draw_strips = |pass: &mut wgpu::RenderPass<'static>| {
+                    pass.set_bind_group(0, &self.globals_group, &[]);
+                    // (round 14: the strips repeat pipelines — a stage_blends entry is shared by
+                    // every strip of one blend — so the pipeline is set only when it changes.
+                    // Group 1 also uses the state cache; a pipeline change invalidates its cached
+                    // groups because the new layout may require a fresh binding.)
+                    let mut state = crate::draw_state::DrawState::default();
+                    let strip_batches = self.strip_batches.borrow();
+                    let mut strip_index = 0;
+                    while strip_index < strips.len() {
+                        if let Ok(batch_index) = if tog.no_strip_batches { Err(0) } else { strip_batches.binary_search_by_key(&strip_index, |batch| batch.start) } {
+                            let batch = &strip_batches[batch_index];
+                            if batch.matches(strips, statics) {
+                                let mut all_visible = true;
+                                let mut would_cull = 0usize;
+                                for &member in &batch.members {
+                                    if !visible[member] {
+                                        all_visible = false;
+                                        break;
+                                    }
+                                    let m = &statics[member];
+                                    let mut w = cell_window;
+                                    w.grass_pad = grass_lattice.map_or(0.0, |l| l + m.bounds[1].y.max(0.0));
+                                    let cull_t0 = std::time::Instant::now();
+                                    let culled = strip_cell_culled(m, &w, cam.floor, view_proj);
+                                    strip_cull_probe.2 += cull_t0.elapsed();
+                                    if culled {
+                                        would_cull += 1;
+                                        if STRIP_CELL_CULL && !tog.no_strip_cell_cull {
+                                            all_visible = false;
+                                            break;
+                                        }
+                                    }
+                                }
+                                if all_visible {
+                                    let m = &statics[batch.members[0]];
+                                    let pipeline = if batch.blend == 4 { Some(&pipes.static_fringe_pipeline) } else { pipes.stage_blends.get(usize::from(batch.blend) - 1) };
+                                    if let Some(pipeline) = pipeline {
+                                        strip_cull_probe.0 += would_cull;
+                                        strip_cull_probe.1 += batch.members.len();
+                                        state.pipeline(pass, pipeline);
+                                        state.group(pass, 1, m.texture.group(smooth));
+                                        pass.set_vertex_buffer(0, batch.vbuf.slice(..));
+                                        pass.set_index_buffer(batch.ibuf.slice(..), wgpu::IndexFormat::Uint32);
+                                        pass.draw_indexed(0..batch.index_count, 0, 0..1);
+                                        stats.draw_calls += 1;
+                                        calls.strips += 1;
+                                        stats.triangles += batch.index_count / 3;
+                                        strip_index += batch.len;
+                                        continue;
+                                    }
                                 }
                             }
                         }
-                        if all_visible {
-                            let m = &statics[batch.members[0]];
-                            let pipeline = if batch.blend == 4 { Some(&pipes.static_fringe_pipeline) } else { pipes.stage_blends.get(usize::from(batch.blend) - 1) };
-                            if let Some(pipeline) = pipeline {
-                                strip_cull_probe.0 += would_cull;
-                                strip_cull_probe.1 += batch.members.len();
-                                state.pipeline(&mut pass, pipeline);
-                                state.group(&mut pass, 1, m.texture.group(smooth));
-                                pass.set_vertex_buffer(0, batch.vbuf.slice(..));
-                                pass.set_index_buffer(batch.ibuf.slice(..), wgpu::IndexFormat::Uint32);
-                                pass.draw_indexed(0..batch.index_count, 0, 0..1);
-                                stats.draw_calls += 1;
-                                calls.strips += 1;
-                                stats.triangles += batch.index_count / 3;
-                                strip_index += batch.len;
-                                continue;
-                            }
-                        }
-                    }
-                }
-                let &(base, is_sky, i) = &strips[strip_index];
-                let m = if is_sky { &sky[i] } else { &statics[i] };
-                // (a stage strip the camera cannot see is not drawn either: base 0 is the stage's meshes,
-                // and `visible[i]` is that mesh's bit — base 0 is always a static, so `i` is its index)
-                if base == 0 && !visible[i] {
-                    strip_index += 1;
-                    continue;
-                }
-                // (round 26, DeepSeek reply #2: the probe — `visible[i]` only guards statics
-                // (base == 0), so the count below is the static strips only; sky blend-4 strips
-                // are skipped by the pipeline match below and are never passed here.)
-                if base == 0 {
-                    strip_cull_probe.1 += 1;
-                    let mut w = cell_window;
-                    w.grass_pad = grass_lattice.map_or(0.0, |l| l + m.bounds[1].y.max(0.0));
-                    if strip_cell_culled(m, &w, cam.floor, view_proj) {
-                        strip_cull_probe.0 += 1;
-                        if STRIP_CELL_CULL && !tog.no_strip_cell_cull {
+                        let &(base, is_sky, i) = &strips[strip_index];
+                        let m = if is_sky { &sky[i] } else { &statics[i] };
+                        // (a stage strip the camera cannot see is not drawn either: base 0 is the stage's meshes,
+                        // and `visible[i]` is that mesh's bit — base 0 is always a static, so `i` is its index)
+                        if base == 0 && !visible[i] {
                             strip_index += 1;
                             continue;
                         }
+                        // (round 26, DeepSeek reply #2: the probe — `visible[i]` only guards statics
+                        // (base == 0), so the count below is the static strips only; sky blend-4 strips
+                        // are skipped by the pipeline match below and are never passed here.)
+                        if base == 0 {
+                            strip_cull_probe.1 += 1;
+                            let mut w = cell_window;
+                            w.grass_pad = grass_lattice.map_or(0.0, |l| l + m.bounds[1].y.max(0.0));
+                            let cull_t0 = std::time::Instant::now();
+                            let culled = strip_cell_culled(m, &w, cam.floor, view_proj);
+                            strip_cull_probe.2 += cull_t0.elapsed();
+                            if culled {
+                                strip_cull_probe.0 += 1;
+                                if STRIP_CELL_CULL && !tog.no_strip_cell_cull {
+                                    strip_index += 1;
+                                    continue;
+                                }
+                            }
+                        }
+                        let opaque = if sky_depth { &pipes.sky_depth_pipeline } else { &pipes.sky_pipeline };
+                        let pipeline = match (base, m.blend) {
+                            (usize::MAX, _) => Some(opaque),
+                            // the grass's other texels (a sky mesh's were cut with the drum)
+                            (0, 4) => Some(&pipes.static_fringe_pipeline),
+                            (_, 4) => None,
+                            _ => pipes.stage_blends.get(base + usize::from(m.blend) - 1),
+                        };
+                        let Some(pipeline) = pipeline else {
+                            strip_index += 1;
+                            continue;
+                        };
+                        state.pipeline(pass, pipeline);
+                        state.group(pass, 1, m.texture.group(smooth));
+                        // (a sky strip's turn: its own matrix, or the identity when it never moves)
+                        if is_sky {
+                            pass.set_bind_group(2, self.spin_group(m), &[]);
+                        }
+                        pass.set_vertex_buffer(0, m.vbuf.slice(..));
+                        pass.set_index_buffer(m.ibuf.slice(..), wgpu::IndexFormat::Uint32);
+                        let draw_count = if is_sky { m.kept.get() } else { m.count };
+                        pass.draw_indexed(0..draw_count, 0, 0..1);
+                        stats.draw_calls += 1;
+                        calls.strips += 1;
+                        stats.triangles += draw_count / 3;
+                        strip_index += 1;
                     }
-                }
-                let opaque = if sky_depth { &pipes.sky_depth_pipeline } else { &pipes.sky_pipeline };
-                let pipeline = match (base, m.blend) {
-                    (usize::MAX, _) => Some(opaque),
-                    // the grass's other texels (a sky mesh's were cut with the drum)
-                    (0, 4) => Some(&pipes.static_fringe_pipeline),
-                    (_, 4) => None,
-                    _ => pipes.stage_blends.get(base + usize::from(m.blend) - 1),
+                    strip_cull_probe
                 };
-                let Some(pipeline) = pipeline else {
-                    strip_index += 1;
-                    continue;
+                #[cfg(test)]
+                let strip_probe = if self.separate_stage_strips_for_test {
+                    drop(pass);
+                    let mut strips_pass = begin(&mut enc, ("stage strips", wgpu::LoadOp::Load, wgpu::LoadOp::Load));
+                    draw_strips(&mut strips_pass)
+                } else {
+                    draw_strips(&mut pass)
                 };
-                state.pipeline(&mut pass, pipeline);
-                state.group(&mut pass, 1, m.texture.group(smooth));
-                // (a sky strip's turn: its own matrix, or the identity when it never moves)
-                if is_sky {
-                    pass.set_bind_group(2, self.spin_group(m), &[]);
-                }
-                pass.set_vertex_buffer(0, m.vbuf.slice(..));
-                pass.set_index_buffer(m.ibuf.slice(..), wgpu::IndexFormat::Uint32);
-                let draw_count = if is_sky { m.kept.get() } else { m.count };
-                pass.draw_indexed(0..draw_count, 0, 0..1);
-                stats.draw_calls += 1;
-                calls.strips += 1;
-                stats.triangles += draw_count / 3;
-                strip_index += 1;
-            }
-            // (round 26, DeepSeek reply #2: the probe line — logged at info level, because the
-            // Android tee logger's max level is Info (`app/src/filelog.rs:81`) and a debug line
-            // would be filtered out and invisible on device. Only when at least one static
-            // strip would be culled, so a silent log means the count is zero.)
-            if strip_cull_probe.0 > 0 {
-                log::info!("strip-cell-cull: {} of {} static strips would be culled", strip_cull_probe.0, strip_cull_probe.1);
+                #[cfg(not(test))]
+                let strip_probe = draw_strips(&mut pass);
+                drop(draw_strips);
+                strip_probe
+            } else {
+                (0, 0, std::time::Duration::ZERO)
+            };
+            if strip_probe.0 > 0 {
+                log::info!("strip-cell-cull: {} of {} static strips cell-culled, strip_cull_us={}", strip_probe.0, strip_probe.1, strip_probe.2.as_micros());
             }
         }
         // the characters' opaque primitives, then their blended layers
