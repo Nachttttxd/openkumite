@@ -277,6 +277,9 @@ struct Scene {
     blob: Option<[u8; 3]>,
     /// Tekken Tag's arenas' background characters (stages.json `people`).
     people: Vec<Person>,
+    /// Round 35: the retained pose/skin vectors `place_people` reuses for every
+    /// background person every frame (was two fresh Vec<Mat4> per posed person).
+    pose_scratch: kumite_assets::PoseScratch,
     /// And its lens flare (stages.json `flare`).
     flare: Option<Flare>,
     /// And its weather (stages.json `weather`: smoke, steam, wisps, beacons), a frame on each 60 Hz step.
@@ -705,6 +708,9 @@ struct PlacePeopleStats {
     skipped: u64,
     queued: u64,
     direct: u64,
+    /// Round 35: retained-scratch capacity (pose+skin) and growth events this frame.
+    scratch_cap: usize,
+    scratch_grew: u32,
 }
 
 impl PlacePeopleStats {
@@ -732,6 +738,7 @@ struct DrawSceneCounts {
     people_skipped: u64,
     people_queued: u64,
     people_direct: u64,
+    people_scratch_grew: u64,
     flare: u64,
     backdrop: u64,
     grass: u64,
@@ -819,6 +826,9 @@ struct App {
     log_menu_open: bool,
     /// The draw-scene counts window (round 30).
     scene_counts: DrawSceneCounts,
+    /// Round 35: the retained skin vector every per-frame draw site reuses
+    /// (fighters, select, ending, embu, Bowl — was a fresh Vec<Mat4> each).
+    skin_scratch: kumite_assets::PoseScratch,
     /// The log menu's last export result (shown until the next export).
     #[cfg_attr(not(target_os = "android"), allow(dead_code))]
     log_export_msg: Option<String>,
@@ -1200,7 +1210,7 @@ impl Scene {
     /// `hud`'s depth (eye, forward, metres) are drawn behind the HUD, the others over it. In a fight (`cut`: the eye,
     /// the way it looks and [`kumite_game::people_cut`]) one whose box's corners are all nearer than the cut is hidden
     /// (0x34B3F8 on its eight corners from 0x3D9BE8).
-    fn place_people(&self, r: &Renderer, arena: glam::Vec3, hud: Option<(glam::Vec3, glam::Vec3, f32)>, cut: Option<(glam::Vec3, glam::Vec3, f32)>) -> PlacePeopleStats {
+    fn place_people(&mut self, r: &Renderer, arena: glam::Vec3, hud: Option<(glam::Vec3, glam::Vec3, f32)>, cut: Option<(glam::Vec3, glam::Vec3, f32)>) -> PlacePeopleStats {
         let mut stats = PlacePeopleStats::default();
         for p in &self.people {
             stats.total += 1;
@@ -1230,20 +1240,24 @@ impl Scene {
                 stats.hidden += 1;
                 continue;
             }
-            // (0x3D9AA8: the root's motion times the model's scale)
-            let mut pose = ch.pose(clip, f, false);
-            let root = ch.nodes.iter().position(|n| n.parent.is_none()).and_then(|k| pose.get(k)).map_or(glam::Vec3::ZERO, |m| m.w_axis.truncate());
+            // (0x3D9AA8: the root's motion times the model's scale; round 35: into
+            // the scene's retained scratch, bit-identical matrices)
+            self.pose_scratch.pose(ch, clip, f, false);
+            let root = ch.nodes.iter().position(|n| n.parent.is_none()).and_then(|k| self.pose_scratch.pose.get(k)).map_or(glam::Vec3::ZERO, |m| m.w_axis.truncate());
             let shift = glam::Mat4::from_translation(root * (p.walker.scale() - 1.0));
-            for m in &mut pose {
+            for m in &mut self.pose_scratch.pose {
                 *m = shift * *m;
             }
             stats.posed += 1;
-            match r.update_bones(model, &ch.skin_matrices(&pose, place)) {
+            self.pose_scratch.skin(ch, place);
+            match r.update_bones(model, &self.pose_scratch.skin) {
                 kumite_render::BoneWrite::Skipped => stats.skipped += 1,
                 kumite_render::BoneWrite::Queued { .. } => stats.queued += 1,
                 kumite_render::BoneWrite::Direct { .. } => stats.direct += 1,
             }
         }
+        stats.scratch_cap = self.pose_scratch.pose.capacity() + self.pose_scratch.skin.capacity();
+        stats.scratch_grew = self.pose_scratch.take_grew();
         debug_assert!(stats.partitions());
         stats
     }
@@ -1941,11 +1955,24 @@ impl App {
         self.stage_scene_with(r, stage, false, false, &|p| p)
     }
 
+    /// A Tag ending/embu scene supplies its own people after constructing the
+    /// arena (round 35, Manus load audit): do not load and upload the arena's
+    /// default crowd only to discard it in `ttt_scene`.
+    fn stage_scene_without_default_people(&self, r: &Renderer, stage: usize) -> Scene {
+        self.stage_scene_config(r, stage, false, false, true, &|p| p)
+    }
+
     /// The stage's scene, its points placed by `place` (metres; Force's extra stages lay a level along their
     /// route).
     /// `hidden`: the arcade pack's hidden arena drawn in the stage's place (where the pack has it and the arcade
     /// stages are asked for). `practice`: Tekken Tag's practice, whose arena 8 shows its paintings blank.
     fn stage_scene_with(&self, r: &Renderer, stage: usize, hidden: bool, practice: bool, place: &dyn Fn(glam::Vec3) -> glam::Vec3) -> Scene {
+        self.stage_scene_config(r, stage, hidden, practice, false, place)
+    }
+
+    /// `people_overridden`: the caller replaces `Scene.people` itself (a Tag
+    /// ending/embu), so the arena's default crowd is not loaded at all.
+    fn stage_scene_config(&self, r: &Renderer, stage: usize, hidden: bool, practice: bool, people_overridden: bool, place: &dyn Fn(glam::Vec3) -> glam::Vec3) -> Scene {
         // (round 30: stage-load is 0.63-1.26 s with only the batch build timed inside
         // it — split it, so the next log names the remainder before anything is
         // cached. One line per load; the marks are load-time only.)
@@ -2018,6 +2045,7 @@ impl App {
             shadow: Some(shadow),
             blob: None,
             people: vec![],
+            pose_scratch: kumite_assets::PoseScratch::default(),
             flare: None,
             weather: None,
             eye: glam::Vec3::ZERO,
@@ -2036,7 +2064,9 @@ impl App {
         t_arcade = Some(Instant::now());
         // (the arena's own model: its background characters stand in it)
         if arcade.is_none() {
-            scene.people = self.people(r, stage, None);
+            if should_load_default_people(people_overridden) {
+                scene.people = self.people(r, stage, None);
+            }
             t_people_done = Some(Instant::now());
             scene.flare = self.flare(stage);
             scene.weather = self.stage_json(stage).and_then(|s| kumite_game::weather::Weather::new(&s["weather"]));
@@ -5262,7 +5292,7 @@ impl App {
     fn ttt_scene(&mut self, s: Result<kumite_game::ending::EndingScene>) -> Option<(kumite_game::ending::EndingScene, Vec<SkinnedModel>)> {
         let s = s.map_err(|e| log::warn!("the scene: {e:#}")).ok()?;
         let r = self.renderer.take()?;
-        let mut stage = self.stage_scene(&r, s.arena);
+        let mut stage = self.stage_scene_without_default_people(&r, s.arena);
         stage.models.clear();
         if let (None, Some(w)) = (s.ending, stage.weather.as_mut()) {
             w.without_lightning();
@@ -7291,7 +7321,8 @@ impl App {
                 let ttt::Page::Select(s) = &f.page else { return };
                 for (p, (pose, place)) in self.posers.shown.iter().zip(self.posers.poses(d, s.mode)) {
                     if let Some(model) = self.poser_models.get(&p.record) {
-                        r.update_bones(model, &p.character.skin_matrices(&pose, place));
+                        self.skin_scratch.skin_from(&p.character, &pose, place);
+                        r.update_bones(model, &self.skin_scratch.skin);
                     }
                 }
                 let (eye, forward, fov_y, light) = ttt::select_camera(d);
@@ -7320,7 +7351,8 @@ impl App {
                         // not drawn (the win pose shows the winner only, the loser shot the loser)
                         place = glam::Mat4::from_scale(glam::Vec3::ZERO);
                     }
-                    r.update_bones(model, &game.bodies[i].character.skin_matrices(&pose, place));
+                    self.skin_scratch.skin_from(&game.bodies[i].character, &pose, place);
+                    r.update_bones(model, &self.skin_scratch.skin);
                 }
                 // Force: the player, the target and the other soldier (hidden out of play, blinking dying)
                 if let (Some(cache), None) = (scene.force_models.as_ref(), cutscene) {
@@ -7336,7 +7368,8 @@ impl App {
                             place = glam::Mat4::from_scale(glam::Vec3::ZERO);
                         }
                         if let Some(model) = cache.get(&(k, body.model_record)) {
-                            r.update_bones(model, &body.character.skin_matrices(&pose, place));
+                            self.skin_scratch.skin_from(&body.character, &pose, place);
+                            r.update_bones(model, &self.skin_scratch.skin);
                         }
                         // the blob under each one drawn (bone slots 14 and 17, the feet; 2, the head)
                         if let (Some(colour), false) = (scene.blob, place.x_axis.length() == 0.0) {
@@ -7424,7 +7457,8 @@ impl App {
                     if !game.visible[i] {
                         place = glam::Mat4::from_scale(glam::Vec3::ZERO);
                     }
-                    r.update_bones(model, &game.bodies[i].character.skin_matrices(&pose, place));
+                    self.skin_scratch.skin_from(&game.bodies[i].character, &pose, place);
+                    r.update_bones(model, &self.skin_scratch.skin);
                 }
                 let mut view = game.camera.view;
                 view.pitch += self.vfx.as_ref().map_or(0, |v| v.shake_pitch()) as i64;
@@ -7458,7 +7492,8 @@ impl App {
                 for k in 0..2 {
                     if let Some((m, pose, place)) = s.pose(k) {
                         if let (Some(model), Some(ch)) = (run.models.get(m), s.characters.get(m)) {
-                            r.update_bones(model, &ch.skin_matrices(&pose, place));
+                            self.skin_scratch.skin_from(ch, &pose, place);
+                            r.update_bones(model, &self.skin_scratch.skin);
                             // (light 2 turned to the face near the eye, 0x353448)
                             let more = scene.light.and_then(|l| Some((l.toward, l.more?[1])));
                             r.set_fill(model, more.and_then(|(t, (c2, t2))| s.fill(k, t, (t2, c2), &self.scene_lights.1)));
@@ -7493,7 +7528,8 @@ impl App {
                 for s in 0..2 {
                     if let (Some((pose, place)), Some(model)) = (run.scene.pose(s), run.models[s].get(&run.scene.models[s])) {
                         let ch = &run.scene.characters[&run.scene.models[s]];
-                        r.update_bones(model, &ch.skin_matrices(&pose, place));
+                        self.skin_scratch.skin_from(ch, &pose, place);
+                        r.update_bones(model, &self.skin_scratch.skin);
                     }
                 }
                 let fov_y = kumite_game::view_camera(&kumite_sim::camera::View { h: 500, ..Default::default() }).2;
@@ -7514,10 +7550,12 @@ impl App {
             (None, Some(scene)) if self.bowl.is_some() => {
                 let Some(run) = self.bowl.as_ref() else { return };
                 if let (Some((ch, pose, place)), Some(model)) = (run.scene.pose(), run.models.get(run.scene.bowl.current)) {
-                    r.update_bones(model, &ch.skin_matrices(&pose, place));
+                    self.skin_scratch.skin_from(ch, &pose, place);
+                    r.update_bones(model, &self.skin_scratch.skin);
                 }
                 if let (Some((ch, pose, place)), Some(Some(model))) = (run.scene.partner_pose(), run.partners.get(run.scene.bowl.current)) {
-                    r.update_bones(model, &ch.skin_matrices(&pose, place));
+                    self.skin_scratch.skin_from(ch, &pose, place);
+                    r.update_bones(model, &self.skin_scratch.skin);
                 }
                 // (the PS2's projection 0x4334C0 in the Bowl, read in PCSX2: 768.75 a unit across, a fight's)
                 let fov_y = kumite_game::view_camera(&kumite_sim::camera::View { h: 442, ..Default::default() }).2;
@@ -7776,6 +7814,16 @@ impl App {
                     counts.people_queued as f64 / n,
                     counts.people_direct as f64 / n,
                 );
+                // (round 35: retained-scratch growth — steady state grown 0)
+                log::info!(
+                    "pose-scratch {} over {} frames: people cap {}, people grown {}, draw-skin cap {}, draw-skin grown {}",
+                    counts.mode,
+                    counts.frames,
+                    people_stats.scratch_cap,
+                    counts.people_scratch_grew,
+                    self.skin_scratch.skin.capacity(),
+                    self.skin_scratch.take_grew(),
+                );
                 *counts = DrawSceneCounts::default();
             }
             if counts.frames == 0 {
@@ -7796,6 +7844,7 @@ impl App {
             counts.people_skipped += people_stats.skipped;
             counts.people_queued += people_stats.queued;
             counts.people_direct += people_stats.direct;
+            counts.people_scratch_grew += people_stats.scratch_grew as u64;
             counts.flare += flare.len() as u64;
             counts.backdrop += r.backdrop.len() as u64;
             counts.grass += cam.grass.map_or(0, |g| u64::from(g.rows) * u64::from(g.row));
@@ -9394,6 +9443,12 @@ fn people_character(model_file: &Path, motion_files: &[std::path::PathBuf], stag
         guard.insert(key, built.clone());
     }
     built
+}
+
+/// Whether a caller that will replace `Scene.people` still needs the arena's
+/// default crowd loaded (round 35, Manus load audit).
+fn should_load_default_people(people_overridden: bool) -> bool {
+    !people_overridden
 }
 
 /// The effect atlas from the converted hit-spark sheets' index maps (EXE pictures 007 / 008); `smooth`: filtered, as
@@ -11391,6 +11446,7 @@ fn new_app(root: std::path::PathBuf, args: Vec<String>) -> Result<Option<App>> {
         game_data: false,
         log_menu_open: false,
         scene_counts: DrawSceneCounts::default(),
+        skin_scratch: kumite_assets::PoseScratch::default(),
         log_export_msg: None,
         data_message: None,
         assets,
@@ -11593,6 +11649,14 @@ fn run(data: std::path::PathBuf, root: std::path::PathBuf, args: Vec<String>) ->
 
 #[cfg(test)]
 mod tests {
+    /// Round 35 (Manus load audit): only a caller replacing the people skips
+    /// the arena's default crowd.
+    #[test]
+    fn stage_load_skips_default_people_only_when_replaced() {
+        assert!(super::should_load_default_people(false));
+        assert!(!super::should_load_default_people(true));
+    }
+
     /// #416: the attract demo brings the extra fighters (Tekken 2's) too, after the original's list.
     #[test]
     fn the_demo_fights_bring_the_extra_fighters() {
@@ -11957,7 +12021,7 @@ mod tests {
     /// Round 31: the place_people partition is exact, and a miscount breaks it.
     #[test]
     fn place_people_stats_partition_exactly() {
-        let ok = super::PlacePeopleStats { total: 10, no_walker_body: 2, hidden: 3, no_clip: 1, posed: 4, skipped: 1, queued: 2, direct: 1 };
+        let ok = super::PlacePeopleStats { total: 10, no_walker_body: 2, hidden: 3, no_clip: 1, posed: 4, skipped: 1, queued: 2, direct: 1, ..Default::default() };
         assert!(ok.partitions());
         assert!(super::PlacePeopleStats::default().partitions());
         let mut bad = ok;

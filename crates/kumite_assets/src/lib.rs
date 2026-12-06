@@ -487,12 +487,23 @@ impl Character {
     /// World matrix of every node for frame `frame` of clip `clip` (rest pose for nodes without a track).
     /// `lock_root_xz` removes horizontal root motion (the simulation moves the fighter itself).
     pub fn pose(&self, clip: usize, frame: usize, lock_root_xz: bool) -> Vec<Mat4> {
+        let mut world = Vec::new();
+        self.pose_into(clip, frame, lock_root_xz, &mut world);
+        world
+    }
+
+    /// [`Character::pose`] written into `out` (cleared first, capacity retained:
+    /// round 35, DeepSeek retained-scratch job). Bit-identical to `pose` — the
+    /// same writes in the same order over the same identity start.
+    pub fn pose_into(&self, clip: usize, frame: usize, lock_root_xz: bool, out: &mut Vec<Mat4>) {
         // (round 31: exact-repeat counting for the game-step probe; off by
         // default, one relaxed load when off, nothing reads it back)
         crate::probe::note_pose(self.nodes.len(), std::ptr::from_ref(self) as usize, 0, clip, frame, lock_root_xz);
         let c = &self.clips[clip];
         let f = frame.min(c.frames.saturating_sub(1));
-        let mut world = vec![Mat4::IDENTITY; self.nodes.len()];
+        out.clear();
+        out.resize(self.nodes.len(), Mat4::IDENTITY);
+        let world = out;
         for &i in &self.order {
             let n = &self.nodes[i];
             let r = c.rotations[i].as_ref().map_or(n.rotation, |v| v[f.min(v.len() - 1)]);
@@ -507,17 +518,25 @@ impl Character {
             };
             world[i] = n.parent.map_or(local, |p| world[p] * local);
         }
-        world
     }
 
     /// Like [`Character::pose`], but playing another character's clip on this skeleton: tracks are matched by
     /// node name (the original's skeletons share their joint names); bones the other character lacks keep their
     /// rest pose, and only the root takes the other clip's translation (bone lengths stay this character's).
     pub fn pose_from(&self, other: &Character, clip: usize, frame: usize, lock_root_xz: bool) -> Vec<Mat4> {
+        let mut world = Vec::new();
+        self.pose_from_into(other, clip, frame, lock_root_xz, &mut world);
+        world
+    }
+
+    /// [`Character::pose_from`] written into `out` (round 35, as [`Character::pose_into`]).
+    pub fn pose_from_into(&self, other: &Character, clip: usize, frame: usize, lock_root_xz: bool, out: &mut Vec<Mat4>) {
         crate::probe::note_pose(self.nodes.len(), std::ptr::from_ref(self) as usize, std::ptr::from_ref(other) as usize, clip, frame, lock_root_xz);
         let c = &other.clips[clip];
         let f = frame.min(c.frames.saturating_sub(1));
-        let mut world = vec![Mat4::IDENTITY; self.nodes.len()];
+        out.clear();
+        out.resize(self.nodes.len(), Mat4::IDENTITY);
+        let world = out;
         for &i in &self.order {
             let n = &self.nodes[i];
             let j = other.nodes.iter().position(|o| o.name == n.name);
@@ -535,7 +554,6 @@ impl Character {
             let local = Mat4::from_rotation_translation(r, t);
             world[i] = n.parent.map_or(local, |p| world[p] * local);
         }
-        world
     }
 
     /// This body with `donor`'s clips in place of its own (the copying character): each track goes to the node of
@@ -594,7 +612,61 @@ impl Character {
 
     /// Skinning matrices (joint world × inverse bind) for a node pose, with a placement transform applied.
     pub fn skin_matrices(&self, node_world: &[Mat4], placement: Mat4) -> Vec<Mat4> {
-        self.joints.iter().zip(&self.inverse_bind).map(|(&j, ibm)| placement * node_world[j] * *ibm).collect()
+        let mut out = Vec::new();
+        self.skin_matrices_into(node_world, placement, &mut out);
+        out
+    }
+
+    /// [`Character::skin_matrices`] written into `out` (cleared first, capacity
+    /// retained: round 35). Bit-identical — same zip, same multiply order.
+    pub fn skin_matrices_into(&self, node_world: &[Mat4], placement: Mat4, out: &mut Vec<Mat4>) {
+        out.clear();
+        out.extend(self.joints.iter().zip(&self.inverse_bind).map(|(&j, ibm)| placement * node_world[j] * *ibm));
+    }
+}
+
+/// Retained pose/skin vectors for one call-site loop (round 35, DeepSeek
+/// retained-scratch job): reused across frames, so steady-state growth is 0
+/// and the per-frame pose/skin allocations are gone. `grew` counts the calls
+/// where a vector's capacity had to grow — the device log flushes it once a
+/// second; anything above 0 in steady state means a character swap (or the
+/// scratch being recreated, an ownership bug).
+#[derive(Clone, Debug, Default)]
+pub struct PoseScratch {
+    pub pose: Vec<Mat4>,
+    pub skin: Vec<Mat4>,
+    grew: u32,
+}
+
+impl PoseScratch {
+    /// Fill `self.pose` for `ch` (see [`Character::pose_into`]).
+    pub fn pose(&mut self, ch: &Character, clip: usize, frame: usize, lock_root_xz: bool) {
+        let before = self.pose.capacity();
+        ch.pose_into(clip, frame, lock_root_xz, &mut self.pose);
+        self.grew += u32::from(self.pose.capacity() > before);
+    }
+
+    /// Fill `self.skin` from `self.pose` (see [`Character::skin_matrices_into`]).
+    pub fn skin(&mut self, ch: &Character, placement: Mat4) {
+        let before = self.skin.capacity();
+        // (the pose is taken out so skin can read it while writing self.skin)
+        let pose = std::mem::take(&mut self.pose);
+        ch.skin_matrices_into(&pose, placement, &mut self.skin);
+        self.pose = pose;
+        self.grew += u32::from(self.skin.capacity() > before);
+    }
+
+    /// Fill `self.skin` from a pose held elsewhere (the fighters' draw: the
+    /// pose comes from the game, only the skin vector is retained here).
+    pub fn skin_from(&mut self, ch: &Character, pose: &[Mat4], placement: Mat4) {
+        let before = self.skin.capacity();
+        ch.skin_matrices_into(pose, placement, &mut self.skin);
+        self.grew += u32::from(self.skin.capacity() > before);
+    }
+
+    /// Growth events since the last call (and reset).
+    pub fn take_grew(&mut self) -> u32 {
+        std::mem::take(&mut self.grew)
     }
 }
 
@@ -1311,7 +1383,101 @@ fn to_image(d: &gltf::image::Data) -> Result<Image> {
 
 #[cfg(test)]
 mod tests {
-    use super::channel_frame;
+    use super::{channel_frame, Character, Clip, Image, Node, PoseScratch};
+    use glam::{Mat4, Quat, Vec3};
+    use std::collections::HashMap;
+
+    /// Root + one child, one joint, one 2-frame clip with a root track
+    /// (round 35: the retained-scratch tests' character).
+    fn scratch_character() -> Character {
+        let node = |name: &str, parent: Option<usize>, t: Vec3| Node { name: name.into(), parent, translation: t, rotation: Quat::IDENTITY };
+        Character {
+            name: "scratch".into(),
+            nodes: vec![node("root", None, Vec3::new(1.0, 0.0, 0.0)), node("child", Some(0), Vec3::new(0.0, 2.0, 0.0))],
+            order: vec![0, 1],
+            joints: vec![1],
+            inverse_bind: vec![Mat4::IDENTITY],
+            vertices: vec![],
+            indices: vec![],
+            blend_from: 0,
+            layers: [0, 0],
+            texture: Image { width: 0, height: 0, rgba: vec![] },
+            filtered: false,
+            mark: None,
+            wings: None,
+            clips: vec![Clip {
+                name: "c".into(),
+                frames: 2,
+                rotations: vec![None, None],
+                translations: vec![Some(vec![Vec3::new(3.0, 0.0, 4.0), Vec3::new(5.0, 1.0, 6.0)]), None],
+                scales: vec![None, None],
+                angles: vec![],
+                channels: vec![],
+            }],
+            clip_index: HashMap::new(),
+            cloth: vec![],
+            follow: vec![],
+            blades: vec![],
+            slots: vec![],
+        }
+    }
+
+    fn same(a: &[Mat4], b: &[Mat4]) -> bool {
+        a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.to_cols_array() == y.to_cols_array())
+    }
+
+    #[test]
+    fn pose_into_is_bit_identical_and_stops_growing() {
+        let ch = scratch_character();
+        let mut scratch = PoseScratch::default();
+        for lock in [false, true] {
+            for frame in [0, 1, 9] {
+                scratch.pose(&ch, 0, frame, lock);
+                assert!(same(&ch.pose(0, frame, lock), &scratch.pose), "lock {lock} frame {frame}");
+            }
+        }
+        // (capacity reached on the first fill; nothing since has grown)
+        let cap = scratch.pose.capacity();
+        scratch.pose(&ch, 0, 0, false);
+        assert_eq!(scratch.pose.capacity(), cap);
+        assert_eq!(scratch.take_grew(), 1, "only the first fill grew");
+        scratch.pose(&ch, 0, 1, true);
+        assert_eq!(scratch.take_grew(), 0);
+    }
+
+    #[test]
+    fn pose_from_into_and_skin_into_are_bit_identical() {
+        let ch = scratch_character();
+        let mut scratch = PoseScratch::default();
+        let mut out = Vec::new();
+        ch.pose_from_into(&ch, 0, 1, true, &mut out);
+        assert!(same(&ch.pose_from(&ch, 0, 1, true), &out));
+        scratch.pose(&ch, 0, 1, false);
+        let placement = Mat4::from_translation(Vec3::new(3.0, 0.0, 0.0));
+        let want = ch.skin_matrices(&scratch.pose.clone(), placement);
+        scratch.skin(&ch, placement);
+        assert!(same(&want, &scratch.skin));
+        // (skin() hands the pose back untouched)
+        assert!(same(&ch.pose(0, 1, false), &scratch.pose));
+        let mut from = PoseScratch::default();
+        from.skin_from(&ch, &scratch.pose, placement);
+        assert!(same(&want, &from.skin));
+    }
+
+    #[test]
+    fn scratch_leaves_no_stale_tail_on_shrink() {
+        let big = scratch_character();
+        let mut small = scratch_character();
+        small.nodes.truncate(1);
+        small.order = vec![0];
+        small.joints = vec![0];
+        let mut scratch = PoseScratch::default();
+        scratch.pose(&big, 0, 0, false);
+        assert_eq!(scratch.pose.len(), 2);
+        scratch.pose(&small, 0, 0, false);
+        assert_eq!(scratch.pose.len(), 1);
+        assert!(same(&small.pose(0, 0, false), &scratch.pose));
+    }
 
     #[test]
     fn a_texture_channel_loops_from_its_start() {
