@@ -125,7 +125,7 @@ impl Phase {
     }
 }
 
-pub const COUNTS: usize = 13;
+pub const COUNTS: usize = 15;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Count {
@@ -146,6 +146,12 @@ pub enum Count {
     /// Sounds started by `Game::step_sound` (round 37, DeepSeek sound audit:
     /// events/step beside the sound phase's average and max).
     SoundEvents,
+    /// Spring slots stepped by `Game::step_springs` (round 38, DeepSeek
+    /// springs/hands audit: only Roger/True Ogre carry springs, so this
+    /// names whether the springs phase can matter at all).
+    SpringSlots,
+    /// Hands whose finger mix was skipped as settled, weight 0 (round 38).
+    HandsSettled,
 }
 
 impl Count {
@@ -164,6 +170,8 @@ impl Count {
             Self::Volumes => "Volumes",
             Self::AiDeadSkips => "AiDeadSkips",
             Self::SoundEvents => "SoundEvents",
+            Self::SpringSlots => "SpringSlots",
+            Self::HandsSettled => "HandsSettled",
         }
     }
 }
@@ -434,6 +442,15 @@ pub fn render(s: &Sample) -> Option<String> {
         max_ms(Phase::Camera),
         max_ms(Phase::Heads),
         max_ms(Phase::Faces),
+    ));
+    // Springs/hands cadence (round 38): spring slots and settled (skipped)
+    // hands per step, with each phase's worst single step.
+    out.push_str(&format!(
+        " | springs/step: slots {:.1}, max {:.2} ms | hands/step: settled {:.1}, max {:.2} ms",
+        per_step(Count::SpringSlots),
+        max_ms(Phase::Springs),
+        per_step(Count::HandsSettled),
+        max_ms(Phase::Hands),
     ));
     Some(out.trim_end().to_owned())
 }

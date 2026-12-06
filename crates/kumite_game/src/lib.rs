@@ -2411,6 +2411,7 @@ impl Game {
                 // (+0x84C: slot 6's height, read by the next frame's wave)
                 f.high = fixed_slots(b, &pose, place).get(6).map_or(0, |p| p[1]);
             }
+            probe::count(probe::Count::SpringSlots, b.springs.len() as u64);
             let springs = step_springs(b, &mut pose, place, &self.springs[i]);
             (self.flaps[i], self.springs[i]) = (f, springs);
         }
@@ -2498,7 +2499,7 @@ pub(crate) fn step_hands_face(body: &Body, f: &kumite_sim::Fighter, gd: &kumite_
             thrown_10: f.thrown && f.frame == 10,
         };
         let ops = m.properties.iter().flatten().filter(|q| q.frame == f.frame).map(|q| (q.op, q.arg));
-        hands.step(p, cues, ops);
+        probe::count(probe::Count::HandsSettled, hands.step(p, cues, ops));
     }
     // (Tekken Tag's faces run for a body without face poses too, on its faces 0)
     if body.face.is_some() || gd.tag_moves {

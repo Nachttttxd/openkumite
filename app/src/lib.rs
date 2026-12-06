@@ -394,6 +394,15 @@ impl Person {
     }
 }
 
+/// Advance the arena's scene-owned walkers in their existing order (Tag-owned copies are stepped by the game).
+fn step_owned_walkers<'a>(walkers: impl Iterator<Item = &'a mut kumite_game::crowd::Walker>, own: bool) {
+    if own {
+        for walker in walkers {
+            walker.step();
+        }
+    }
+}
+
 /// The attract embu running: the scene and, per slot, a GPU mesh for every cast model.
 struct EmbuRun {
     scene: kumite_game::embu::EmbuScene,
@@ -2717,9 +2726,7 @@ impl App {
             if let Some(m) = s.objects.as_mut() {
                 m.step(s.eye, s.view_proj, &fighters, &landings);
             }
-            for p in s.people.iter_mut().filter(|_| own) {
-                p.walker.step();
-            }
+            step_owned_walkers(s.people.iter_mut().map(|p| &mut p.walker), own);
         }
         thunder
     }
@@ -11649,6 +11656,25 @@ fn run(data: std::path::PathBuf, root: std::path::PathBuf, args: Vec<String>) ->
 
 #[cfg(test)]
 mod tests {
+    /// The scene advances its own walkers once; Tag's game-owned copies are advanced elsewhere.
+    #[test]
+    fn arena_walker_stepping_respects_scene_ownership() {
+        let walker = || {
+            let mut walker =
+                kumite_game::crowd::Walker::new(&serde_json::json!({"motions": [0], "wait": [0, 0], "start": [0, 0]}), &serde_json::json!({"0": [1.0, 0.0, 0.0]}), &serde_json::json!([1.0]), 1);
+            walker.frames.insert((0, 0), 10);
+            walker
+        };
+
+        let mut owned = [walker(), walker()];
+        super::step_owned_walkers(owned.iter_mut(), true);
+        assert!(owned.iter().all(|walker| walker.now().is_some_and(|(_, frame, _, _)| frame == 1)));
+
+        let mut game_owned = [walker(), walker()];
+        super::step_owned_walkers(game_owned.iter_mut(), false);
+        assert!(game_owned.iter().all(|walker| walker.now().is_some_and(|(_, frame, _, _)| frame == 0)));
+    }
+
     /// Round 35 (Manus load audit): only a caller replacing the people skips
     /// the arena's default crowd.
     #[test]
