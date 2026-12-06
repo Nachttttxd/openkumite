@@ -10,7 +10,7 @@
 //! CPU mirror of the vertex shader's floor-cell wrapping (`cell_shift` / `static_vertex` in shader.wgsl),
 //! so a floor-cell mesh can be culled by where it is DRAWN, not where its bounds say it is.
 
-use crate::off_screen;
+use crate::{off_screen, OffScreenTransform};
 use glam::{Mat4, Vec3};
 
 /// The GPU's division can differ from the CPU's in the last bit; widen the shift range this much.
@@ -96,8 +96,13 @@ impl CellWindow {
 /// Whether a floor-cell mesh is certainly not visible this frame. Conservative: any case that cannot
 /// be modelled (NaN, a non-positive y span, too many possible wrap copies) returns false.
 pub fn cell_mesh_off(bounds: [Vec3; 2], cells: Option<CellSpan>, win: &CellWindow, place: Mat4, view_proj: Mat4) -> bool {
+    cell_mesh_off_inner(bounds, cells, win, place, view_proj, None)
+}
+
+fn cell_mesh_off_inner(bounds: [Vec3; 2], cells: Option<CellSpan>, win: &CellWindow, place: Mat4, view_proj: Mat4, transform: Option<OffScreenTransform>) -> bool {
     let Some(cs) = cells.filter(|_| win.active) else {
-        return off_screen(bounds, place, view_proj); // the shader does not move this mesh
+        return transform.map_or_else(|| off_screen(bounds, place, view_proj), |t| t.off_screen(bounds, crate::CULL_GUARD));
+        // the shader does not move this mesh
     };
     let finite = cs.lo.iter().chain(&cs.hi).chain(&win.centre).all(|v| v.is_finite()) && win.grass_pad.is_finite();
     if !finite || win.span[0].is_nan() {
@@ -144,7 +149,9 @@ pub fn cell_mesh_off(bounds: [Vec3; 2], cells: Option<CellSpan>, win: &CellWindo
                 }
             }
             let shift = Vec3::new(sx, 0.0, sz);
-            if !off_screen([lo + shift - pad, hi + shift + pad], place, view_proj) {
+            let shifted_bounds = [lo + shift - pad, hi + shift + pad];
+            let off = transform.map_or_else(|| off_screen(shifted_bounds, place, view_proj), |t| t.off_screen(shifted_bounds, crate::CULL_GUARD));
+            if !off {
                 return false;
             }
         }
@@ -165,11 +172,34 @@ pub struct FrameCull {
 }
 
 impl FrameCull {
+    /// Prepare the shared matrix product once for a run of culls with these camera inputs.
+    pub(crate) fn prepare(&self) -> PreparedFrameCull {
+        PreparedFrameCull { window: self.window, grass_lattice: self.grass_lattice, transform: OffScreenTransform::new(self.place, self.view_proj) }
+    }
+
     /// Certainly not visible this frame. `bounds` and `cells` are one mesh's, or a batch's union of its members'.
     pub fn off(&self, bounds: [Vec3; 2], cells: Option<CellSpan>) -> bool {
         let mut w = self.window;
         w.grass_pad = self.grass_lattice.map_or(0.0, |l| l + bounds[1].y.max(0.0));
         cell_mesh_off(bounds, cells, &w, self.place, self.view_proj)
+    }
+}
+
+/// A `FrameCull` prepared once for a run of meshes. The cached transform is valid only for that
+/// frame's fixed camera/place inputs; callers create a new value for each render pass/frame.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PreparedFrameCull {
+    window: CellWindow,
+    grass_lattice: Option<f32>,
+    transform: OffScreenTransform,
+}
+
+impl PreparedFrameCull {
+    /// Certainly not visible this frame. `bounds` and `cells` are one mesh's, or a batch's union of its members'.
+    pub(crate) fn off(&self, bounds: [Vec3; 2], cells: Option<CellSpan>) -> bool {
+        let mut w = self.window;
+        w.grass_pad = self.grass_lattice.map_or(0.0, |l| l + bounds[1].y.max(0.0));
+        cell_mesh_off_inner(bounds, cells, &w, Mat4::IDENTITY, Mat4::IDENTITY, Some(self.transform))
     }
 }
 
@@ -303,6 +333,45 @@ mod tests {
     fn frame(window: CellWindow) -> FrameCull {
         FrameCull { view_proj: Mat4::IDENTITY, place: Mat4::IDENTITY, window, grass_lattice: None }
     }
+
+    #[test]
+    fn prepared_frame_cull_matches_per_call_strip_cull() {
+        let mut s = 0xD1B5_4A32_D192_ED03u64;
+        let mut next = move || {
+            s = s.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            (s >> 40) as f32 / (1u64 << 24) as f32
+        };
+        for i in 0..5000 {
+            let window = CellWindow {
+                active: next() < 0.8,
+                span: [0.5 + next() * 200.0, 0.5 + next() * 200.0],
+                centre: [next() * 400.0 - 200.0, next() * 400.0 - 200.0],
+                reach: 1.0 + next() * 150.0,
+                grass_pad: 0.0,
+            };
+            let place = Mat4::from_translation(Vec3::new(next() * 4.0 - 2.0, next() * 4.0 - 2.0, next() * 4.0 - 2.0));
+            let view_proj = Mat4::from_scale(Vec3::splat(0.2 + next() * 1.5));
+            let frame = FrameCull { view_proj, place, window, grass_lattice: if i % 2 == 0 { Some(next() * 0.5) } else { None } };
+            let x = next() * 100.0 - 50.0;
+            let z = next() * 100.0 - 50.0;
+            let bounds = [Vec3::new(x, -0.5, z), Vec3::new(x + next() * 2.0, 0.5 + next(), z + next() * 2.0)];
+            let cells = match i % 4 {
+                0 => None,
+                1 => Some(CellSpan::UNBOUNDED),
+                _ => {
+                    let cx = next() * 400.0 - 200.0;
+                    let cz = next() * 400.0 - 200.0;
+                    Some(CellSpan { lo: [cx, cz], hi: [cx + next() * 20.0, cz + next() * 20.0], plain: i % 3 == 0 })
+                }
+            };
+            let mut per_call_window = window;
+            per_call_window.grass_pad = frame.grass_lattice.map_or(0.0, |l| l + bounds[1].y.max(0.0));
+            let reference = cell_mesh_off(bounds, cells, &per_call_window, place, view_proj);
+            let prepared = frame.prepare().off(bounds, cells);
+            assert_eq!(prepared, reference, "prepared cull differs at deterministic case {i}: {bounds:?}, {cells:?}, {window:?}");
+        }
+    }
+
     fn span(lo: [f32; 2], hi: [f32; 2], plain: bool) -> Option<CellSpan> {
         Some(CellSpan { lo, hi, plain })
     }

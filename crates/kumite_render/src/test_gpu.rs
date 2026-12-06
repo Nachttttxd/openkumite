@@ -522,6 +522,47 @@ mod gpu_tests {
         drop(renderer);
     }
 
+    /// A floor-cell strip beyond the camera's floor-level reach is omitted by the prepared
+    /// strip cull. Drawing it with that cull disabled lets the vertex shader drop it instead;
+    /// the captured pictures must be byte-identical. (Skips with no adapter.)
+    #[test]
+    fn prepared_strip_cull_matches_shader_dropped_pixels() {
+        let Some((mut renderer, log)) = pollster::block_on(capture_validation()) else {
+            eprintln!("no adapter: skipping the strip cell-cull pixel A/B test");
+            return;
+        };
+        let tex = renderer.texture(1, 1, &[255, 40, 20, 255]);
+        let quad = [
+            crate::StaticVertex { pos: [-1.0, 0.0, 0.0], uv: [0.0, 0.0], color: [1.0; 4], cell: [1000.0, 1000.0, 0.0, 1.0], normal: [0.0, 0.0, 1.0, 0.0] },
+            crate::StaticVertex { pos: [1.0, 0.0, 0.0], uv: [1.0, 0.0], color: [1.0; 4], cell: [1000.0, 1000.0, 0.0, 1.0], normal: [0.0, 0.0, 1.0, 0.0] },
+            crate::StaticVertex { pos: [1.0, 2.0, 0.0], uv: [1.0, 1.0], color: [1.0; 4], cell: [1000.0, 1000.0, 0.0, 1.0], normal: [0.0, 0.0, 1.0, 0.0] },
+            crate::StaticVertex { pos: [-1.0, 2.0, 0.0], uv: [0.0, 1.0], color: [1.0; 4], cell: [1000.0, 1000.0, 0.0, 1.0], normal: [0.0, 0.0, 1.0, 0.0] },
+        ];
+        let mesh = renderer.static_mesh(&quad, &[0, 1, 2, 0, 2, 3], tex).blended(1);
+        let statics = [&mesh];
+        let strips = [(0, false, 0)];
+        let mut cam = crate::Camera::new(glam::Vec3::new(0.0, 1.0, 5.0), glam::Vec3::new(0.0, 1.0, 0.0), 0.8);
+        cam.floor_levels = Some(crate::FloorLevels { limits: [0.0; 4], half: [1.0; 2], cell: [10_000.0; 2], window: [100.0; 2], reach: 50.0, centre: [0.0; 2] });
+
+        renderer.set_toggles(crate::diag::PassToggles::default());
+        let culled = renderer.render_offscreen_with(&cam, &[], &statics, &strips, None, &[], None, &[]).expect("prepared-cull strip frame renders");
+        let a = renderer.capture().expect("prepared-cull strip frame reads back");
+        assert_eq!(culled.draw_calls, 0, "the strip is rejected by the cell-reach cull");
+
+        renderer.set_toggles(crate::diag::PassToggles { no_strip_cell_cull: true, ..Default::default() });
+        let drawn = renderer.render_offscreen_with(&cam, &[], &statics, &strips, None, &[], None, &[]).expect("shader-dropped strip frame renders");
+        let b = renderer.capture().expect("shader-dropped strip frame reads back");
+        assert_eq!(drawn.draw_calls, 1, "the disabled cull submits the strip for the vertex shader to reject");
+        assert_eq!((a.width, a.height), (b.width, b.height));
+        let diff = crate::diag::diff_rgba(&a.rgba, &b.rgba, a.width, 0).expect("capture dimensions match");
+        assert_eq!(diff.differing, 0, "prepared strip cull changes pixels: {}", diff.summary());
+        let device = renderer.device();
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        let errors = log.take();
+        assert!(errors.is_empty(), "validation errors on the headless device: {errors:?}");
+        drop(renderer);
+    }
+
     /// The stage and its strips share one pass in production; this A/B uses the test-only
     /// legacy boundary as reference. Overlapping blue alpha over an opaque red stage also
     /// verifies that strips still execute after all stage geometry.
