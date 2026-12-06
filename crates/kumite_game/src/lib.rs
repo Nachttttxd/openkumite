@@ -7,7 +7,8 @@ use kumite_assets::{Assets, Character};
 use kumite_sim::data::{Moveset, MovesetIndex};
 use kumite_sim::detmath::DetMath;
 use kumite_sim::input::Pad;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
 pub mod arena_motion;
 pub mod bout;
 pub mod bowl;
@@ -30,7 +31,7 @@ pub mod weather;
 
 use kumite_sim::camera::{CameraData, EndCam, FightCamera, Sample, Shot, Subject, View};
 use kumite_sim::{Animations, BodyVolumes, Fight, GameData, Sphere, Turns};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 
 /// Converted glTF space is metres; the simulation works in game units (≈ mm).
 pub const UNITS: f32 = 1000.0;
@@ -938,6 +939,34 @@ pub struct BallSetup {
     pub rounds: u32,
 }
 
+/// The session cache of parsed game data, by gamedata path (round 29): parsing it costs
+/// ~1.4 s, and it never changes during a fight, so every fight load after the first reuses
+/// the same `Arc` instead of re-parsing the pack.
+static GAME_DATA_CACHE: OnceLock<Mutex<HashMap<PathBuf, Arc<GameData>>>> = OnceLock::new();
+
+/// The cached value for `key`, loading and caching it on a miss. A failed load is not
+/// inserted, so a later call retries it. The mutex is held across the load: that serializes
+/// concurrent first loads briefly, which is acceptable (the first load only), and a failed
+/// load does not poison the cache.
+fn cached_value<T, F: FnOnce() -> Result<T>>(cache: &Mutex<HashMap<PathBuf, Arc<T>>>, key: PathBuf, load: F) -> Result<Arc<T>> {
+    let mut cache = cache.lock().map_err(|_| anyhow::anyhow!("GameData cache mutex poisoned"))?;
+    if let Some(value) = cache.get(&key) {
+        return Ok(Arc::clone(value));
+    }
+    let value = Arc::new(load()?);
+    cache.insert(key, Arc::clone(&value));
+    Ok(value)
+}
+
+/// The game data at `gamedata`, parsed once per session and shared by every later fight
+/// load. The key is the path as supplied, not canonicalized (the app root is fixed and
+/// always constructed the same way; a different spelling is a separate entry), and edits
+/// to the pack on disk mid-session are intentionally not observed.
+pub(crate) fn cached_game_data(gamedata: &Path) -> Result<Arc<GameData>> {
+    let cache = GAME_DATA_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    cached_value(cache, gamedata.to_path_buf(), || GameData::load(gamedata))
+}
+
 impl Game {
     pub fn load(assets: &Assets, models: [usize; 2]) -> Result<Self> {
         Self::load_with(assets, models, [None, None])
@@ -961,7 +990,7 @@ impl Game {
         let rules: serde_json::Value = kumite_sim::data::load(&gd.join("rules.json"))?;
         let index: MovesetIndex = kumite_sim::data::load(&gd.join("movesets/index.json"))?;
         let shared_elapsed = load_start.elapsed();
-        let data = Arc::new(GameData::load(&gd)?);
+        let data = cached_game_data(&gd)?;
         let gamedata_elapsed = load_start.elapsed() - shared_elapsed;
         let mut movesets = Vec::new();
         let mut bodies = Vec::new();
@@ -2802,5 +2831,25 @@ mod send_checks {
     #[test]
     fn moveset_is_send() {
         needs_send::<super::Moveset>();
+    }
+}
+
+#[cfg(test)]
+mod game_data_cache_tests {
+    use super::*;
+
+    #[test]
+    fn cache_reuses_successful_values_and_does_not_keep_failures() -> Result<()> {
+        let cache: Mutex<HashMap<PathBuf, Arc<u8>>> = Mutex::new(HashMap::new());
+        let first = cached_value(&cache, PathBuf::from("a"), || Ok(7))?;
+        let second = cached_value(&cache, PathBuf::from("a"), || Ok(9))?;
+        assert!(Arc::ptr_eq(&first, &second));
+        assert_eq!(*second, 7);
+        let other = cached_value(&cache, PathBuf::from("b"), || Ok(11))?;
+        assert_eq!(*other, 11);
+        assert!(cached_value(&cache, PathBuf::from("c"), || Err(anyhow::anyhow!("nope"))).is_err());
+        let retried = cached_value(&cache, PathBuf::from("c"), || Ok(13))?;
+        assert_eq!(*retried, 13);
+        Ok(())
     }
 }

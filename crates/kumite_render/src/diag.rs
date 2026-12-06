@@ -144,6 +144,13 @@ pub struct PassToggles {
     /// static strip (the strip cell cull off).
     pub no_cell_cull: bool,
     pub no_strip_cell_cull: bool,
+    /// Behaviour toggles (round 29, Claude reply #12): send spin matrices and Track vertex
+    /// lists one `write_buffer` each, as before the animate-write consolidation (also turns
+    /// off the unchanged-matrix skip and the hidden-Track skip), and rebuild a texture's
+    /// mips after every channel update, as before the per-texture mip batching. Together
+    /// they restore the pre-round-29 animate behaviour for the A/B.
+    pub anim_per_mesh: bool,
+    pub mips_each: bool,
 }
 
 impl PassToggles {
@@ -163,6 +170,8 @@ impl PassToggles {
                 "write_probe" => t.write_probe = true,
                 "no_cell_cull" => t.no_cell_cull = true,
                 "no_strip_cell_cull" => t.no_strip_cell_cull = true,
+                "anim_per_mesh" => t.anim_per_mesh = true,
+                "mips_each" => t.mips_each = true,
                 other => return Err(format!("unknown pass {other:?}")),
             }
         }
@@ -183,6 +192,26 @@ impl PassToggles {
     /// e.g. the app's external files dir. A missing file is the default (nothing skipped).
     pub fn from_file(path: &std::path::Path) -> Self {
         std::fs::read_to_string(path).ok().and_then(|s| Self::parse(&s).ok()).unwrap_or_default()
+    }
+
+    /// The words that are on, for the startup log line that proves which file was read.
+    pub fn active_names(&self) -> Vec<&'static str> {
+        let all = [
+            ("statics", self.statics),
+            ("strips", self.strips),
+            ("glow", self.glow),
+            ("floor_shadow", self.floor_shadow),
+            ("fighters", self.fighters),
+            ("shadow_picture", self.shadow_picture),
+            ("no_cull", self.no_cull),
+            ("sky_per_mesh", self.sky_per_mesh),
+            ("write_probe", self.write_probe),
+            ("no_cell_cull", self.no_cell_cull),
+            ("no_strip_cell_cull", self.no_strip_cell_cull),
+            ("anim_per_mesh", self.anim_per_mesh),
+            ("mips_each", self.mips_each),
+        ];
+        all.iter().filter(|(_, on)| *on).map(|(name, _)| *name).collect()
     }
 }
 
@@ -443,6 +472,38 @@ impl StepStats {
     }
 }
 
+/// What the animation's queue traffic did in a profile window (the renderer counts;
+/// `take_write_counters` reads and resets). Round 29, Claude reply #12. Note the face
+/// path also counts texture rects, and the counters are only read when `animate`
+/// reports, so a face-only scene's rects accumulate into the next animate window.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct WriteCounters {
+    pub direct: u64,
+    pub queued: u64,
+    pub queued_bytes: u64,
+    pub texture_rects: u64,
+    pub mip_rebuilds: u64,
+    pub mip_levels: u64,
+    pub spin_skipped: u64,
+}
+
+impl WriteCounters {
+    pub fn summary(&self, frames: u32) -> String {
+        let n = f64::from(frames.max(1));
+        let per = |x: u64| x as f64 / n;
+        format!(
+            "queue writes per frame: {:.1} direct buffer + {:.1} queued ({:.1} KB) + {:.1} texture rects, {:.1} mip rebuilds ({:.1} levels); {:.1} unchanged spin matrices skipped",
+            per(self.direct),
+            per(self.queued),
+            per(self.queued_bytes) / 1024.0,
+            per(self.texture_rects),
+            per(self.mip_rebuilds),
+            per(self.mip_levels),
+            per(self.spin_skipped)
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -564,5 +625,21 @@ mod tests {
         assert_eq!(last_cpu_from_stat(&line("a) b (c")), Some(7));
         assert_eq!(last_cpu_from_stat("garbage"), None);
         assert_eq!(last_cpu_from_stat("1 (x) S 1 2"), None);
+    }
+
+    #[test]
+    fn write_counters_report_per_frame_averages() {
+        let c = WriteCounters { direct: 20, queued: 100, queued_bytes: 20_480, texture_rects: 10, mip_rebuilds: 5, mip_levels: 40, spin_skipped: 30 };
+        let s = c.summary(10);
+        assert!(s.contains("2.0 direct buffer + 10.0 queued (2.0 KB) + 1.0 texture rects, 0.5 mip rebuilds (4.0 levels); 3.0 unchanged"), "{s}");
+        assert!(WriteCounters::default().summary(0).contains("0.0 direct"));
+    }
+
+    #[test]
+    fn the_animation_toggle_words_parse() {
+        let t = PassToggles::parse("anim_per_mesh, mips_each").unwrap_or_default();
+        assert!(t.anim_per_mesh && t.mips_each && !t.statics);
+        assert_eq!(t.active_names(), ["anim_per_mesh", "mips_each"]);
+        assert!(PassToggles::default().active_names().is_empty());
     }
 }

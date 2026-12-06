@@ -12,7 +12,7 @@ use kumite_sim::ai::{Ai, AiData, AiRng, Sight};
 use kumite_sim::camera::{CameraData, FightCamera, Sample, View};
 use kumite_sim::input::Pad;
 use kumite_sim::melee::{Melee, MeleeState};
-use kumite_sim::{Animations, BodyVolumes, GameData};
+use kumite_sim::{Animations, BodyVolumes};
 
 use crate::bout::{Announcement, CALL_FIRST, CALL_OTHER};
 use crate::{face, hands, head, project_side, shown_pose, step_hands_face, tagface, turn_head, volumes, Actor, Body, FighterAnims, Snapshot, UNITS};
@@ -99,7 +99,9 @@ impl TagGame {
     /// `None` for fighters that are not ready yet.
     pub fn load_with(assets: &Assets, slots: [Slot; 4], teams: Vec<usize>, ai_data: Arc<AiData>, rounds_to_win: u32, preloaded: [Option<Actor>; 4]) -> Result<Self> {
         let gd = assets.root.join("gamedata");
-        let data = Arc::new(GameData::load(&gd)?);
+        let gamedata_start = web_time::Instant::now();
+        let data = crate::cached_game_data(&gd)?;
+        let gamedata_elapsed = gamedata_start.elapsed();
         let actors: Vec<Actor> = slots
             .iter()
             .enumerate()
@@ -143,6 +145,7 @@ impl TagGame {
             playback: None,
         };
         g.next_round();
+        log::info!("tag load_with gamedata: {gamedata_elapsed:?}");
         Ok(g)
     }
 

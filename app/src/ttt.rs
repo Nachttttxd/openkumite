@@ -3237,6 +3237,37 @@ pub struct Posers {
     /// not re-requested until the next visit (`Posers` is reset per visit), so a broken
     /// record cannot spin a request every frame.
     failed: std::collections::HashSet<usize>,
+    /// `step`'s phase timing window (round 29); `None` until the first step.
+    timing: Option<StepTiming>,
+}
+
+/// What one `keep_apart` weighed, for `step`'s timing line.
+#[derive(Clone, Copy, Default)]
+struct KeepApartStats {
+    pairs: usize,
+    iterations: usize,
+    room_cells: usize,
+}
+
+/// `step`'s phase times over a window of about a second (round 29: which phase of the
+/// select step blocks — drain, build, neighbours, keep-apart or hands — measured before
+/// more optimisation is guessed at). Microseconds summed over the window's frames; the
+/// keep-apart counts over its moved frames.
+#[derive(Default)]
+struct StepTiming {
+    since: Option<web_time::Instant>,
+    frames: u32,
+    moved: u32,
+    drain_us: u64,
+    build_us: u64,
+    neighbours_us: u64,
+    keep_apart_us: u64,
+    keep_apart_max_us: u64,
+    hands_us: u64,
+    pairs: u64,
+    iterations: u64,
+    room_cells: u64,
+    shown: usize,
 }
 
 /// The per-character values `load_body` reads from the select JSON, owned so a background
@@ -3339,7 +3370,14 @@ impl Posers {
     /// character of a visit is blank until its body drains instead of hitching; `loaded`
     /// stays per-visit, no cross-visit retention without a memory cap.)
     pub fn step(&mut self, assets: &kumite_assets::Assets, d: &Data, roster: &Roster, s: &Select) {
+        // (the phase marks, round 29: six `Instant::now` a step, ~100 ns, always on — the
+        // window's line is logged only when a frame in it moved, so an idle select is silent)
+        let mut timing = self.timing.take().unwrap_or_default();
+        let us = |from: web_time::Instant, to: web_time::Instant| (to.duration_since(from).as_secs_f64() * 1e6) as u64;
+        let t0 = web_time::Instant::now();
         self.drain_preloads();
+        let t1 = web_time::Instant::now();
+        timing.drain_us += us(t0, t1);
 
         let progress = &if s.online.is_some() { Progress::online() } else { progress() };
         let wanted = if d.raw["select"]["models"].is_object() && !quick_select(d, progress) { s.posers(d, roster, progress) } else { vec![] };
@@ -3385,10 +3423,21 @@ impl Posers {
             }
         }
 
+        let t2 = web_time::Instant::now();
+        timing.build_us += us(t1, t2);
         self.preload_neighbours(assets, d, roster, s, &wanted);
+        let t3 = web_time::Instant::now();
+        timing.neighbours_us += us(t2, t3);
         if moved {
-            self.keep_apart(d, s.mode);
+            let stats = self.keep_apart(d, s.mode);
+            timing.moved += 1;
+            timing.pairs += stats.pairs as u64;
+            timing.iterations += stats.iterations as u64;
+            timing.room_cells += stats.room_cells as u64;
         }
+        let t4 = web_time::Instant::now();
+        timing.keep_apart_us += us(t3, t4);
+        timing.keep_apart_max_us = timing.keep_apart_max_us.max(us(t3, t4));
         for m in &mut self.shown {
             m.frame += 1;
             // (the hands as a fight moves them, 0x3AEA40 -> 0x372BD0: the load's ease, then the clip's ops at its frame)
@@ -3399,6 +3448,35 @@ impl Posers {
                 m.hands.step(poses, Default::default(), now);
             }
         }
+        let t5 = web_time::Instant::now();
+        timing.hands_us += us(t4, t5);
+        timing.frames += 1;
+        timing.shown = self.shown.len();
+        let since = *timing.since.get_or_insert(t5);
+        if since.elapsed() >= web_time::Duration::from_secs(1) {
+            if timing.moved > 0 {
+                let frames = timing.frames.max(1) as f64;
+                let moved = timing.moved as f64;
+                let ms = |total: u64| total as f64 / 1000.0 / frames;
+                log::info!(
+                    "select-step per frame over {} frames ({} moved): drain {:.2} ms, build {:.2}, neighbours {:.2}, keep-apart {:.2} (max {:.2}, {:.1} pairs, {:.1} iterations, {:.0} room cells), hands {:.2}; {} shown",
+                    timing.frames,
+                    timing.moved,
+                    ms(timing.drain_us),
+                    ms(timing.build_us),
+                    ms(timing.neighbours_us),
+                    ms(timing.keep_apart_us),
+                    timing.keep_apart_max_us as f64 / 1000.0,
+                    timing.pairs as f64 / moved,
+                    timing.iterations as f64 / moved,
+                    timing.room_cells as f64 / moved,
+                    ms(timing.hands_us),
+                    timing.shown,
+                );
+            }
+            timing = StepTiming { since: Some(t5), ..Default::default() };
+        }
+        self.timing = Some(timing);
     }
 
     /// Take the finished preloads into `loaded` (round 28): native drains every finished
@@ -3447,26 +3525,51 @@ impl Posers {
     /// OpenKumite's: the PS2 stands each one at its slot's place whatever its size, so two big ones (or a pick's
     /// swing) go into each other. From the camera out, each whose room meets a nearer one's steps back along its line
     /// of sight (the same place in the picture, smaller) just as far as keeps them clear.
-    fn keep_apart(&mut self, d: &Data, mode: u32) {
+    ///
+    /// (Round 29, DeepSeek's design: the barred steps are counted once per pair over
+    /// absolute shift units (`barred_units`) and the same eight-jump loop is simulated
+    /// against them, instead of re-bucketing the nearer room and re-weighing every cell
+    /// pair on every jump — the select step's 0.5-2 s block. The point found is the old
+    /// loop's: each jump lands on the first unit clear of every nearer room, exactly
+    /// where `clearance`'s count from the current shift landed. Two accepted
+    /// divergences: (a) rounding — the old count weighed cells already shifted
+    /// (`transform + shift - p`), this weighs them unshifted and counts integer units,
+    /// so a ceil/floor boundary can flip by one unit, 5 mm along the sight line,
+    /// invisible; (b) a bar wider than 10 m — `clearance` truncates its count at 2000
+    /// units a jump (its 10.0 fallback is dead: the count always finds a free unit by
+    /// 2001), so truncation could eat the eight jumps; this finds the true first free
+    /// unit in one jump, so where the cap was being spent on truncation the poser now
+    /// stands further back — clear of the others, not into them.)
+    fn keep_apart(&mut self, d: &Data, mode: u32) -> KeepApartStats {
         let eye = select_camera(d).0;
         let sight = |p: &Poser| (place(d, mode, p.slot, p.lift, p.height).w_axis.truncate() - eye) * glam::Vec3::new(1.0, 0.0, 1.0);
         self.shown.sort_by(|a, b| sight(a).length().total_cmp(&sight(b).length()).then(a.slot.cmp(&b.slot)));
+        let mut stats = KeepApartStats::default();
         let mut rooms: Vec<Vec<glam::Vec3>> = vec![];
         for p in &mut self.shown {
             let (at, way) = (place(d, mode, p.slot, p.lift, p.height), sight(p).normalize_or_zero());
-            let mut shift = glam::Vec3::ZERO;
+            let base: Vec<glam::Vec3> = p.room.iter().map(|&c| at.transform_point3(c)).collect();
+            stats.room_cells += base.len();
+            stats.pairs += rooms.len();
+            let bars: Vec<Vec<i32>> = rooms.iter().map(|r| barred_units(r, &base, way, ROOM_REACH)).collect();
             // (a step back from one may go into another: again until clear of all, a few times at most)
+            let mut shift_units = 0usize;
+            let mut shift = glam::Vec3::ZERO;
             for _ in 0..8 {
-                let room: Vec<glam::Vec3> = p.room.iter().map(|&c| at.transform_point3(c) + shift).collect();
-                let need = rooms.iter().map(|r| clearance(r, &room, way, ROOM_REACH)).fold(0.0, f32::max);
-                if need == 0.0 {
+                stats.iterations += 1;
+                let need = bars.iter().map(|b| first_free_units(b, shift_units)).max().unwrap_or(0);
+                if need == 0 {
                     break;
                 }
-                shift += way * need;
+                shift_units += need;
+                // (accumulated jump by jump, as the old loop did: one final
+                // `way * (units * STEP)` rounds a ULP differently)
+                shift += way * (need as f32 * STEP);
             }
             p.shift = shift;
-            rooms.push(p.room.iter().map(|&c| at.transform_point3(c) + shift).collect());
+            rooms.push(base.iter().map(|&c| c + shift).collect());
         }
+        stats
     }
 
     /// The movesets index, read once and shared: the first `load` reads +
@@ -3682,8 +3785,75 @@ fn dilate(cells: &mut [bool], size: glam::IVec3, grow: i32) {
 /// Cells as balls about their middles: they touch closer than a cell's diagonal.
 const ROOM_REACH: f32 = ROOM_CELL * 1.732_050_8;
 
+/// The step `keep_apart` counts a step back in (5 mm along the sight line).
+const STEP: f32 = 0.005;
+
+/// The shift units `barred_units` counts (150 m of step back: far past any place's).
+const BARS_LEN: usize = 30_000;
+
+/// The steps along `way` (in `STEP` units from no shift) at which cells `b` would come
+/// closer than `reach` to a cell of `a`, as a depth per unit: `depth[k]` counts the
+/// cell pairs barring shift `k * STEP`. The weighing is `clearance`'s, over absolute
+/// units instead of from the current shift, so one count serves every jump of
+/// `keep_apart`'s loop. (A hash map for the buckets where `clearance` has a
+/// `BTreeMap`: the difference counts are integers and commute, so bucket order cannot
+/// change the depths.)
+fn barred_units(a: &[glam::Vec3], b: &[glam::Vec3], way: glam::Vec3, reach: f32) -> Vec<i32> {
+    // (a's cells by where they are across `way`, so each of b's is weighed against its neighbours there only)
+    let side = way.cross(glam::Vec3::Y);
+    let key = |p: glam::Vec3| ((p.dot(side) / reach).floor() as i32, (p.y / reach).floor() as i32);
+    let mut near: std::collections::HashMap<(i32, i32), Vec<glam::Vec3>> = Default::default();
+    for &p in a {
+        near.entry(key(p)).or_default().push(p);
+    }
+    // (each two near across bar the steps along `way` that would bring them closer than `reach`: counted at
+    // every 5 mm, to `BARS_LEN` units. Clamping an interval's end there can bar unit `BARS_LEN` falsely, but
+    // the scan never reaches it: the shift after seven jumps is at most 7 * 2001 units (a jump is at most
+    // 2001 units where the old count could make it, and a wider bar is cleared in the one jump that meets
+    // it, landing on its true end), and the eighth scan reaches at most 2002 units past its start, so a
+    // bar clamped at 30_000 is never scanned.)
+    let mut barred = vec![0i32; BARS_LEN + 2];
+    for &q in b {
+        let (i, j) = key(q);
+        for p in (-1..=1).flat_map(|di| (-1..=1).map(move |dj| (i + di, j + dj))).filter_map(|k| near.get(&k)).flatten() {
+            let v = q - *p;
+            let along = v.dot(way);
+            let across = v.length_squared() - along * along;
+            if across < reach * reach {
+                let half = (reach * reach - across).sqrt();
+                if half - along > 0.0 {
+                    let from = ((-along - half) / STEP).ceil() as i32;
+                    let to = ((-along + half) / STEP).floor() as i32;
+                    if to < 0 {
+                        continue;
+                    }
+                    let from = from.clamp(0, BARS_LEN as i32) as usize;
+                    let to = to.clamp(0, BARS_LEN as i32) as usize;
+                    *barred.get_mut(from).unwrap_or(&mut 0) += 1;
+                    *barred.get_mut(to + 1).unwrap_or(&mut 0) -= 1;
+                }
+            }
+        }
+    }
+    // (the difference count summed into the depth at each unit)
+    let mut depth = 0;
+    for n in &mut barred {
+        depth += *n;
+        *n = depth;
+    }
+    barred
+}
+
+/// The units from `start` to the first unit no pair bars (0: `start` itself is clear,
+/// or past the count).
+fn first_free_units(bars: &[i32], start: usize) -> usize {
+    bars.get(start..).and_then(|rest| rest.iter().position(|&depth| depth == 0)).unwrap_or_else(|| bars.len().saturating_sub(start))
+}
+
 /// The least way cells `b` must move along `way` (level, a unit) to keep `reach` from every one of cells `a` (0:
-/// clear).
+/// clear). (Round 29: `keep_apart` counts with `barred_units` now; this stays for the
+/// tests' reference loop and the keep-clear check, so it is test-only.)
+#[cfg(test)]
 fn clearance(a: &[glam::Vec3], b: &[glam::Vec3], way: glam::Vec3, reach: f32) -> f32 {
     // (a's cells by where they are across `way`, so each of b's is weighed against its neighbours there only)
     let side = way.cross(glam::Vec3::Y);
@@ -3694,7 +3864,6 @@ fn clearance(a: &[glam::Vec3], b: &[glam::Vec3], way: glam::Vec3, reach: f32) ->
     }
     // (each two near across bar the steps along `way` that would bring them closer than `reach`: counted at every
     // 5 mm, to 10 m)
-    const STEP: f32 = 0.005;
     let mut barred = vec![0i32; 2002];
     for &q in b {
         let (i, j) = key(q);
@@ -7214,6 +7383,265 @@ mod tests {
         let mut big: Vec<usize> = (0..bodies.len()).collect();
         big.sort_by_key(|&b| std::cmp::Reverse(bodies[b].5.len()));
         stand(0, &[(0, big[0]), (1, big[1]), (2, big[2]), (3, big[3])]);
+    }
+
+    /// A stand-in body for synthetic posers: the smallest model the character loader
+    /// takes (one triangle skinned to one joint, as in kumite_assets' bad_files test),
+    /// loaded once. `keep_apart` never reads the character; the rooms are hand-made.
+    fn stand_in_character() -> Arc<kumite_assets::Character> {
+        static CHARACTER: std::sync::OnceLock<Arc<kumite_assets::Character>> = std::sync::OnceLock::new();
+        CHARACTER
+            .get_or_init(|| {
+                let (json, bin) = model();
+                Arc::new(kumite_assets::Character::from_glb(&glb(&json, &bin)).unwrap())
+            })
+            .clone()
+    }
+
+    /// A glb of a JSON chunk and a binary one.
+    fn glb(json: &serde_json::Value, bin: &[u8]) -> Vec<u8> {
+        let mut j = json.to_string().into_bytes();
+        j.resize(j.len().next_multiple_of(4), b' ');
+        let mut out = Vec::new();
+        for w in [0x4654_6C67, 2, (28 + j.len() + bin.len()) as u32, j.len() as u32, 0x4E4F_534A] {
+            out.extend(w.to_le_bytes());
+        }
+        out.extend(j);
+        out.extend([bin.len() as u32, 0x004E_4942].iter().flat_map(|w| w.to_le_bytes()));
+        out.extend(bin);
+        out
+    }
+
+    /// The smallest model both loaders take: one triangle skinned to one joint, a 1×1 PNG, one rotation track.
+    fn model() -> (serde_json::Value, Vec<u8>) {
+        let f = |v: &[f32]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
+        // a 1×1 RGBA PNG
+        let png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x01\0\0\0\x01\x08\x06\0\0\0\x1f\x15\xc4\x89\0\0\0\nIDATx\x9cc\0\x01\0\0\x05\0\x01\r\n-\xb4\0\0\0\0IEND\xaeB`\x82".to_vec();
+        let mut identity = [0.0; 16];
+        identity[0..16].iter_mut().step_by(5).for_each(|x| *x = 1.0);
+        let parts = [
+            f(&[0., 0., 0., 1., 0., 0., 0., 1., 0.]),
+            f(&[0.; 6]),
+            vec![0; 24],
+            f(&[1., 0., 0., 0.].repeat(3)),
+            [0u16, 1, 2].iter().flat_map(|i| i.to_le_bytes()).collect(),
+            f(&identity),
+            f(&[0.]),
+            f(&[0., 0., 0., 1.]),
+            png,
+        ];
+        let mut bin = Vec::new();
+        let mut views = Vec::new();
+        for p in &parts {
+            views.push(serde_json::json!({"buffer": 0, "byteOffset": bin.len(), "byteLength": p.len()}));
+            bin.extend(p);
+            bin.resize(bin.len().next_multiple_of(4), 0);
+        }
+        let acc = |view: usize, c: u32, count: usize, t: &str| serde_json::json!({"bufferView": view, "componentType": c, "count": count, "type": t});
+        let mut accessors = vec![
+            acc(0, 5126, 3, "VEC3"),
+            acc(1, 5126, 3, "VEC2"),
+            acc(2, 5123, 3, "VEC4"),
+            acc(3, 5126, 3, "VEC4"),
+            acc(4, 5123, 3, "SCALAR"),
+            acc(5, 5126, 1, "MAT4"),
+            acc(6, 5126, 1, "SCALAR"),
+            acc(7, 5126, 1, "VEC4"),
+        ];
+        accessors[0]["min"] = serde_json::json!([0, 0, 0]);
+        accessors[0]["max"] = serde_json::json!([1, 1, 0]);
+        accessors[6]["min"] = serde_json::json!([0]);
+        accessors[6]["max"] = serde_json::json!([0]);
+        let json = serde_json::json!({
+            "asset": {"version": "2.0"},
+            "buffers": [{"byteLength": bin.len()}],
+            "bufferViews": views,
+            "accessors": accessors,
+            "images": [{"bufferView": 8, "mimeType": "image/png"}],
+            "textures": [{"source": 0}],
+            "materials": [{"pbrMetallicRoughness": {"baseColorTexture": {"index": 0}}}],
+            "meshes": [{"primitives": [{"attributes": {"POSITION": 0, "TEXCOORD_0": 1, "JOINTS_0": 2, "WEIGHTS_0": 3}, "indices": 4, "material": 0}]}],
+            "nodes": [{"mesh": 0, "skin": 0}],
+            "skins": [{"joints": [0], "inverseBindMatrices": 5}],
+            "animations": [{"samplers": [{"input": 6, "output": 7}], "channels": [{"sampler": 0, "target": {"node": 0, "path": "rotation"}}]}],
+            "scenes": [{"nodes": [0]}],
+            "scene": 0,
+        });
+        (json, bin)
+    }
+
+    /// The miniature front end with select places and a camera injected (the fixture
+    /// has no `select.models`): places are [x, y, z, turn] in the game's units, a turn
+    /// of 32768 facing the camera squarely; the camera 5 m in front of them.
+    fn select_data(places: &[[f64; 4]]) -> Arc<Data> {
+        let mut d = data();
+        Arc::get_mut(&mut d).unwrap().raw["select"]["models"] = serde_json::json!({
+            "places": places,
+            "places_one_on_one": places,
+            "one_on_one_mode": 999,
+            "camera": {"eye": [0, 0, -5000], "pitch": 0, "yaw": 0, "h": 615},
+        });
+        d
+    }
+
+    fn synthetic_poser(slot: usize, lift: f32, room: Vec<glam::Vec3>) -> Poser {
+        Poser {
+            slot,
+            record: slot,
+            picked: false,
+            character: stand_in_character(),
+            clips: [0, 0],
+            lift,
+            height: None,
+            size: [1.0, 1.0],
+            room: Arc::new(room),
+            fingers: None,
+            hidden: Default::default(),
+            hands: Default::default(),
+            shift: glam::Vec3::ZERO,
+            frame: 0,
+        }
+    }
+
+    /// A room of cells on the real rooms' grid (middles at half-cell offsets).
+    fn grid_room(xs: std::ops::Range<i32>, ys: std::ops::Range<i32>, zs: std::ops::Range<i32>) -> Vec<glam::Vec3> {
+        let mut room = vec![];
+        for x in xs {
+            for y in ys.clone() {
+                for z in zs.clone() {
+                    room.push(glam::Vec3::new(x as f32 + 0.5, y as f32 + 0.5, z as f32 + 0.5) * ROOM_CELL);
+                }
+            }
+        }
+        room
+    }
+
+    /// The old `keep_apart` (before round 29), verbatim but for the receiver: the
+    /// reference the barred-units count is checked against.
+    fn keep_apart_reference(shown: &mut Vec<Poser>, d: &Data, mode: u32) {
+        let eye = select_camera(d).0;
+        let sight = |p: &Poser| (place(d, mode, p.slot, p.lift, p.height).w_axis.truncate() - eye) * glam::Vec3::new(1.0, 0.0, 1.0);
+        shown.sort_by(|a, b| sight(a).length().total_cmp(&sight(b).length()).then(a.slot.cmp(&b.slot)));
+        let mut rooms: Vec<Vec<glam::Vec3>> = vec![];
+        for p in shown {
+            let (at, way) = (place(d, mode, p.slot, p.lift, p.height), sight(p).normalize_or_zero());
+            let mut shift = glam::Vec3::ZERO;
+            // (a step back from one may go into another: again until clear of all, a few times at most)
+            for _ in 0..8 {
+                let room: Vec<glam::Vec3> = p.room.iter().map(|&c| at.transform_point3(c) + shift).collect();
+                let need = rooms.iter().map(|r| clearance(r, &room, way, ROOM_REACH)).fold(0.0, f32::max);
+                if need == 0.0 {
+                    break;
+                }
+                shift += way * need;
+            }
+            p.shift = shift;
+            rooms.push(p.room.iter().map(|&c| at.transform_point3(c) + shift).collect());
+        }
+    }
+
+    /// Run the new `keep_apart` and the reference on identical synthetic posers;
+    /// the shown order and every shift must match exactly. Returns the shifts.
+    fn assert_keep_apart_matches(d: &Data, shown: Vec<Poser>) -> Vec<glam::Vec3> {
+        let mut reference: Vec<Poser> = shown.iter().map(|p| synthetic_poser(p.slot, p.lift, (*p.room).clone())).collect();
+        keep_apart_reference(&mut reference, d, 0);
+        let mut posers = Posers { shown, ..Default::default() };
+        posers.keep_apart(d, 0);
+        assert_eq!(posers.shown.iter().map(|p| p.slot).collect::<Vec<_>>(), reference.iter().map(|p| p.slot).collect::<Vec<_>>(), "shown order");
+        for (new, old) in posers.shown.iter().zip(&reference) {
+            assert_eq!(new.shift, old.shift, "slot {}", new.slot);
+        }
+        posers.shown.iter().map(|p| p.shift).collect()
+    }
+
+    #[test]
+    fn first_free_units_finds_the_first_unbarred_unit() {
+        // (a depth array, as `barred_units` returns: units 0..=5000 barred once)
+        let mut bars = vec![0i32; 6002];
+        for depth in &mut bars[..=5000] {
+            *depth = 1;
+        }
+        assert_eq!(first_free_units(&bars, 0), 5001);
+        assert_eq!(first_free_units(&bars, 5001), 0);
+        assert_eq!(first_free_units(&bars, 2500), 2501);
+        assert_eq!(first_free_units(&bars, bars.len()), 0);
+    }
+
+    /// Round 29: the barred-units `keep_apart` stands synthetic posers exactly where
+    /// the old per-jump `clearance` loop stood them — disjoint, overlapping, three and
+    /// four together, and lifted apart. Rooms on the coarse cell grid, so no
+    /// ceil/floor boundary is near enough to flip.
+    #[test]
+    fn keep_apart_matches_the_reference_on_synthetic_rooms() {
+        let room = || grid_room(-3..3, 0..10, -1..1);
+        let places = [[0.0, 0.0, 0.0, 32768.0], [260.0, 0.0, 0.0, 32768.0], [-260.0, 0.0, 0.0, 32768.0], [520.0, 0.0, 0.0, 32768.0]];
+        let d = select_data(&places);
+        // an overlapping pair: the farther steps back
+        let shifts = assert_keep_apart_matches(&d, vec![synthetic_poser(0, 0.0, room()), synthetic_poser(1, 0.0, room())]);
+        assert!(shifts.iter().any(|s| s.length() > 0.1), "the pair overlaps: {shifts:?}");
+        // three and four together
+        let shifts = assert_keep_apart_matches(&d, (0..3).map(|slot| synthetic_poser(slot, 0.0, room())).collect());
+        assert!(shifts.iter().filter(|s| s.length() > 0.0).count() >= 2, "three together: {shifts:?}");
+        assert_keep_apart_matches(&d, (0..4).map(|slot| synthetic_poser(slot, 0.0, room())).collect());
+        // lifted into and out of each other
+        assert_keep_apart_matches(&d, vec![synthetic_poser(0, 0.0, room()), synthetic_poser(1, 500.0, room())]);
+        let shifts = assert_keep_apart_matches(&d, vec![synthetic_poser(0, 0.0, room()), synthetic_poser(1, 2000.0, room())]);
+        assert!(shifts.iter().all(|s| *s == glam::Vec3::ZERO), "lifted clear: {shifts:?}");
+        // rooms of different shapes
+        assert_keep_apart_matches(
+            &d,
+            vec![synthetic_poser(0, 0.0, grid_room(-6..2, 0..14, -2..2)), synthetic_poser(1, 120.0, grid_room(-1..4, 0..7, -1..2)), synthetic_poser(2, 0.0, grid_room(-2..2, 0..18, -1..1))],
+        );
+        // disjoint places: nobody steps back
+        let far = select_data(&[[-2000.0, 0.0, 0.0, 32768.0], [2000.0, 0.0, 0.0, 32768.0], [-2000.0, 0.0, 2000.0, 32768.0], [2000.0, 0.0, 2000.0, 32768.0]]);
+        let shifts = assert_keep_apart_matches(&far, (0..4).map(|slot| synthetic_poser(slot, 0.0, room())).collect());
+        assert!(shifts.iter().all(|s| *s == glam::Vec3::ZERO), "disjoint: {shifts:?}");
+    }
+
+    /// Round 29: on random rooms, slots and lifts the new shifts stay within one
+    /// `STEP` (5 mm, the accepted rounding divergence) of the reference's.
+    #[test]
+    fn keep_apart_random_rooms_stay_within_a_step_of_the_reference() {
+        let d = select_data(&[[0.0, 0.0, 0.0, 32768.0], [260.0, 0.0, 0.0, 32768.0], [-260.0, 0.0, 0.0, 32768.0], [520.0, 0.0, 0.0, 32768.0]]);
+        let mut state = 0x2545_F491_4F6C_DD1Du64;
+        let mut next = move || {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (state >> 33) as u32
+        };
+        for case in 0..50 {
+            let n = 2 + (next() % 3) as usize;
+            let mut slots = [0usize, 1, 2, 3];
+            for i in 0..n {
+                let j = i + next() as usize % (4 - i);
+                slots.swap(i, j);
+            }
+            let shown: Vec<Poser> = slots[..n]
+                .iter()
+                .map(|&slot| {
+                    let lift = (next() % 301) as f32;
+                    let mut room = vec![];
+                    for x in -4..4 {
+                        for y in 0..11 {
+                            for z in -2..2 {
+                                if next() % 3 == 0 {
+                                    room.push(glam::Vec3::new(x as f32 + 0.5, y as f32 + 0.5, z as f32 + 0.5) * ROOM_CELL);
+                                }
+                            }
+                        }
+                    }
+                    synthetic_poser(slot, lift, room)
+                })
+                .collect();
+            let mut reference: Vec<Poser> = shown.iter().map(|p| synthetic_poser(p.slot, p.lift, (*p.room).clone())).collect();
+            keep_apart_reference(&mut reference, &d, 0);
+            let mut posers = Posers { shown, ..Default::default() };
+            posers.keep_apart(&d, 0);
+            assert_eq!(posers.shown.iter().map(|p| p.slot).collect::<Vec<_>>(), reference.iter().map(|p| p.slot).collect::<Vec<_>>(), "case {case}: shown order");
+            for (new, old) in posers.shown.iter().zip(&reference) {
+                let apart = (new.shift - old.shift).length();
+                assert!(apart <= STEP + 1e-6, "case {case} slot {}: new {:?} reference {:?} ({apart} apart)", new.slot, new.shift, old.shift);
+            }
+        }
     }
 
     /// The room's growth covers the box about a marked cell, clamped to the block's edges, and leaves

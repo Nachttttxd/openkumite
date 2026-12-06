@@ -14,6 +14,7 @@
 use anyhow::{Context, Result};
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3};
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::Arc;
 use wgpu::util::DeviceExt;
 
@@ -62,6 +63,19 @@ pub struct Particles<'a> {
     pub soft_add: &'a [StaticVertex],
     /// More pictures' soft quads (Tekken Tag's characters' sheets): each texture's blended and added ones.
     pub sheets: &'a [(Arc<Texture>, Vec<StaticVertex>, Vec<StaticVertex>)],
+}
+
+/// Counters of the animation's queue traffic, read once a second by the app's log
+/// (only counted while profiling). Round 29, Claude reply #12.
+#[derive(Default)]
+struct WriteCounts {
+    direct: AtomicU64,
+    queued: AtomicU64,
+    queued_bytes: AtomicU64,
+    texture_rects: AtomicU64,
+    mip_rebuilds: AtomicU64,
+    mip_levels: AtomicU64,
+    spin_skipped: AtomicU64,
 }
 
 /// A captured frame: tightly packed RGBA8.
@@ -393,6 +407,11 @@ pub struct Texture {
 }
 
 impl Texture {
+    /// Its size in texels (the app's stage-animation census logs channel texture sizes).
+    pub fn dimensions(&self) -> [u32; 2] {
+        [self.texture.width(), self.texture.height()]
+    }
+
     /// Its bind group for the texture filter (0 sharp, 1 smooth, 2 filtered).
     fn group(&self, filter: usize) -> &wgpu::BindGroup {
         match filter {
@@ -976,6 +995,17 @@ pub struct Renderer {
     /// early return after encoder creation): the next frame's sort must not trust the
     /// meshes' shadows (see `render_with_target`).
     sky_unsubmitted: bool,
+    /// This frame's animation writes (spin matrices, Track vertex lists), gathered for
+    /// one upload (round 29, Claude reply #12): `spin_mesh`/`move_mesh` queue here
+    /// instead of a `write_buffer` each, and `record_anim_uploads` sends them as one
+    /// write into `anim_staging` plus GPU copies in the frame's encoder. Behind a
+    /// mutex because those methods take `&self`; a lost frame's copies are replayed
+    /// by the next encoder (see `sky_upload::AnimQueue`).
+    anim: std::sync::Mutex<sky_upload::AnimQueue<wgpu::Buffer>>,
+    /// The persistent staging buffer for the gathered animation writes.
+    anim_staging: Option<wgpu::Buffer>,
+    /// Animation queue-traffic counters (counted only while profiling).
+    counts: WriteCounts,
     /// The write-cost probe (round 28): made on first use, only with the `write_probe`
     /// toggle and profiling on. Native only — wasm keeps the per-mesh writes.
     #[cfg(not(target_arch = "wasm32"))]
@@ -1538,6 +1568,9 @@ impl Renderer {
             sky_uploads: Default::default(),
             sky_staging: None,
             sky_unsubmitted: false,
+            anim: Default::default(),
+            anim_staging: None,
+            counts: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
             probe: None,
             #[cfg(not(target_arch = "wasm32"))]
@@ -1932,16 +1965,29 @@ impl Renderer {
     }
 
     /// Replace the texels of rectangle (x, y, w, h) of `texture` with `rgba` (RGBA8 rows): the face animation's
-    /// copies.
-    pub fn update_texture(&self, texture: &Texture, [x, y, w, h]: [u32; 4], rgba: &[u8]) {
+    /// copies and the channels' path. A mipmapped texture has its levels made again, once.
+    pub fn update_texture(&self, texture: &Texture, rect: [u32; 4], rgba: &[u8]) {
+        if self.update_texture_rect(texture, rect, rgba) {
+            self.rebuild_mips(texture);
+        }
+    }
+
+    /// `update_texture` without the mip rebuild: the rectangle goes to level 0 and into the texture's CPU texels now.
+    /// True if the texture is mipmapped, so `rebuild_mips` must follow once the frame's last rectangle is in
+    /// (round 29: the channels share one rebuild per texture per frame instead of one whole-texture
+    /// rebuild per rectangle — the same final mips, since `write_mips` re-derives every level from the texels).
+    pub fn update_texture_rect(&self, texture: &Texture, [x, y, w, h]: [u32; 4], rgba: &[u8]) -> bool {
         self.queue.write_texture(
             wgpu::TexelCopyTextureInfo { texture: &texture.texture, mip_level: 0, origin: wgpu::Origin3d { x, y, z: 0 }, aspect: Default::default() },
             rgba,
             wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(4 * w), rows_per_image: Some(h) },
             wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
         );
-        // mipmapped: the rectangle into its texels, the levels made again
-        let Some(Ok(mut texels)) = texture.texels.as_ref().map(|t| t.lock()) else { return };
+        self.count(|c| {
+            c.texture_rects.fetch_add(1, Relaxed);
+        });
+        // mipmapped: the rectangle into its texels (the levels are made again by `rebuild_mips`)
+        let Some(Ok(mut texels)) = texture.texels.as_ref().map(|t| t.lock()) else { return false };
         let tw = texture.texture.width() as usize;
         for (row, line) in rgba.chunks_exact(4 * w as usize).take(h as usize).enumerate() {
             let at = ((y as usize + row) * tw + x as usize) * 4;
@@ -1949,6 +1995,16 @@ impl Renderer {
                 dest.copy_from_slice(line);
             }
         }
+        true
+    }
+
+    /// The mip levels made again from the texture's CPU texels (all rectangles in so far).
+    pub fn rebuild_mips(&self, texture: &Texture) {
+        let Some(Ok(texels)) = texture.texels.as_ref().map(|t| t.lock()) else { return };
+        self.count(|c| {
+            c.mip_rebuilds.fetch_add(1, Relaxed);
+            c.mip_levels.fetch_add(u64::from(texture.texture.mip_level_count()), Relaxed);
+        });
         self.write_mips(texture, &texels);
     }
 
@@ -2101,7 +2157,15 @@ impl Renderer {
         // settles Claude's question: `move_mesh` DOES update the CPU-side `m.sorted`
         // positions, so sorting a Track mesh never uses stale positions.)
         m.generation = m.generation.wrapping_add(1);
-        self.queue.write_buffer(&m.vbuf, 0, bytemuck::cast_slice(vertices));
+        // (round 29: gathered into the frame's one animation upload; the CPU positions
+        // and generation above are already current, so sorting never sees stale data)
+        let bytes = bytemuck::cast_slice(vertices);
+        if !self.queue_anim(&m.vbuf, 0, bytes) {
+            self.queue.write_buffer(&m.vbuf, 0, bytes);
+            self.count(|c| {
+                c.direct.fetch_add(1, Relaxed);
+            });
+        }
     }
 
     /// A sky mesh's rigid transform for this frame (a stage's turning part, the Bowl's ball and pins, an
@@ -2112,7 +2176,9 @@ impl Renderer {
     /// A mesh whose vertices genuinely deform — a Track mesh, whose colours change too — still uses
     /// [`Self::move_mesh`].
     pub fn spin_mesh(&self, m: &mut StaticMesh, matrix: Mat4) {
+        let mut fresh = false;
         let spin = m.spin.get_or_insert_with(|| {
+            fresh = true;
             let buffer =
                 self.device.create_buffer(&wgpu::BufferDescriptor { label: Some("spin"), size: 64, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
             let group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -2122,8 +2188,136 @@ impl Renderer {
             });
             Spin { matrix: Mat4::IDENTITY, buffer, group }
         });
+        if !fresh && !self.toggles.anim_per_mesh && sky_upload::same_bits(&spin.matrix, &matrix) {
+            // already what the buffer holds (a replayed frame, if one was lost, sends it anyway)
+            self.count(|c| {
+                c.spin_skipped.fetch_add(1, Relaxed);
+            });
+            return;
+        }
         spin.matrix = matrix;
-        self.queue.write_buffer(&spin.buffer, 0, bytemuck::bytes_of(&matrix));
+        let bytes = bytemuck::bytes_of(&matrix);
+        // the first call writes at once, so a new buffer never waits uninitialised for a copy;
+        // later calls gather into the frame's one animation upload (round 29)
+        if fresh || !self.queue_anim(&spin.buffer, 0, bytes) {
+            self.queue.write_buffer(&spin.buffer, 0, bytes);
+            self.count(|c| {
+                c.direct.fetch_add(1, Relaxed);
+            });
+        }
+    }
+
+    /// The diagnostic toggles as set (the app gates the batch A/B on them).
+    pub fn toggles(&self) -> diag::PassToggles {
+        self.toggles
+    }
+
+    /// The `anim_per_mesh` toggle: per-call animation writes, as before round 29.
+    pub fn anim_per_mesh(&self) -> bool {
+        self.toggles.anim_per_mesh
+    }
+
+    /// The `mips_each` toggle: rebuild mips after every channel rectangle, as before round 29.
+    pub fn mips_each(&self) -> bool {
+        self.toggles.mips_each
+    }
+
+    fn count(&self, f: impl FnOnce(&WriteCounts)) {
+        if self.profiler.is_some() {
+            f(&self.counts);
+        }
+    }
+
+    /// The animation write counters since the last call, then back to zero.
+    pub fn take_write_counters(&self) -> diag::WriteCounters {
+        let c = &self.counts;
+        diag::WriteCounters {
+            direct: c.direct.swap(0, Relaxed),
+            queued: c.queued.swap(0, Relaxed),
+            queued_bytes: c.queued_bytes.swap(0, Relaxed),
+            texture_rects: c.texture_rects.swap(0, Relaxed),
+            mip_rebuilds: c.mip_rebuilds.swap(0, Relaxed),
+            mip_levels: c.mip_levels.swap(0, Relaxed),
+            spin_skipped: c.spin_skipped.swap(0, Relaxed),
+        }
+    }
+
+    /// Spin matrices and moved vertex lists go out as one write plus GPU copies.
+    /// The web build keeps the per-call writes.
+    const ANIM_CONSOLIDATE: bool = !cfg!(target_arch = "wasm32");
+
+    /// Pending animation bytes past this (a long stretch of frames that never reach
+    /// an encoder) go out as ordinary writes, oldest first.
+    const ANIM_BLOB_CAP: usize = 4 << 20;
+
+    /// Queue `bytes` for `dst` to be copied in when the frame's encoder is made.
+    /// False: the caller writes it now.
+    fn queue_anim(&self, dst: &wgpu::Buffer, offset: u64, bytes: &[u8]) -> bool {
+        if !Self::ANIM_CONSOLIDATE || self.toggles.anim_per_mesh {
+            return false;
+        }
+        let Ok(mut q) = self.anim.lock() else { return false };
+        q.push(dst.clone(), offset, bytes);
+        self.count(|c| {
+            c.queued.fetch_add(1, Relaxed);
+            c.queued_bytes.fetch_add(bytes.len() as u64, Relaxed);
+        });
+        if q.pending_bytes() > Self::ANIM_BLOB_CAP {
+            // flush a lost frame's inflight copies first (take_all is oldest-first),
+            // or they would replay in a later encoder over these newer bytes
+            let taken = q.take_all();
+            drop(q);
+            self.drain_anim_direct(&taken);
+        }
+        true
+    }
+
+    fn drain_anim_direct(&self, up: &sky_upload::SkyUploads<wgpu::Buffer>) {
+        for c in up.copies() {
+            let (a, b) = (c.src as usize, (c.src + c.len) as usize);
+            self.queue.write_buffer(&c.dst, c.dst_offset, &up.blob()[a..b]);
+        }
+    }
+
+    /// Right after `record_sky_uploads`: the frame's spin matrices and moved vertex
+    /// lists, one write plus GPU copies, before any pass reads them.
+    // (an associated function taking the fields, like `record_sky_uploads`: the
+    // caller holds a borrow of `self.pipes` across the encoder's creation)
+    fn record_anim_uploads(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        anim: &std::sync::Mutex<sky_upload::AnimQueue<wgpu::Buffer>>,
+        staging_slot: &mut Option<wgpu::Buffer>,
+        enc: &mut wgpu::CommandEncoder,
+    ) {
+        let Ok(mut guard) = anim.lock() else { return };
+        let up = guard.for_encoder();
+        if up.is_empty() {
+            return;
+        }
+        let need = up.bytes() as u64;
+        let have = staging_slot.as_ref().map_or(0, wgpu::Buffer::size);
+        if have < need {
+            *staging_slot = Some(device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("animation staging"),
+                size: sky_upload::staging_capacity(need, have),
+                usage: wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }));
+        }
+        let Some(staging) = staging_slot.as_ref() else { return };
+        queue.write_buffer(staging, 0, up.blob());
+        for c in up.copies() {
+            enc.copy_buffer_to_buffer(staging, c.src, &c.dst, c.dst_offset, c.len);
+        }
+        guard.recorded();
+    }
+
+    /// After the frame's `queue.submit`: nothing left to replay.
+    fn anim_submitted(&self) {
+        if let Ok(mut q) = self.anim.lock() {
+            q.submitted();
+        }
     }
 
     /// A sky mesh's spin bind group (its own, or the shared identity one when it never moves): `vs_sky`
@@ -2657,6 +2851,8 @@ impl Renderer {
         // index buffer — one write into the staging buffer, then the GPU copies)
         diag::mark(&mut self.profiler, "sky-upload");
         Self::record_sky_uploads(&self.device, &self.queue, &mut self.sky_uploads, &mut self.sky_staging, &mut self.sky_unsubmitted, &mut enc);
+        diag::mark(&mut self.profiler, "anim-upload");
+        Self::record_anim_uploads(&self.device, &self.queue, &self.anim, &mut self.anim_staging, &mut enc);
         // the stage's fill (sRGB) in the frame's linear colour, else the default
         let fill = cam.background.map_or(self.clear, |c| {
             let lin = |v: u8| {
@@ -3241,6 +3437,7 @@ impl Renderer {
         diag::mark(&mut self.profiler, "submit");
         self.queue.submit([enc.finish()]);
         self.sky_unsubmitted = false;
+        self.anim_submitted();
         // (shown before the readback: a failed capture does not drop the frame)
         if let Some(f) = frame {
             self.queue.present(f);

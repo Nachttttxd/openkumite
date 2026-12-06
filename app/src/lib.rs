@@ -38,6 +38,7 @@ fn test_assets() -> std::path::PathBuf {
 
 #[cfg(target_os = "android")]
 mod android;
+mod anim_profile;
 mod art;
 #[cfg(not(target_arch = "wasm32"))]
 mod assetdir;
@@ -141,6 +142,39 @@ const TAG_SAVED_AFTER: u32 = 150;
 /// §2.3).
 const STEP: Duration = Duration::from_nanos(16_666_667);
 
+/// Where a hand-placed config file (`kumite_skip.txt` and friends) is looked for,
+/// in order: beside the diagnostic log first (the external files dir on Android —
+/// where the user actually puts it, next to `openkumite-log.txt`), then the save
+/// dir (the internal data path, where round 28 read it from and the user's file
+/// never was). Round 29: the write-probe never ran because of exactly that split.
+#[cfg(not(target_arch = "wasm32"))]
+fn config_dirs() -> Vec<std::path::PathBuf> {
+    let mut dirs = vec![filelog::log_dir(), save::save_dir()];
+    dirs.dedup();
+    dirs
+}
+
+/// The first `name` found in `dirs`, with its path (for the startup log line).
+#[cfg(not(target_arch = "wasm32"))]
+fn read_config_in(dirs: &[std::path::PathBuf], name: &str) -> Option<(std::path::PathBuf, String)> {
+    dirs.iter().find_map(|d| {
+        let path = d.join(name);
+        std::fs::read_to_string(&path).ok().map(|text| (path, text))
+    })
+}
+
+/// `read_config_in` over [`config_dirs`].
+#[cfg(not(target_arch = "wasm32"))]
+fn read_config_file(name: &str) -> Option<(std::path::PathBuf, String)> {
+    read_config_in(&config_dirs(), name)
+}
+
+/// The first existing `name` in [`config_dirs`], for flag files whose contents do not matter.
+#[cfg(not(target_arch = "wasm32"))]
+fn config_file_path(name: &str) -> Option<std::path::PathBuf> {
+    config_dirs().iter().map(|d| d.join(name)).find(|path| path.exists())
+}
+
 /// GPU resources for a loaded fight.
 struct Scene {
     sky: Vec<StaticMesh>,
@@ -149,6 +183,8 @@ struct Scene {
     moving: Vec<Moving>,
     /// Tekken Tag's looping texture channels: each one, its texture, its frames' texels and the frame it shows.
     channels: Vec<(kumite_assets::TextureChannel, Arc<kumite_render::Texture>, Vec<kumite_assets::Image>, Option<usize>)>,
+    /// Per-part `animate` accounting (round 29), made on the first profiled frame.
+    anim_profile: Option<anim_profile::AnimProfile>,
     frame: u64,
     /// The step the round ended on (K.O. or time up), until the next round: what an arcade stage's helicopter flies
     /// from (its objects `ko_flight_K`).
@@ -908,7 +944,9 @@ enum MovingKind {
     /// Its pictures, each shown for `step` frames.
     Frames { textures: Vec<Arc<kumite_render::Texture>>, step: u32 },
     /// Placed by its chain of joints (from its own axes, `vertices`), then by `place` (the stage's placement).
-    Track { vertices: Vec<StaticVertex>, chain: Vec<kumite_assets::Joint>, place: glam::Mat4 },
+    /// `hidden`: the buffer already holds the zeroed vertices (round 29: a hidden Track
+    /// mesh is zeroed once, not re-written every frame; `anim_per_mesh` restores that).
+    Track { vertices: Vec<StaticVertex>, chain: Vec<kumite_assets::Joint>, place: glam::Mat4, hidden: std::cell::Cell<bool> },
 }
 
 /// A Spin mesh's turn as one matrix: the rotation about `pivot` along `axis` by `rate` radians a frame, at
@@ -918,6 +956,34 @@ fn spin_matrix(pivot: glam::Vec3, axis: glam::Vec3, rate: f32, frame: u64, perio
     let frame = period.map_or(frame, |p| frame % u64::from(p));
     let turn = glam::Quat::from_axis_angle(axis, (f64::from(rate) * frame as f64).rem_euclid(std::f64::consts::TAU) as f32);
     glam::Mat4::from_translation(pivot) * glam::Mat4::from_quat(turn) * glam::Mat4::from_translation(-pivot)
+}
+
+/// The stage-load animation census (round 29, Claude reply #12): how many sky meshes
+/// move, of which kind, and how many texture channels on how many distinct textures —
+/// the counts that size `animate`'s per-frame work, so the next log can convict a suspect.
+fn log_animation_census(moving: &[Moving], channels: &[(kumite_assets::TextureChannel, Arc<kumite_render::Texture>, Vec<kumite_assets::Image>, Option<usize>)], sky: usize) {
+    let (spin, frames, track) = moving.iter().fold((0usize, 0usize, 0usize), |(s, f, t), m| match m.kind {
+        MovingKind::Spin { .. } => (s + 1, f, t),
+        MovingKind::Frames { .. } => (s, f + 1, t),
+        MovingKind::Track { .. } => (s, f, t + 1),
+    });
+    let mut seen: Vec<*const kumite_render::Texture> = Vec::new();
+    let mut texels = 0u64;
+    for (_, t, _, _) in channels {
+        let ptr = Arc::as_ptr(t);
+        if !seen.contains(&ptr) {
+            seen.push(ptr);
+            let [w, h] = t.dimensions();
+            texels += u64::from(w) * u64::from(h);
+        }
+    }
+    log::info!(
+        "stage animation: {} of {sky} sky meshes move (spin {spin}, frames {frames}, track {track}); {} texture channels on {} distinct textures ({} Mtexels in all)",
+        moving.len(),
+        channels.len(),
+        seen.len(),
+        texels / 1_000_000
+    );
 }
 
 impl Scene {
@@ -935,9 +1001,15 @@ impl Scene {
     /// do not follow a replay's seeking; upgrade: the fight's frame counter.
     fn animate(&mut self, r: &Renderer) {
         let frame = self.frame;
+        // (round 29: per-part accounting while profiling — which part of animate eats
+        // the frame; the residual draw-poses minus animate is faces/swaps/props)
+        let prof = r.profiling();
+        let mut f = anim_profile::AnimFrame { channels_total: u32::try_from(self.channels.len()).unwrap_or(u32::MAX), ..Default::default() };
+        let legacy = r.anim_per_mesh();
         // (only the Track meshes read these: the places from the arena's objects, their fades and
         // shears — three HashMaps built every frame before, even on stages with no Track mesh)
         let has_track = self.moving.iter().any(|m| matches!(m.kind, MovingKind::Track { .. }));
+        let t = anim_profile::stamp(prof);
         let (fades, over, shears): (HashMap<String, f32>, HashMap<String, glam::Mat4>, HashMap<String, glam::Vec3>) = if has_track {
             // (the camera's turn about y: what King's clouds turn from)
             let inv = self.view_proj.inverse();
@@ -951,18 +1023,40 @@ impl Scene {
         } else {
             (HashMap::new(), HashMap::new(), HashMap::new())
         };
-        // (Tekken Tag's texture channels: the frame's texels into their texture's rectangle when it changes)
+        if has_track {
+            f.maps.note(0, anim_profile::since(prof, t));
+        }
+        // (Tekken Tag's texture channels: the frame's texels into their texture's rectangle when it changes.
+        // Round 29: one mip rebuild per texture per frame, after every rectangle is in its texels —
+        // the same final mips as rebuilding after each; `mips_each` restores the old way. At the
+        // 10-step cap nearly every channel changes every draw, so the rebuilds fed the slowdown.)
+        let t = anim_profile::stamp(prof);
+        let each = r.mips_each();
+        let mut mip_pending: Vec<Arc<kumite_render::Texture>> = Vec::new();
         for (c, texture, frames, shown) in &mut self.channels {
             let k = match c.channel {
                 // (a still one: as the arena's task (the weather) sets it)
                 Some(n) => self.weather.as_ref().and_then(|w| w.channel_frame(n)).unwrap_or(c.start as usize),
                 None => kumite_assets::channel_frame(c.frames as u32, c.speed, c.start, frame),
             };
-            if let (false, Some(f)) = (*shown == Some(k), frames.get(k)) {
-                r.update_texture(texture, c.rect, &f.rgba);
+            if let (false, Some(img)) = (*shown == Some(k), frames.get(k)) {
+                if each {
+                    r.update_texture(texture, c.rect, &img.rgba);
+                } else if r.update_texture_rect(texture, c.rect, &img.rgba) && !mip_pending.iter().any(|pending| Arc::ptr_eq(pending, texture)) {
+                    mip_pending.push(Arc::clone(texture));
+                }
+                f.channels.items += 1;
+                f.channels.bytes += img.rgba.len() as u64;
                 *shown = Some(k);
             }
         }
+        f.channels.us = anim_profile::since(prof, t);
+        let t = anim_profile::stamp(prof);
+        for pending in &mip_pending {
+            r.rebuild_mips(pending);
+            f.mips.items += 1;
+        }
+        f.mips.us = anim_profile::since(prof, t);
         // (one scratch for the moved vertices, reused for every moving mesh: a fresh Vec per mesh per
         // frame before, plus move_mesh's own fresh positions Vec)
         let mut moved: Vec<StaticVertex> = Vec::new();
@@ -970,16 +1064,21 @@ impl Scene {
             let Some(mesh) = self.sky.get_mut(m.mesh) else { continue };
             match &m.kind {
                 MovingKind::Spin { pivot, axis, rate, period } => {
+                    let t = anim_profile::stamp(prof);
                     // (the turn as one matrix: the shader turns the mesh's vertices by it, and the sort turns
                     // its positions by it — the vertices themselves are never rewritten now)
                     r.spin_mesh(mesh, spin_matrix(*pivot, *axis, *rate, frame, *period));
+                    f.spin.note(64, anim_profile::since(prof, t));
                 }
                 MovingKind::Frames { textures, step } => {
-                    if let Some(t) = textures.get((frame / u64::from(*step)) as usize % textures.len().max(1)) {
-                        mesh.set_texture(t.clone());
+                    let t = anim_profile::stamp(prof);
+                    if let Some(tex) = textures.get((frame / u64::from(*step)) as usize % textures.len().max(1)) {
+                        mesh.set_texture(tex.clone());
                     }
+                    f.frames.note(0, anim_profile::since(prof, t));
                 }
-                MovingKind::Track { vertices, chain, place } => {
+                MovingKind::Track { vertices, chain, place, hidden } => {
+                    let t = anim_profile::stamp(prof);
                     // (an arcade stage's helicopter, `ko_flight_K`: neither drawn nor moved until the round is over
                     // (0x801E2A2C), then the way K picked when the round started, from its first key, held on its last)
                     let way = chain.first().and_then(|j| j.name.strip_prefix("ko_flight_")).and_then(|k| k.parse::<u64>().ok());
@@ -987,9 +1086,18 @@ impl Scene {
                         (None, _) => frame,
                         (Some(k), Some(ko)) if Some(k) == self.way => (frame - ko).min(chain[0].translations.len().saturating_sub(2) as u64),
                         _ => {
+                            // hidden: after the first such frame the buffer already holds zeros,
+                            // and nothing moved it since (round 29; skipping also stops the
+                            // generation bumps, so the sort-skip can fire for this mesh)
+                            if hidden.get() && !legacy {
+                                f.track.note(0, anim_profile::since(prof, t));
+                                continue;
+                            }
                             moved.clear();
                             moved.extend(vertices.iter().map(|v| StaticVertex { pos: [0.0; 3], ..*v }));
                             r.move_mesh(mesh, &moved);
+                            hidden.set(true);
+                            f.track.note((moved.len() * std::mem::size_of::<StaticVertex>()) as u64, anim_profile::since(prof, t));
                             continue;
                         }
                     };
@@ -1004,7 +1112,16 @@ impl Scene {
                         StaticVertex { pos: m.transform_point3(p + shear * p.y).to_array(), color: v.color.map(|c| c * k), ..*v }
                     }));
                     r.move_mesh(mesh, &moved);
+                    hidden.set(false);
+                    f.track.note((moved.len() * std::mem::size_of::<StaticVertex>()) as u64, anim_profile::since(prof, t));
                 }
+            }
+        }
+        if prof {
+            let profile = self.anim_profile.get_or_insert_with(Default::default);
+            profile.record(&f);
+            if let Some((frames, text)) = profile.report(anim_profile::clock_us(), 1_000_000) {
+                log::info!("{text}; {}", r.take_write_counters().summary(frames));
             }
         }
     }
@@ -1760,6 +1877,7 @@ impl App {
             sky: vec![],
             moving: vec![],
             channels: vec![],
+            anim_profile: None,
             frame: 0,
             ko: None,
             way: None,
@@ -1870,7 +1988,7 @@ impl App {
                             let o = place(glam::Vec3::ZERO);
                             let place = glam::Mat4::from_cols((place(glam::Vec3::X) - o).extend(0.0), (place(glam::Vec3::Y) - o).extend(0.0), (place(glam::Vec3::Z) - o).extend(0.0), o.extend(1.0));
                             let vertices = m.vertices.iter().map(|v| StaticVertex { pos: v.pos, uv: v.uv, color: v.color, cell: v.cell, normal: v.normal }).collect();
-                            MovingKind::Track { vertices, chain, place }
+                            MovingKind::Track { vertices, chain, place, hidden: std::cell::Cell::new(false) }
                         }
                     };
                     Some(Moving { mesh, kind })
@@ -1926,6 +2044,7 @@ impl App {
                     scene.moving.clear();
                     scene.strip = Some(*at);
                 }
+                log_animation_census(&scene.moving, &scene.channels, scene.sky.len());
                 // (the converted vertices, kept alive for the batching inputs below: the
                 // inputs borrow them, and the batches copy them into GPU buffers)
                 let convs: Vec<Vec<StaticVertex>> = st.meshes.iter().map(conv).collect();
@@ -1944,7 +2063,7 @@ impl App {
                 // means the empty config, which parses to the defaults with batching on;
                 // `off` in the flag is the escape hatch back to per-mesh drawing.)
                 #[cfg(not(target_arch = "wasm32"))]
-                let batch_text = std::env::var("KUMITE_BATCH").ok().or_else(|| std::fs::read_to_string(save::save_dir().join("kumite_batch.txt")).ok());
+                let batch_text = std::env::var("KUMITE_BATCH").ok().or_else(|| read_config_file("kumite_batch.txt").map(|(_, text)| text));
                 #[cfg(target_arch = "wasm32")]
                 let batch_text = std::env::var("KUMITE_BATCH").ok();
                 if let Some(text) = batch_text.or_else(|| Some(String::new())) {
@@ -1998,19 +2117,36 @@ impl App {
                         Err(e) => log::warn!("kumite_batch: {e}; batching stays off"),
                     }
                 }
-                // (round 14: the batching pixel A/B — kumite_batch_ab.txt in the save dir
-                // renders one frame twice (per-mesh, then batched) and logs the pixel diff;
-                // it needs batching on, or there is nothing to compare. Round 18: the A/B
-                // now runs automatically whenever batching is on — the user cannot create
-                // the flag file on Android, and the diff is the check that batching did
-                // not change the picture; the file stays as an extra trigger.)
+                // (round 14: the batching pixel A/B — kumite_batch_ab.txt renders one frame
+                // twice (per-mesh, then batched) and logs the pixel diff; it needs batching
+                // on, or there is nothing to compare. Round 18 ran it automatically
+                // whenever batching was on. Round 29 gates it: it costs an extra render
+                // (346-1071 ms in the round-28 log) at every stage load, so it runs only
+                // in a diagnostic session — the flag file beside the log or in the save
+                // dir, non-default toggles, profiling, or logging on — and the log says
+                // which. The picture path is identical either way.)
                 #[cfg(not(target_arch = "wasm32"))]
-                let ab_file = save::save_dir().join("kumite_batch_ab.txt").exists();
+                let ab_file = config_file_path("kumite_batch_ab.txt");
                 #[cfg(target_arch = "wasm32")]
-                let ab_file = false;
-                scene.batch_ab = ab_file || scene.batched.is_some();
-                if ab_file && scene.batched.is_none() {
-                    log::warn!("kumite_batch_ab.txt exists but batching is off; the pixel A/B needs kumite_batch.txt too");
+                let ab_file: Option<std::path::PathBuf> = None;
+                let diagnostic = if let Some(path) = &ab_file {
+                    Some(format!("kumite_batch_ab.txt at {}", path.display()))
+                } else if !r.toggles().active_names().is_empty() {
+                    Some(format!("toggles {}", r.toggles().active_names().join(" ")))
+                } else if r.profiling() {
+                    Some("profiling on".to_string())
+                } else if filelog::is_enabled() {
+                    Some("logging on".to_string())
+                } else {
+                    None
+                };
+                scene.batch_ab = scene.batched.is_some() && diagnostic.is_some();
+                if ab_file.is_some() && scene.batched.is_none() {
+                    log::warn!("kumite_batch_ab.txt exists but batching is off; the pixel A/B needs batching on too");
+                } else if scene.batch_ab {
+                    log::info!("batch A/B armed ({})", diagnostic.as_deref().unwrap_or_default());
+                } else if scene.batched.is_some() {
+                    log::info!("batch A/B skipped (not a diagnostic session; kumite_batch_ab.txt beside the log forces it)");
                 }
                 // (round 21: whether the live frame gets the batches — the stage-load line
                 // that decides the batching-engagement question)
@@ -9101,14 +9237,31 @@ impl App {
             };
             renderer.set_settings(self.graphics.render());
             // (a device bisect run: the passes to skip and the per-phase timings, from KUMITE_SKIP or a
-            // kumite_skip.txt in the save dir — Android cannot set environment variables. Nothing is
+            // kumite_skip.txt beside the log or in the save dir — Android cannot set environment
+            // variables, and the user puts the file beside the log they extract (round 29: reading
+            // only the internal save dir meant the round-28 write-probe never ran). The startup log
+            // line names the file and words, or the paths checked when none was found. Nothing is
             // skipped and nothing is profiled by default; KUMITE_PROFILE alone profiles with no skips.)
             let toggles = {
                 let from_env = kumite_render::diag::PassToggles::from_env();
                 if from_env != kumite_render::diag::PassToggles::default() {
+                    log::info!("kumite toggles from KUMITE_SKIP: {}", from_env.active_names().join(" "));
                     from_env
+                } else if let Some((path, text)) = read_config_file("kumite_skip.txt") {
+                    match kumite_render::diag::PassToggles::parse(&text) {
+                        Ok(parsed) => {
+                            log::info!("kumite toggles from {}: {}", path.display(), if parsed.active_names().is_empty() { "(none)".to_string() } else { parsed.active_names().join(" ") });
+                            parsed
+                        }
+                        Err(e) => {
+                            log::warn!("kumite toggles from {}: {e}; nothing skipped", path.display());
+                            kumite_render::diag::PassToggles::default()
+                        }
+                    }
                 } else {
-                    kumite_render::diag::PassToggles::from_file(&save::save_dir().join("kumite_skip.txt"))
+                    let checked: Vec<String> = config_dirs().iter().map(|d| d.join("kumite_skip.txt").display().to_string()).collect();
+                    log::info!("kumite toggles: no kumite_skip.txt found (checked {})", checked.join(", "));
+                    kumite_render::diag::PassToggles::default()
                 }
             };
             renderer.set_toggles(toggles);
@@ -11264,5 +11417,23 @@ mod tests {
             kumite_render::static_batch::auto_cell_size(&bounds, kumite_render::static_batch::MAX_REACH_TILES),
             "tiny reach: the finest grid"
         );
+    }
+
+    #[test]
+    fn a_config_file_beside_the_log_wins_over_the_save_dir() {
+        // Round 29: kumite_skip.txt is read beside the log first, then the save dir.
+        let base = std::env::temp_dir().join(format!("openkumite-config-test-{}", std::process::id()));
+        let (beside, save) = (base.join("beside"), base.join("save"));
+        std::fs::create_dir_all(&beside).unwrap();
+        std::fs::create_dir_all(&save).unwrap();
+        std::fs::write(save.join("kumite_skip.txt"), "statics").unwrap();
+        let dirs = vec![beside.clone(), save.clone()];
+        let (path, text) = read_config_in(&dirs, "kumite_skip.txt").unwrap();
+        assert_eq!((path, text.as_str()), (save.join("kumite_skip.txt"), "statics"), "save dir is the fallback");
+        std::fs::write(beside.join("kumite_skip.txt"), "write_probe").unwrap();
+        let (path, text) = read_config_in(&dirs, "kumite_skip.txt").unwrap();
+        assert_eq!((path, text.as_str()), (beside.join("kumite_skip.txt"), "write_probe"), "beside the log wins");
+        assert!(read_config_in(&dirs, "kumite_missing.txt").is_none());
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
