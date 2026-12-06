@@ -376,7 +376,8 @@ impl Fight {
             .into_iter()
             .filter_map(|i| {
                 let f = self.actor(i)?;
-                let mut s = f.attack_segments(gd);
+                let mut s = Vec::new();
+                f.attack_segments_into(gd, &mut s);
                 if let Some(v) = bodies.get(i) {
                     f.pair_segments_into(gd, &v.bones, &mut s);
                 }
@@ -673,7 +674,7 @@ impl Fight {
         for v in self.ball_actors() {
             let Some(body) = bodies.get(v) else { continue };
             // a body striking this step (+0xE3 set) does not bump it (the PS1's kick met it a step later, no bump between)
-            if self.actor(v).is_some_and(|f| !f.attack_segments(gd).is_empty()) {
+            if self.actor(v).is_some_and(|f| f.has_attack_segments(gd)) {
                 continue;
             }
             // 2 ON 2: one out of the round is not hit

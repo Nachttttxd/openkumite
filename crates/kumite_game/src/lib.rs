@@ -1809,21 +1809,29 @@ impl Game {
                     continue;
                 }
                 let root = f.root();
-                let bone = |slot: u32| {
-                    let node = self.body_of(i)?.character.nodes.iter().position(|n| BONE_SLOTS.get(slot as usize) == Some(&n.name.as_str()))?;
-                    let (pose, place) = self.pose_actor(i)?;
-                    Some(place.transform_point3(pose.get(node)?.w_axis.truncate()) * UNITS)
-                };
-                let at: Vec<(Vec3, bool)> = f
-                    .effects
-                    .iter()
-                    .filter_map(|e| match *e {
-                        kumite_sim::MoveEffect::LandingImpact if landing => Some((Vec3::new(root.x, 0.0, root.z), false)),
-                        kumite_sim::MoveEffect::GroundImpact if !landing => Some((Vec3::new(root.x, 0.0, root.z), false)),
-                        kumite_sim::MoveEffect::AtBone { op: 0xA, slot } if !landing => bone(slot).map(|p| (p, p.y > 500.0)),
-                        _ => None,
-                    })
-                    .collect();
+                // (round 44, DeepSeek dust hoist: pose_actor at most once per actor per pass, lazily inside the
+                // AtBone arm so the landing pass never poses; node lookup per slot, `at` order/content and
+                // tag_dust order/RNG unchanged. A failed pose retries on the next AtBone, as before.)
+                let mut pose_cache: Option<(Vec<Mat4>, Mat4)> = None;
+                let mut at: Vec<(Vec3, bool)> = Vec::with_capacity(f.effects.len());
+                for e in f.effects.iter() {
+                    match *e {
+                        kumite_sim::MoveEffect::LandingImpact if landing => at.push((Vec3::new(root.x, 0.0, root.z), false)),
+                        kumite_sim::MoveEffect::GroundImpact if !landing => at.push((Vec3::new(root.x, 0.0, root.z), false)),
+                        kumite_sim::MoveEffect::AtBone { op: 0xA, slot } if !landing => {
+                            let Some(body) = self.body_of(i) else { continue };
+                            let Some(node) = body.character.nodes.iter().position(|n| BONE_SLOTS.get(slot as usize) == Some(&n.name.as_str())) else { continue };
+                            if pose_cache.is_none() {
+                                pose_cache = self.pose_actor(i);
+                            }
+                            let Some((mats, place)) = &pose_cache else { continue };
+                            let Some(m) = mats.get(node) else { continue };
+                            let p = place.transform_point3(m.w_axis.truncate()) * UNITS;
+                            at.push((p, p.y > 500.0));
+                        }
+                        _ => {}
+                    }
+                }
                 for (p, high) in at {
                     self.fight.objects.tag_dust(i, p, if high { 3 } else { count }, &paths, high);
                 }

@@ -2863,10 +2863,29 @@ impl Fighter {
     /// turned 180° (kumite_converter's reference attack-paths.md §9); with the original hardware → glTF axis change
     /// that makes glTF = (−x, −y, +z). Then the fighter's facing and position.
     pub fn attack_segments(&self, gd: &GameData) -> Vec<(Vec3, Vec3)> {
+        let mut out = Vec::new();
+        self.attack_segments_into(gd, &mut out);
+        out
+    }
+
+    /// Whether [`Fighter::attack_segments`] would be non-empty, without building the segments (round 44).
+    pub fn has_attack_segments(&self, gd: &GameData) -> bool {
         let mv = self.current_move(gd);
-        let Some(a) = &mv.attack else { return vec![] };
+        let Some(a) = &mv.attack else { return false };
         if self.connected || self.frame < mv.active[0] || self.frame > mv.active[1] {
-            return vec![];
+            return false;
+        }
+        let set = if matches!(self.character, Some(14 | 15)) && !a.alt_frames.is_empty() && !self.tag_rules(gd) { &a.alt_frames } else { &a.frames };
+        set.iter().any(|f| f.frame == self.frame && !f.segments.is_empty())
+    }
+
+    /// [`Fighter::attack_segments`] appended into the caller's Vec, existing contents preserved (round 44,
+    /// ChatGPT job verified against the real body; segment order and arithmetic unchanged).
+    pub fn attack_segments_into(&self, gd: &GameData, out: &mut Vec<(Vec3, Vec3)>) {
+        let mv = self.current_move(gd);
+        let Some(a) = &mv.attack else { return };
+        if self.connected || self.frame < mv.active[0] || self.frame > mv.active[1] {
+            return;
         }
         let turn = |v: Vec3, yaw: f32| {
             let (s, c) = yaw.dsin_cos();
@@ -2881,7 +2900,11 @@ impl Fighter {
             root + turn(p - root, self.yaw - self.root_yaw)
         };
         let set = if matches!(self.character, Some(14 | 15)) && !a.alt_frames.is_empty() && !self.tag_rules(gd) { &a.alt_frames } else { &a.frames };
-        set.iter().filter(|f| f.frame == self.frame).flat_map(|f| f.segments.iter().map(|s| (to_world(s[0]), to_world(s[1])))).collect()
+        for f in set.iter().filter(|f| f.frame == self.frame) {
+            for seg in &f.segments {
+                out.push((to_world(seg[0]), to_world(seg[1])));
+            }
+        }
     }
 
     /// Tekken Tag's strike this frame (0x34F288): each pair's segment from bone `start` to bone `end` of the pose, or
@@ -4532,7 +4555,8 @@ impl Fight {
         // postures before any reaction of this frame is applied (a trade checks both against the same state)
         let postures = [self.fighters[0].posture(gd), self.fighters[1].posture(gd)];
         for a in 0..2 {
-            let mut segs = self.fighters[a].attack_segments(gd);
+            let mut segs = Vec::new();
+            self.fighters[a].attack_segments_into(gd, &mut segs);
             self.fighters[a].pair_segments_into(gd, &bodies[a].bones, &mut segs);
             if !self.fighters[a].connected {
                 self.objects.strikes_into(a, &mut segs);
