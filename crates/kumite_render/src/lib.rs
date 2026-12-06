@@ -1676,13 +1676,19 @@ impl Renderer {
     /// bounds would misjudge it). The returned batches own their GPU buffers; the per-mesh
     /// [`StaticMesh`]es stay for the floor-shadow and glow passes. An error (a bad limit, a
     /// misaligned mesh) means: draw per-mesh, the stage still loads.
+    /// `ordered`/`input_statics`/`num_statics` are round 32's ordered planner: see
+    /// [`batched_statics::BatchedStatics::build`].
+    #[allow(clippy::too_many_arguments)]
     pub fn build_batches(
         &self,
         inputs: &[batched_statics::BatchInput<'_>],
         limits: static_batch::BatchLimits,
         check_hazards: bool,
+        ordered: bool,
+        input_statics: &[usize],
+        num_statics: usize,
     ) -> Result<batched_statics::BatchedStatics, static_batch::BatchError> {
-        batched_statics::BatchedStatics::build(&self.device, inputs, limits, check_hazards)
+        batched_statics::BatchedStatics::build(&self.device, inputs, limits, check_hazards, ordered, input_statics, num_statics)
     }
 
     /// Per-phase timings for a device bisect run, reported every `every` frames
@@ -3132,6 +3138,52 @@ impl Renderer {
                 for (blend, pipeline) in [(0, pipeline), (5, pipeline), (4, full)] {
                     pass.set_pipeline(pipeline);
                     binder.reset();
+                    // (round 32, DeepSeek ordered-planner job: with the ordered plan
+                    // built, this bucket's batches and loose statics draw interleaved
+                    // in static index order — the per-mesh order — with the same keep
+                    // tests as the default loops below. Blend 5 has no batches, so its
+                    // bucket is loose-only, exactly as per-mesh. Sky meshes never take
+                    // this path: the batches are statics only.)
+                    if is_statics && !tog.statics {
+                        if let Some(order) = batched.and_then(|bs| bs.ordered()) {
+                            let cull = (!(tog.no_cull || tog.no_cell_cull)).then_some(&frame_cull);
+                            for item in order {
+                                match item {
+                                    static_batch::DrawItem::Batch(bid) => {
+                                        let Some(b) = batched.and_then(|bs| bs.batches.get(*bid)) else { continue };
+                                        if b.blend != blend || cull.is_some_and(|c| b.off(c)) {
+                                            continue;
+                                        }
+                                        pass.set_bind_group(1, b.texture.group(smooth), &[]);
+                                        pass.set_vertex_buffer(0, b.vbuf.slice(..));
+                                        pass.set_index_buffer(b.ibuf.slice(..), b.format);
+                                        pass.draw_indexed(0..b.count, 0, 0..1);
+                                        stats.draw_calls += 1;
+                                        calls.main_batches += 1;
+                                    }
+                                    static_batch::DrawItem::Loose(i) => {
+                                        let Some(m) = statics.get(*i) else { continue };
+                                        if m.blend != blend || m.late || m.first || !visible[*i] {
+                                            continue;
+                                        }
+                                        let group = match (m.blend, &self.previous) {
+                                            (5, Some(p)) => &p.1,
+                                            (5, None) => continue,
+                                            _ => m.texture.group(smooth),
+                                        };
+                                        pass.set_bind_group(1, group, &[]);
+                                        pass.set_vertex_buffer(0, m.vbuf.slice(..));
+                                        pass.set_index_buffer(m.ibuf.slice(..), wgpu::IndexFormat::Uint32);
+                                        pass.draw_indexed(0..m.count, 0, 0..1);
+                                        stats.draw_calls += 1;
+                                        calls.main_meshes += 1;
+                                        stats.triangles += m.count / 3;
+                                    }
+                                }
+                            }
+                            continue;
+                        }
+                    }
                     // (batched statics: one draw per batch, right after the bucket's pipeline is
                     // set — the batch's shader is the bucket's (opaque for 0, cut-out for 4), its
                     // texture group is the batch's; the per-mesh loop below skips batched meshes.
@@ -3198,8 +3250,8 @@ impl Renderer {
             pass.set_bind_group(0, &self.globals_group, &[]);
             // (round 14: the strips repeat pipelines — a stage_blends entry is shared by
             // every strip of one blend — so the pipeline is set only when it changes.
-            // The groups are still set raw every strip, so the state's group cache is
-            // never consulted; only its pipeline cache is used.)
+            // Group 1 also uses the state cache; a pipeline change invalidates its cached
+            // groups because the new layout may require a fresh binding.)
             let mut state = crate::draw_state::DrawState::default();
             for &(base, is_sky, i) in strips.iter() {
                 let m = if is_sky { &sky[i] } else { &statics[i] };
@@ -3232,7 +3284,7 @@ impl Renderer {
                 };
                 let Some(pipeline) = pipeline else { continue };
                 state.pipeline(&mut pass, pipeline);
-                pass.set_bind_group(1, m.texture.group(smooth), &[]);
+                state.group(&mut pass, 1, m.texture.group(smooth));
                 // (a sky strip's turn: its own matrix, or the identity when it never moves)
                 if is_sky {
                     pass.set_bind_group(2, self.spin_group(m), &[]);
@@ -3378,7 +3430,38 @@ impl Renderer {
                 // group the skinned draws left there cannot touch it. The loop draws every
                 // blend, so both batchable blends (0 and 4) are covered. It does not honour
                 // tog.statics — pre-existing; the batched draw mirrors it.)
-                if let Some(bs) = batched {
+                // (round 32: the ordered plan interleaves batches and loose statics in
+                // index order here too, with the same keep tests as the default loops;
+                // group 1 stays the shadow map — neither side binds a texture)
+                if let Some(order) = batched.and_then(|bs| bs.ordered()) {
+                    for item in order {
+                        match item {
+                            static_batch::DrawItem::Batch(bid) => {
+                                let Some(b) = batched.and_then(|bs| bs.batches.get(*bid)) else { continue };
+                                let keep = tog.no_shadow_cull || b.has_cells() || (!shadow_cull.off(b.bounds) && (tog.no_cull || !off_screen(b.bounds, Mat4::IDENTITY, view_proj)));
+                                if !keep {
+                                    continue;
+                                }
+                                pass.set_vertex_buffer(0, b.vbuf.slice(..));
+                                pass.set_index_buffer(b.ibuf.slice(..), b.format);
+                                pass.draw_indexed(0..b.count, 0, 0..1);
+                                stats.draw_calls += 1;
+                                calls.floor_shadow_batches += 1;
+                            }
+                            static_batch::DrawItem::Loose(i) => {
+                                let Some(m) = statics.get(*i) else { continue };
+                                if !(tog.no_shadow_cull || m.cells || (!shadow_cull.off(m.bounds) && visible[*i])) {
+                                    continue;
+                                }
+                                pass.set_vertex_buffer(0, m.vbuf.slice(..));
+                                pass.set_index_buffer(m.ibuf.slice(..), wgpu::IndexFormat::Uint32);
+                                pass.draw_indexed(0..m.count, 0, 0..1);
+                                stats.draw_calls += 1;
+                                calls.floor_shadow_meshes += 1;
+                            }
+                        }
+                    }
+                } else if let Some(bs) = batched {
                     // (round 27: cell batches are kept outright — this pass renders to the
                     // shadow picture, not the screen, so the screen-space FrameCull does
                     // not apply here; the picture cull still drops off-picture batches.)
@@ -3396,11 +3479,14 @@ impl Renderer {
                 // (a mesh wholly off the picture would only be multiplied by 1: #418, 5616 meshes on stage 0;
                 // and one the camera cannot see darkens nothing on screen — its `visible` bit)
                 for (_, m) in statics.iter().enumerate().filter(|(i, m)| {
-                    // (round 31: keep cell meshes, mirroring the batched side's
+                    // (round 32: the ordered branch above already drew the loose statics)
+                    batched.and_then(|bs| bs.ordered()).is_none()
+                        // (round 31: keep cell meshes, mirroring the batched side's
                     // `has_cells` keep — the predicate mismatch Claude's round-30
                     // isolation convicted for stage 14's 158,224 px diff. A cell
                     // mesh's bounds do not say where the shader draws it.)
-                    (!m.batched || batched.is_none()) && (tog.no_shadow_cull || m.cells || (!shadow_cull.off(m.bounds) && visible[*i]))
+                        && (!m.batched || batched.is_none())
+                        && (tog.no_shadow_cull || m.cells || (!shadow_cull.off(m.bounds) && visible[*i]))
                 }) {
                     pass.set_vertex_buffer(0, m.vbuf.slice(..));
                     pass.set_index_buffer(m.ibuf.slice(..), wgpu::IndexFormat::Uint32);
@@ -3483,12 +3569,41 @@ impl Renderer {
                 // (round 21: the batched glow-depth draws never counted in `stats.draw_calls`
                 // (pre-existing — the glow passes don't increment it), but the breakdown counts
                 // them, so an engaged batcher does not make `glow` read 0.)
-                if let Some(bs) = batched {
+                // (round 32: the ordered plan interleaves here too, same keep tests)
+                if let Some(order) = batched.and_then(|bs| bs.ordered()) {
+                    for item in order {
+                        match item {
+                            static_batch::DrawItem::Batch(bid) => {
+                                let Some(b) = batched.and_then(|bs| bs.batches.get(*bid)) else { continue };
+                                if !(tog.no_cull || tog.no_cell_cull || !b.off(&frame_cull)) {
+                                    continue;
+                                }
+                                pass.set_bind_group(1, b.texture.group(smooth), &[]);
+                                pass.set_vertex_buffer(0, b.vbuf.slice(..));
+                                pass.set_index_buffer(b.ibuf.slice(..), b.format);
+                                pass.draw_indexed(0..b.count, 0, 0..1);
+                                calls.glow += 1;
+                            }
+                            static_batch::DrawItem::Loose(i) => {
+                                let Some(m) = statics.get(*i) else { continue };
+                                if !matches!(m.blend, 0 | 4) || !visible[*i] {
+                                    continue;
+                                }
+                                pass.set_bind_group(1, m.texture.group(smooth), &[]);
+                                pass.set_vertex_buffer(0, m.vbuf.slice(..));
+                                pass.set_index_buffer(m.ibuf.slice(..), wgpu::IndexFormat::Uint32);
+                                pass.draw_indexed(0..m.count, 0, 0..1);
+                                calls.glow += 1;
+                            }
+                        }
+                    }
+                } else if let Some(bs) = batched {
                     // (round 27: the glow depth pass uses `vs_static` with the same view_proj
                     // as the main pass, so the frame's cell cull applies here too.)
                     calls.glow += bs.draw_with(&mut pass, |b| b == 0 || b == 4, |b| tog.no_cull || tog.no_cell_cull || !b.off(&frame_cull), Some(&|t: &Texture| t.group(smooth))).drawn;
                 }
-                for (_, m) in statics.iter().enumerate().filter(|(i, m)| (!m.batched || batched.is_none()) && matches!(m.blend, 0 | 4) && visible[*i]) {
+                for (_, m) in statics.iter().enumerate().filter(|(i, m)| batched.and_then(|bs| bs.ordered()).is_none() && (!m.batched || batched.is_none()) && matches!(m.blend, 0 | 4) && visible[*i])
+                {
                     pass.set_bind_group(1, m.texture.group(smooth), &[]);
                     pass.set_vertex_buffer(0, m.vbuf.slice(..));
                     pass.set_index_buffer(m.ibuf.slice(..), wgpu::IndexFormat::Uint32);

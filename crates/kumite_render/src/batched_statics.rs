@@ -58,6 +58,9 @@ pub struct GpuBatch {
     pub bounds: [Vec3; 2],
     /// Union of the members' floor-cell spans (`CellSpan::union_all`); None when no member has a floor-cell vertex.
     pub cell_span: Option<CellSpan>,
+    /// The original input indices this batch holds, ascending (round 32: the ordered
+    /// draw list is built from these; the default path does not read them).
+    pub members: Vec<usize>,
 }
 
 impl GpuBatch {
@@ -87,6 +90,11 @@ pub struct BatchedStatics {
     /// renders per-mesh in this order (the C0 step) to separate draw order from the
     /// cull predicates. Loose inputs are not in it; they draw after the batches.
     pub member_order: Vec<usize>,
+    /// Draw order for the ordered path (round 32): `Batch(id)` / `Loose(static index)`
+    /// covering every static in original index order. Empty unless the batches were
+    /// built with `ordered` — the render loops then take their default
+    /// batch-then-mesh order.
+    pub ordered_draw: Vec<static_batch::DrawItem>,
     pub stats: PlanStats,
     pub vertex_bytes: u64,
     pub hazards: Option<HazardReport>,
@@ -99,7 +107,12 @@ pub struct DrawCounts {
 }
 
 impl BatchedStatics {
-    pub fn build(device: &wgpu::Device, inputs: &[BatchInput<'_>], limits: BatchLimits, check_hazards: bool) -> Result<Self, BatchError> {
+    /// `ordered` (round 32): plan contiguous runs (`plan_runs`) instead of tiles and
+    /// record `ordered_draw` in static-index space. `input_statics` maps each input
+    /// to its index in the stage's statics (the inputs are only the batchable subset,
+    /// so input indices are NOT static indices) and `num_statics` is the statics
+    /// count; both are read only when `ordered` is on.
+    pub fn build(device: &wgpu::Device, inputs: &[BatchInput<'_>], limits: BatchLimits, check_hazards: bool, ordered: bool, input_statics: &[usize], num_statics: usize) -> Result<Self, BatchError> {
         let mut ids: HashMap<usize, u32> = HashMap::new();
         let mut textures: Vec<Arc<Texture>> = Vec::new();
         let mut srcs = Vec::with_capacity(inputs.len());
@@ -120,7 +133,15 @@ impl BatchedStatics {
             });
         }
         let stride = std::mem::size_of::<StaticVertex>();
-        let plan = static_batch::plan(&srcs, stride, limits)?;
+        let plan = if ordered {
+            // (round 32: the ordered plan — contiguous runs, so interleaving batches
+            // with loose meshes in index order reproduces the per-mesh order.
+            // `max_extent` keeps each run's bounds small enough to cull.)
+            const ORDERED_MAX_EXTENT: f32 = 100.0;
+            static_batch::plan_runs(&srcs, stride, limits, ORDERED_MAX_EXTENT)?
+        } else {
+            static_batch::plan(&srcs, stride, limits)?
+        };
         let stats = static_batch::stats(&plan, inputs.len(), stride);
         log::info!("{}", stats.summary(stride));
 
@@ -171,6 +192,7 @@ impl BatchedStatics {
                 count: u32::try_from(packed.len()).unwrap_or(u32::MAX),
                 bounds,
                 cell_span,
+                members: b.members.clone(),
             });
         }
         loose.sort_unstable();
@@ -179,8 +201,39 @@ impl BatchedStatics {
         // texture — which cannot happen — would still name its members here, and the
         // isolation render would draw them per-mesh in plan order, which is the point)
         let member_order: Vec<usize> = plan.batches.iter().flat_map(|b| b.members.iter().copied()).collect();
+        // (round 32: the ordered draw list, in static-index space — batch members are
+        // mapped input -> static, and every static no batch holds (a loose input, a
+        // non-batchable blend, a dropped batch's members) is a `Loose` item, so the
+        // list covers the whole stage in index order)
+        let ordered_draw = if ordered {
+            let member_statics: Vec<Vec<usize>> = batches.iter().map(|b| b.members.iter().filter_map(|&m| input_statics.get(m).copied()).collect()).collect();
+            build_draw_order(&member_statics, num_statics)
+        } else {
+            Vec::new()
+        };
         log::info!("static batching: tile {:.1}, {} of {} batches hold floor cells", limits.cell_size, batches.iter().filter(|b| b.has_cells()).count(), batches.len());
-        Ok(Self { batches, batched, loose, member_order, stats, vertex_bytes, hazards })
+        if ordered {
+            let loose_statics = ordered_draw.iter().filter(|i| matches!(i, static_batch::DrawItem::Loose(_))).count();
+            log::info!(
+                "static batching: ordered plan, {} batches + {} loose = {} draws for {} statics (per-mesh would be {})",
+                batches.len(),
+                loose_statics,
+                batches.len() + loose_statics,
+                num_statics,
+                num_statics
+            );
+        }
+        Ok(Self { batches, batched, loose, member_order, ordered_draw, stats, vertex_bytes, hazards })
+    }
+
+    /// Some when the ordered plan was built (round 32): the render loops interleave
+    /// batches and loose meshes in this order instead of batches-then-meshes.
+    pub fn ordered(&self) -> Option<&[static_batch::DrawItem]> {
+        if self.ordered_draw.is_empty() {
+            None
+        } else {
+            Some(&self.ordered_draw)
+        }
     }
 
     /// Draw the visible batches of one blend bucket. Call right after that bucket's
@@ -250,5 +303,61 @@ impl BatchedStatics {
     /// (batches the cell cull would drop, batches) among those with `blend_ok`, for the profile log.
     pub fn count_off(&self, cull: &FrameCull, blend_ok: impl Fn(u8) -> bool) -> (u32, u32) {
         self.batches.iter().filter(|b| blend_ok(b.blend)).fold((0, 0), |(off, all), b| (off + u32::from(b.off(cull)), all + 1))
+    }
+}
+
+/// The ordered draw list (round 32): every `Batch(bid)` at its first member's static
+/// index and every other static as `Loose(i)`, in static index order. A batch whose
+/// texture was missing at build time never reaches `batch_members`, so its meshes
+/// appear as `Loose` — the list still covers every static exactly once.
+fn build_draw_order(batch_members: &[Vec<usize>], num_statics: usize) -> Vec<static_batch::DrawItem> {
+    let mut batch_of = vec![None::<usize>; num_statics];
+    for (bid, members) in batch_members.iter().enumerate() {
+        for &m in members {
+            if let Some(slot) = batch_of.get_mut(m) {
+                *slot = Some(bid);
+            }
+        }
+    }
+    let mut emitted = vec![false; batch_members.len()];
+    let mut out = Vec::with_capacity(num_statics);
+    for (i, owner) in batch_of.iter().enumerate() {
+        match owner {
+            Some(bid) if !emitted[*bid] => {
+                emitted[*bid] = true;
+                out.push(static_batch::DrawItem::Batch(*bid));
+            }
+            Some(_) => {}
+            None => out.push(static_batch::DrawItem::Loose(i)),
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod ordered_tests {
+    use super::build_draw_order;
+    use crate::static_batch::DrawItem;
+
+    #[test]
+    fn draw_order_is_static_index_order() {
+        // Batch 0 holds statics 0-1, static 2 is loose (a non-batchable blend or a
+        // loose input), batch 1 holds 3-4, static 5 is loose.
+        let order = build_draw_order(&[vec![0, 1], vec![3, 4]], 6);
+        assert_eq!(order, vec![DrawItem::Batch(0), DrawItem::Loose(2), DrawItem::Batch(1), DrawItem::Loose(5)]);
+    }
+
+    #[test]
+    fn dropped_batch_members_fall_back_to_loose() {
+        // The batch that would have held statics 2-3 was dropped at build time, so
+        // only batch 0 is listed; 2 and 3 still draw, in order.
+        let order = build_draw_order(&[vec![0, 1]], 4);
+        assert_eq!(order, vec![DrawItem::Batch(0), DrawItem::Loose(2), DrawItem::Loose(3)]);
+    }
+
+    #[test]
+    fn no_batches_is_all_loose() {
+        assert_eq!(build_draw_order(&[], 3), vec![DrawItem::Loose(0), DrawItem::Loose(1), DrawItem::Loose(2)]);
+        assert!(build_draw_order(&[], 0).is_empty());
     }
 }

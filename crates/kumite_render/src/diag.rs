@@ -157,6 +157,14 @@ pub struct PassToggles {
     /// kept outright, a cell mesh is dropped off-picture), so the A/B isolation chain
     /// runs a pair with this on both sides to convict or clear that predicate.
     pub no_shadow_cull: bool,
+    /// Bisect toggle (round 32, DeepSeek ordered-planner job): build the ordered plan
+    /// (`plan_runs`, contiguous runs) and draw batches and loose meshes interleaved in
+    /// the original static index order across main, floor-shadow and glow-depth. Off
+    /// (default): the tiled plan and the batch-then-mesh loops, bit-identical to
+    /// round 31. On: the A/B harness proves the draw-order hypothesis on stages
+    /// 0/11/2 (round-30 isolation convicted draw order there). `ordered` in the
+    /// skip list turns it on; it is read at stage load, when the batches build.
+    pub ordered: bool,
 }
 
 impl PassToggles {
@@ -179,6 +187,7 @@ impl PassToggles {
                 "anim_per_mesh" => t.anim_per_mesh = true,
                 "mips_each" => t.mips_each = true,
                 "no_shadow_cull" => t.no_shadow_cull = true,
+                "ordered" => t.ordered = true,
                 other => return Err(format!("unknown pass {other:?}")),
             }
         }
@@ -218,6 +227,7 @@ impl PassToggles {
             ("anim_per_mesh", self.anim_per_mesh),
             ("mips_each", self.mips_each),
             ("no_shadow_cull", self.no_shadow_cull),
+            ("ordered", self.ordered),
         ];
         all.iter().filter(|(_, on)| *on).map(|(name, _)| *name).collect()
     }
@@ -536,6 +546,15 @@ mod tests {
         assert!(report.contains("a: avg 1.00 ms max 1.00 ms"), "{report}");
         assert!(report.contains("b: avg 2.00 ms max 2.00 ms"), "{report}");
         assert!(report.contains("frame: avg 3.00 ms"), "{report}");
+    }
+
+    #[test]
+    fn ordered_toggle_is_off_by_default_and_parses() {
+        assert!(!PassToggles::default().ordered);
+        assert!(PassToggles::parse("ordered").unwrap().ordered);
+        let t = PassToggles::parse("ordered,no_cull").unwrap();
+        assert!(t.ordered && t.no_cull);
+        assert_eq!(t.active_names(), ["no_cull", "ordered"]);
     }
 
     #[test]

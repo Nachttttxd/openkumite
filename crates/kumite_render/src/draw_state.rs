@@ -1,8 +1,6 @@
 //! State dedupe for the draw loops: skip a `set_*` call when the same state is already set.
-//! (Round 12, from Claude's code reply #2. Generalises `SpinBinder`. Not wired into any draw
-//! loop yet: no current loop provably re-sets identical state consecutively — the batched pass
-//! will be sorted by key, so consecutive draws share pipeline and texture group by
-//! construction, and that is where this belongs.)
+//! (Round 12, from Claude's code reply #2. Generalises `SpinBinder`; used where consecutive
+//! draws can repeat state, including the stage-strip texture group.)
 //!
 //! Identity is the address of the borrowed resource, so it is only valid while the resources
 //! stay put for the pass (owned by long-lived meshes, never cloned between draws).
@@ -44,19 +42,34 @@ pub struct DrawState {
 }
 
 impl DrawState {
+    fn forget_groups(&mut self) {
+        for g in &mut self.groups {
+            g.forget();
+        }
+    }
+
+    fn group_changed(&mut self, index: u32, key: usize) -> bool {
+        self.groups.get_mut(index as usize).is_none_or(|latest| latest.changed(key))
+    }
+
+    fn pipeline_changed(&mut self, key: usize) -> bool {
+        if self.pipeline.changed(key) {
+            self.forget_groups();
+            true
+        } else {
+            false
+        }
+    }
+
     pub fn pipeline(&mut self, pass: &mut wgpu::RenderPass<'_>, p: &wgpu::RenderPipeline) {
-        if self.pipeline.changed(std::ptr::from_ref(p) as usize) {
+        if self.pipeline_changed(std::ptr::from_ref(p) as usize) {
             pass.set_pipeline(p);
-            // a new pipeline may have a different layout: rebind groups after it
-            for g in &mut self.groups {
-                g.forget();
-            }
         }
     }
 
     pub fn group(&mut self, pass: &mut wgpu::RenderPass<'_>, index: u32, g: &wgpu::BindGroup) {
         let addr = std::ptr::from_ref(g) as usize;
-        if self.groups.get_mut(index as usize).is_none_or(|l| l.changed(addr)) {
+        if self.group_changed(index, addr) {
             pass.set_bind_group(index, g, &[]);
         }
     }
@@ -87,5 +100,40 @@ mod tests {
         assert!(l.changed(2));
         l.forget();
         assert!(l.changed(2));
+    }
+
+    #[test]
+    fn group_cache_skips_repeats_and_tracks_resource_changes() {
+        let mut state = DrawState::default();
+        assert!(state.group_changed(1, 10));
+        assert!(!state.group_changed(1, 10));
+        assert!(state.group_changed(1, 11));
+        assert!(!state.group_changed(1, 11));
+    }
+
+    #[test]
+    fn pipeline_change_invalidates_group_cache() {
+        let mut state = DrawState::default();
+        assert!(state.pipeline_changed(20));
+        assert!(state.group_changed(1, 10));
+        assert!(!state.group_changed(1, 10));
+
+        // A repeated pipeline does not invalidate the cache, but switching pipelines does
+        // because the new pipeline may have a different bind-group layout.
+        assert!(!state.pipeline_changed(20));
+        assert!(!state.group_changed(1, 10));
+        assert!(state.pipeline_changed(21));
+        assert!(state.group_changed(1, 10));
+        assert!(!state.group_changed(1, 10));
+    }
+
+    #[test]
+    fn each_render_pass_starts_with_empty_group_cache() {
+        let mut first_pass = DrawState::default();
+        assert!(first_pass.group_changed(1, 10));
+        assert!(!first_pass.group_changed(1, 10));
+
+        let mut next_pass = DrawState::default();
+        assert!(next_pass.group_changed(1, 10));
     }
 }

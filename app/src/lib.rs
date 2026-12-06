@@ -2206,7 +2206,7 @@ impl App {
                             // slow hazard sweep shows up in logcat; wasm has no Instant)
                             #[cfg(not(target_arch = "wasm32"))]
                             let t0 = std::time::Instant::now();
-                            match kumite_render::watchdog::scope("build-batches", || r.build_batches(&inputs, limits, cfg.hazards)) {
+                            match kumite_render::watchdog::scope("build-batches", || r.build_batches(&inputs, limits, cfg.hazards, r.toggles().ordered, &input_statics, scene.statics.len())) {
                                 Ok(bs) => {
                                     for (k, &si) in input_statics.iter().enumerate() {
                                         if bs.batched[k] {

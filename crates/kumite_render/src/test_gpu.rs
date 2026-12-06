@@ -190,7 +190,7 @@ mod gpu_tests {
             crate::batched_statics::BatchInput { texture: &tex, blend: 0, flags: 0, cells: false, bounds: mb.bounds(), vertices: &qb, indices: Some(&idx) },
         ];
         let limits = crate::static_batch::BatchLimits { cell_size: 10.0, max_vertices: 65_535, max_indices: 600_000 };
-        let bs = renderer.build_batches(&inputs, limits, true).expect("two same-material quads batch");
+        let bs = renderer.build_batches(&inputs, limits, true, false, &[], 0).expect("two same-material quads batch");
         assert_eq!(bs.stats.batches, 1, "the two quads merge into one batch");
         assert_eq!(bs.batched, vec![true, true], "both meshes are drawn by the batch");
         assert_eq!(bs.hazards.as_ref().map_or(0, |h| h.total), 0, "adjacent quads in plan order are no hazard");
@@ -252,7 +252,7 @@ mod gpu_tests {
             crate::batched_statics::BatchInput { texture: &tex, blend: 0, flags: 0, cells: true, bounds: ma.bounds(), vertices: &qa, indices: Some(&idx) },
             crate::batched_statics::BatchInput { texture: &tex, blend: 0, flags: 0, cells: true, bounds: mb.bounds(), vertices: &qb, indices: Some(&idx) },
         ];
-        let bs = renderer.build_batches(&inputs, limits, true).expect("two floor-cell quads batch");
+        let bs = renderer.build_batches(&inputs, limits, true, false, &[], 0).expect("two floor-cell quads batch");
         assert_eq!(bs.stats.batches, 1, "the two floor-cell quads merge into one batch");
         assert_eq!(bs.batched, vec![true, true], "both floor-cell meshes are drawn by the batch");
         assert_eq!(bs.batches.len(), 1, "one batch");
@@ -273,7 +273,7 @@ mod gpu_tests {
             crate::batched_statics::BatchInput { texture: &tex, blend: 0, flags: 0, cells: true, bounds: me.bounds(), vertices: &qe, indices: Some(&idx) },
             crate::batched_statics::BatchInput { texture: &tex, blend: 0, flags: 0, cells: true, bounds: mf.bounds(), vertices: &qf, indices: Some(&idx) },
         ];
-        let bs2 = renderer.build_batches(&inputs, limits, true).expect("two on-screen floor-cell quads batch");
+        let bs2 = renderer.build_batches(&inputs, limits, true, false, &[], 0).expect("two on-screen floor-cell quads batch");
         assert_eq!(bs2.stats.batches, 1, "the two on-screen floor-cell quads merge into one batch");
         assert!(bs2.batches[0].has_cells(), "the on-screen batch holds floor cells");
         me.set_batched(bs2.batched[0]);
@@ -298,7 +298,7 @@ mod gpu_tests {
             crate::batched_statics::BatchInput { texture: &tex, blend: 0, flags: 0, cells: false, bounds: mc.bounds(), vertices: &qc, indices: Some(&idx) },
             crate::batched_statics::BatchInput { texture: &tex, blend: 0, flags: 0, cells: false, bounds: md.bounds(), vertices: &qd, indices: Some(&idx) },
         ];
-        let plain = renderer.build_batches(&inputs, limits, true).expect("two plain quads batch");
+        let plain = renderer.build_batches(&inputs, limits, true, false, &[], 0).expect("two plain quads batch");
         assert_eq!(plain.stats.batches, 1, "the two plain quads merge into one batch");
         assert!(!plain.batches[0].has_cells(), "the plain batch holds no floor cells");
         mc.set_batched(plain.batched[0]);
@@ -438,6 +438,9 @@ mod gpu_tests {
                 &[crate::batched_statics::BatchInput { texture: &tex, blend: 0, flags: 0, cells: false, bounds, vertices: &quad, indices: Some(&indices) }],
                 cfg.limits(crate::static_batch::auto_cell_size(&[bounds], cfg.tiles)),
                 cfg.hazards,
+                false,
+                &[],
+                0,
             )
             .expect("the quad builds into a batch");
         let mut cam = crate::Camera::new(glam::Vec3::new(0.0, 1.0, 5.0), glam::Vec3::new(0.0, 1.0, 0.0), 0.8);
@@ -613,6 +616,14 @@ mod gpu_tests {
         let rendered = renderer.render_with(&cam, &sky_refs, &statics_refs, &strips, None, &[], None, &[], None);
         assert!(rendered.is_ok(), "a frame with the cached strips renders");
         assert_eq!(rendered.map_or(0, |s| s.draw_calls), 6, "one main draw (the blend-4 static) plus five strips");
+        let first = renderer.capture().expect("the first strip frame reads back");
+        let repeated = renderer.render_with(&cam, &sky_refs, &statics_refs, &strips, None, &[], None, &[], None);
+        assert!(repeated.is_ok(), "the repeated cached-strip frame renders");
+        assert_eq!(repeated.map_or(0, |s| s.draw_calls), 6, "the repeated frame keeps the same draw count");
+        let second = renderer.capture().expect("the repeated strip frame reads back");
+        assert_eq!((second.width, second.height), (first.width, first.height), "both strip frames have the same capture size");
+        let diff = crate::diag::diff_rgba(&first.rgba, &second.rgba, first.width, 0).expect("the strip frame captures diff");
+        assert_eq!(diff.differing, 0, "repeated cached-strip frame differs: {}", diff.summary());
         let device = renderer.device();
         let _ = device.poll(wgpu::PollType::wait_indefinitely());
         let errors = log.take();

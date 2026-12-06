@@ -746,4 +746,52 @@ mod tests {
         assert!(BatchConfig::parse("reachtile=abc").is_err());
         assert!(BatchConfig::parse("reachtile=nan").is_err());
     }
+
+    // (round 32, DeepSeek ordered-planner job: the ordered plan's shape)
+    fn ordered_src(key: u64) -> MeshSrc<'static> {
+        static VERT: [u8; 32] = [0; 32];
+        MeshSrc { key, bounds: [Vec3::ZERO, Vec3::ONE], vertices: &VERT, indices: None }
+    }
+
+    #[test]
+    fn plan_runs_merges_contiguous_same_key_into_one_run() {
+        let srcs: Vec<MeshSrc<'static>> = (0..6).map(|_| ordered_src(7)).collect();
+        let limits = BatchLimits { cell_size: 8.0, max_vertices: 1024, max_indices: 1024 };
+        let plan = plan_runs(&srcs, 8, limits, 100.0).expect("plan_runs");
+        assert_eq!(plan.batches.len(), 1);
+        assert_eq!(plan.batches[0].members, vec![0, 1, 2, 3, 4, 5]);
+        assert_eq!(draw_order(&plan), vec![DrawItem::Batch(0)]);
+    }
+
+    #[test]
+    fn plan_runs_splits_at_key_boundaries_in_index_order() {
+        let srcs: Vec<MeshSrc<'static>> = (0..4).map(|i| ordered_src((i % 2) as u64)).collect();
+        let limits = BatchLimits { cell_size: 8.0, max_vertices: 1024, max_indices: 1024 };
+        let plan = plan_runs(&srcs, 8, limits, 100.0).expect("plan_runs");
+        assert_eq!(plan.batches.len(), 4);
+        assert_eq!(draw_order(&plan), vec![DrawItem::Batch(0), DrawItem::Batch(1), DrawItem::Batch(2), DrawItem::Batch(3)]);
+    }
+
+    #[test]
+    fn plan_runs_loose_mesh_breaks_a_run() {
+        let mut srcs: Vec<MeshSrc<'static>> = (0..4).map(|_| ordered_src(3)).collect();
+        srcs[2].bounds = [Vec3::NAN, Vec3::NAN];
+        let limits = BatchLimits { cell_size: 8.0, max_vertices: 1024, max_indices: 1024 };
+        let plan = plan_runs(&srcs, 8, limits, 100.0).expect("plan_runs");
+        assert_eq!(plan.batches.len(), 2);
+        assert_eq!(plan.loose, vec![2]);
+        assert_eq!(draw_order(&plan), vec![DrawItem::Batch(0), DrawItem::Loose(2), DrawItem::Batch(1)]);
+    }
+
+    #[test]
+    fn plan_runs_respects_max_extent() {
+        let mut srcs: Vec<MeshSrc<'static>> = (0..3).map(|_| ordered_src(1)).collect();
+        for (i, src) in srcs.iter_mut().enumerate() {
+            let x = i as f32 * 100.0;
+            src.bounds = [Vec3::new(x, 0.0, 0.0), Vec3::new(x + 0.1, 0.1, 0.1)];
+        }
+        let limits = BatchLimits { cell_size: 8.0, max_vertices: 1024, max_indices: 1024 };
+        let plan = plan_runs(&srcs, 8, limits, 100.0).expect("plan_runs");
+        assert!(plan.batches.len() >= 2, "max_extent must split the run");
+    }
 }
