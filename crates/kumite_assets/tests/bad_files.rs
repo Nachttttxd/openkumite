@@ -437,6 +437,76 @@ fn stage_streaming_preserves_short_attribute_and_index_errors() {
     assert!(error.to_string().contains("an index past the vertices"), "{error:#}");
 }
 
+fn append_scalar_accessor(json: &mut serde_json::Value, bin: &mut Vec<u8>, component_type: u32, bytes: &[u8], count: usize) -> usize {
+    let view = json["bufferViews"].as_array().unwrap().len();
+    let accessor = json["accessors"].as_array().unwrap().len();
+    json["bufferViews"].as_array_mut().unwrap().push(serde_json::json!({"buffer": 0, "byteOffset": bin.len(), "byteLength": bytes.len()}));
+    bin.extend_from_slice(bytes);
+    bin.resize(bin.len().next_multiple_of(4), 0);
+    json["accessors"].as_array_mut().unwrap().push(serde_json::json!({"bufferView": view, "componentType": component_type, "count": count, "type": "SCALAR"}));
+    json["buffers"][0]["byteLength"] = bin.len().into();
+    accessor
+}
+
+fn collected_animation_extras(bytes: &[u8]) -> (Vec<[u16; 57]>, Vec<[i16; 49]>) {
+    let (doc, buffers, _) = gltf::import_slice(bytes).unwrap();
+    let get = |b: gltf::Buffer| Some(&buffers.get(b.index())?.0[..]);
+    let animation = doc.animations().next().unwrap();
+    let extras = animation.extras().as_ref().and_then(|x| serde_json::from_str::<serde_json::Value>(x.get()).ok()).unwrap_or_default();
+    let angles = extras["angles"]
+        .as_u64()
+        .and_then(|i| doc.accessors().nth(i as usize))
+        .filter(|a| a.data_type() == gltf::accessor::DataType::U16 && a.dimensions() == gltf::accessor::Dimensions::Scalar)
+        .map(|a| {
+            let v: Vec<u16> = gltf::accessor::Iter::<u16>::new(a, get).map(Iterator::collect).unwrap_or_default();
+            v.as_chunks::<57>().0.to_vec()
+        })
+        .unwrap_or_default();
+    let channels = extras["channels"]
+        .as_u64()
+        .and_then(|i| doc.accessors().nth(i as usize))
+        .filter(|a| a.data_type() == gltf::accessor::DataType::I16 && a.dimensions() == gltf::accessor::Dimensions::Scalar)
+        .map(|a| {
+            let v: Vec<i16> = gltf::accessor::Iter::<i16>::new(a, get).map(Iterator::collect).unwrap_or_default();
+            v.as_chunks::<49>().0.to_vec()
+        })
+        .unwrap_or_default();
+    (angles, channels)
+}
+
+#[test]
+fn animation_extras_streaming_matches_the_old_flat_collector() {
+    let (plain, plain_bin) = model();
+    let mut wrong_type = plain.clone();
+    wrong_type["animations"][0]["extras"] = serde_json::json!({"angles": 0, "channels": 1});
+    let mut missing_accessor = plain.clone();
+    missing_accessor["animations"][0]["extras"] = serde_json::json!({"angles": 9999, "channels": 9999});
+
+    let (mut populated, mut populated_bin) = model();
+    let angle_values: Vec<u16> = (0..(57 * 2 + 13)).map(|i| ((i * 257 + 3) % 65536) as u16).collect();
+    let channel_values: Vec<i16> = (0..(49 * 3 + 8)).map(|i| i as i16 * 31 - 1200).collect();
+    let angle_bytes: Vec<u8> = angle_values.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let channel_bytes: Vec<u8> = channel_values.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let angle_accessor = append_scalar_accessor(&mut populated, &mut populated_bin, 5123, &angle_bytes, angle_values.len());
+    let channel_accessor = append_scalar_accessor(&mut populated, &mut populated_bin, 5122, &channel_bytes, channel_values.len());
+    populated["animations"][0]["extras"] = serde_json::json!({"angles": angle_accessor, "channels": channel_accessor});
+
+    let cases = [glb(&plain, &plain_bin), glb(&wrong_type, &plain_bin), glb(&missing_accessor, &plain_bin), glb(&populated, &populated_bin)];
+    for bytes in cases {
+        let (expected_angles, expected_channels) = collected_animation_extras(&bytes);
+        let actual = kumite_assets::Character::from_glb(&bytes).unwrap();
+        let clip = actual.clips.first().unwrap();
+        assert_eq!(clip.angles, expected_angles);
+        assert_eq!(clip.channels, expected_channels);
+
+        let mut recipient = kumite_assets::Character::from_glb(&glb(&plain, &plain_bin)).unwrap();
+        recipient.add_motions(&bytes).unwrap();
+        let motion_clip = recipient.clips.last().unwrap();
+        assert_eq!(motion_clip.angles, expected_angles);
+        assert_eq!(motion_clip.channels, expected_channels);
+    }
+}
+
 /// Every converted model passes the checks (they refuse what the converter never writes, nothing it does).
 #[test]
 fn every_converted_glb_loads() {

@@ -243,6 +243,18 @@ pub struct Character {
     pub slots: Vec<[i32; 3]>,
 }
 
+fn exact_array_chunks<T: Copy + Default, const N: usize>(mut values: impl ExactSizeIterator<Item = T>) -> Vec<[T; N]> {
+    let mut chunks = Vec::with_capacity(values.len() / N);
+    loop {
+        let mut chunk = [T::default(); N];
+        for value in &mut chunk {
+            let Some(next) = values.next() else { return chunks };
+            *value = next;
+        }
+        chunks.push(chunk);
+    }
+}
+
 impl Character {
     pub fn load(path: &Path) -> Result<Self> {
         let bytes = kumite_fs::read(path).with_context(|| format!("loading {}", path.display()))?;
@@ -341,16 +353,14 @@ impl Character {
                 .and_then(|i| doc.accessors().nth(i as usize))
                 .filter(|a| a.data_type() == gltf::accessor::DataType::U16 && a.dimensions() == gltf::accessor::Dimensions::Scalar)
             {
-                let v: Vec<u16> = gltf::accessor::Iter::<u16>::new(acc, get).map(Iterator::collect).unwrap_or_default();
-                clip.angles = v.as_chunks::<57>().0.to_vec();
+                clip.angles = gltf::accessor::Iter::<u16>::new(acc, get).map(exact_array_chunks::<u16, 57>).unwrap_or_default();
             }
             if let Some(acc) = extras["channels"]
                 .as_u64()
                 .and_then(|i| doc.accessors().nth(i as usize))
                 .filter(|a| a.data_type() == gltf::accessor::DataType::I16 && a.dimensions() == gltf::accessor::Dimensions::Scalar)
             {
-                let v: Vec<i16> = gltf::accessor::Iter::<i16>::new(acc, get).map(Iterator::collect).unwrap_or_default();
-                clip.channels = v.as_chunks::<49>().0.to_vec();
+                clip.channels = gltf::accessor::Iter::<i16>::new(acc, get).map(exact_array_chunks::<i16, 49>).unwrap_or_default();
             }
             for ch in a.channels() {
                 let r = ch.reader(get);
