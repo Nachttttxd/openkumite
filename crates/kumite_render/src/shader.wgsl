@@ -249,6 +249,8 @@ fn fs_floor_shadow(i: VsOut) -> @location(0) vec4<f32> {
 // The darkening at `uv` of a point `h` over the floor's plane: each fighter's where it rises above the point along
 // the light (a picture step, 2 cm, over it), its four texels about `uv` blended as a linear filter blends them.
 fn shadow_at(uv: vec2<f32>, h: f32) -> f32 {
+    // Ledger 86 (Manus round 78): coverage is exactly zero outside the picture, so skip the loads.
+    if (any(uv < vec2(0.0)) || any(uv > vec2(1.0))) { return 1.0; }
     let size = vec2<f32>(textureDimensions(tex));
     let t = clamp(uv, vec2(0.0), vec2(1.0)) * size - 0.5;
     let w = t - floor(t);

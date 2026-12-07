@@ -517,6 +517,11 @@ pub struct SkinnedModel {
     texture: Arc<Texture>,
     /// The shadow mesh (vertices, indices, count), on the same bones.
     shadow: Option<(wgpu::Buffer, wgpu::Buffer, u32)>,
+    /// Stable identity plus a change counter for everything the shadow-picture vertex shader reads from this model.
+    shadow_identity: u64,
+    shadow_revision: AtomicU64,
+    /// `set_fill` writes this otherwise separately from the pose matrices.
+    last_fill: std::sync::Mutex<Option<[u8; 64]>>,
     /// Smooth motion: the step of its last skinning matrices, the step's before and its own.
     motion: std::sync::Mutex<(u64, Vec<Mat4>, Vec<Mat4>)>,
     /// Round 31: the exact bone bytes last sent (or queued) for this model,
@@ -527,6 +532,16 @@ pub struct SkinnedModel {
     /// Drawn with the stage, before the overlay's under part (Tekken Tag's arenas' people farther than the HUD's
     /// depth, 1 m behind the farther fighter, 0x3C0098: the HUD covers them).
     early: std::sync::atomic::AtomicBool,
+}
+
+static NEXT_SHADOW_MODEL_ID: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ShadowPictureKey {
+    /// Exact bits of g.shadow.xy/z and g.shadow_map.xyz; alpha is not read by the picture pass.
+    globals: [u32; 6],
+    /// Ordered shadow-channel inputs: model identity and shadow-affecting mutation revision.
+    models: Vec<(u64, u64)>,
 }
 
 impl SkinnedModel {
@@ -1391,6 +1406,8 @@ pub struct Renderer {
     shadow_map: wgpu::Texture,
     shadow_map_group: wgpu::BindGroup,
     shadow_map_pipelines: Vec<wgpu::RenderPipeline>,
+    /// Key of the contents currently submitted to `shadow_map`; `None` means the texture must be cleared/redrawn.
+    shadow_picture_key: Option<ShadowPictureKey>,
     /// This frame's blob shadows ([`Renderer::set_blob_shadows`]).
     blobs: Vec<StaticVertex>,
     /// Scratch for [`Renderer::sort_mesh`] (round 26, [`sort_order::SortScratch`]: reused
@@ -2137,6 +2154,7 @@ impl Renderer {
             shadow_map,
             shadow_map_group,
             shadow_map_pipelines,
+            shadow_picture_key: None,
             blobs: Vec::new(),
             sort_scratch: Default::default(),
             sort_indices: Vec::new(),
@@ -2192,6 +2210,7 @@ impl Renderer {
         if s.soft_shadows != self.settings.soft_shadows {
             let side = shadow_side(self.device_type, s.soft_shadows);
             (self.shadow_map, self.shadow_map_group) = shadow_picture(&self.device, &self.texture_layout, &self.sampler_smooth, side);
+            self.shadow_picture_key = None;
         }
         if s.vsync != self.settings.vsync {
             self.config.present_mode = if s.vsync { wgpu::PresentMode::AutoVsync } else { wgpu::PresentMode::AutoNoVsync };
@@ -2643,6 +2662,9 @@ impl Renderer {
             bones_group,
             texture,
             shadow: None,
+            shadow_identity: NEXT_SHADOW_MODEL_ID.fetch_add(1, Relaxed),
+            shadow_revision: AtomicU64::new(0),
+            last_fill: std::sync::Mutex::new(None),
             motion: Default::default(),
             last_bones: Default::default(),
             early: Default::default(),
@@ -2654,6 +2676,7 @@ impl Renderer {
         let v = self.buffer(bytemuck::cast_slice(vertices), wgpu::BufferUsages::VERTEX);
         let i = self.buffer(bytemuck::cast_slice(indices), wgpu::BufferUsages::INDEX);
         model.shadow = (!indices.is_empty()).then_some((v, i, indices.len() as u32));
+        model.shadow_revision.fetch_add(1, Relaxed);
     }
 
     /// The next frame's blob shadows (Force, 0x800793B8): triangles on the floor (metres), each vertex's
@@ -2665,7 +2688,21 @@ impl Renderer {
     /// A Tekken Tag model's own light 2 (towards it, its colour, 128 = 1), or the camera's: kept in its last bone.
     pub fn set_fill(&self, model: &SkinnedModel, fill: Option<(Vec3, Vec3)>) {
         let m = fill.map_or(Mat4::ZERO, |(toward, colour)| Mat4::from_cols(toward.extend(0.0), colour.extend(1.0), glam::Vec4::ZERO, glam::Vec4::ZERO));
-        self.queue.write_buffer(&model.bones, ((MAX_BONES - 1) * 64) as u64, bytemuck::bytes_of(&m));
+        let bytes: [u8; 64] = bytemuck::cast(m);
+        let changed = match model.last_fill.lock() {
+            Ok(mut last) => {
+                let changed = last.as_ref() != Some(&bytes);
+                if changed {
+                    *last = Some(bytes);
+                }
+                changed
+            }
+            Err(_) => true,
+        };
+        if changed {
+            model.shadow_revision.fetch_add(1, Relaxed);
+        }
+        self.queue.write_buffer(&model.bones, ((MAX_BONES - 1) * 64) as u64, &bytes);
     }
 
     /// Skinning matrices (joint world × inverse bind, including the fighter's placement), index = joint (the last
@@ -2734,6 +2771,7 @@ impl Renderer {
             }
             Err(_) => {
                 // Poisoned: never trust the remembered bytes.
+                model.shadow_revision.fetch_add(1, Relaxed);
                 self.queue.write_buffer(&model.bones, 0, bytes);
                 self.count(|c| {
                     c.bone_direct.fetch_add(1, Relaxed);
@@ -2741,6 +2779,7 @@ impl Renderer {
                 return BoneWrite::Direct { bytes: len };
             }
         };
+        model.shadow_revision.fetch_add(1, Relaxed);
         if !fresh_or_resized && self.queue_bones(&model.bones, bytes, background) {
             self.count(|c| {
                 c.bone_queued.fetch_add(1, Relaxed);
@@ -3566,6 +3605,13 @@ impl Renderer {
             floor_grid: cam.floor_shades.map_or([0.0; 4], |f| [f.centre[0], f.centre[1], f.tile, (self.config.height as f32 * self.settings.scale).round().max(1.0) / 480.0]),
             floor_shades: std::array::from_fn(|i| std::array::from_fn(|k| cam.floor_shades.and_then(|f| f.shades.get(4 * i + k).copied()).map_or(0.0, f32::from))),
         };
+        // The shadow-picture shaders read only these six global floats and the ordered first four
+        // shadow-bearing models' immutable shadow geometry/current bone-buffer contents. Stage
+        // geometry and floor transforms are consumers of this texture, not producers of its pixels.
+        let shadow_key = map_shadow.map(|_| ShadowPictureKey {
+            globals: [g.shadow[0], g.shadow[1], g.shadow[2], g.shadow_map[0], g.shadow_map[1], g.shadow_map[2]].map(f32::to_bits),
+            models: models.iter().filter(|m| m.shadow.is_some()).take(self.shadow_map_pipelines.len()).map(|m| (m.shadow_identity, m.shadow_revision.load(Relaxed))).collect(),
+        });
         // (round 27: the frame's cell cull, shared by the per-static probe and the batch
         // cull — one formula, so a batch is only culled when every member would be. The
         // window is built from the same vectors the Globals above are built from. The grass
@@ -4224,7 +4270,13 @@ impl Renderer {
             }
         }
         diag::mark(&mut self.profiler, "shadow_picture");
-        if !tog.shadow_picture && map_shadow.is_some() {
+        if tog.shadow_picture {
+            // A skipped diagnostic pass does not establish that this frame's inputs match the
+            // texture, even if the old key happened to match before the bypass.
+            self.shadow_picture_key = None;
+        }
+        let redraw_shadow_picture = !tog.shadow_picture && shadow_key.as_ref().is_some_and(|key| self.shadow_picture_key.as_ref() != Some(key));
+        if redraw_shadow_picture {
             let view = self.shadow_map.create_view(&Default::default());
             let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("shadow picture"),
@@ -4288,7 +4340,7 @@ impl Renderer {
             }
             // Tekken Tag's: the floor darkened under the shadow picture, after the fighters: its depth, a hair nearer
             // than the floor's, would hide their feet where they meet it
-            if !tog.floor_shadow && map_shadow.is_some() {
+            if !tog.floor_shadow && !tog.shadow_picture && map_shadow.is_some() {
                 pass.set_pipeline(&pipes.floor_shadow_pipeline);
                 // (round 20: the cull's per-frame part, worked out once — the old call
                 // recomputed the light basis and allocated a Vec per mesh)
@@ -4668,6 +4720,9 @@ impl Renderer {
         let profiling = self.profiler.is_some();
         let t_submit = profiling.then(std::time::Instant::now);
         self.queue.submit([enc.finish()]);
+        if redraw_shadow_picture {
+            self.shadow_picture_key = shadow_key;
+        }
         let t_book = profiling.then(std::time::Instant::now);
         self.sky_unsubmitted = false;
         self.anim_submitted();

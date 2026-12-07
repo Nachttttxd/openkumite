@@ -882,4 +882,63 @@ mod gpu_tests {
         assert!(errors.is_empty(), "validation errors on the headless device: {errors:?}");
         drop(renderer);
     }
+
+    /// The shadow-picture target is cleared/drawn once for identical producer inputs, then
+    /// redrawn for every tracked input or target change. (Skips with no adapter.)
+    #[test]
+    fn shadow_picture_skips_only_when_its_complete_key_is_unchanged() {
+        let Some((mut renderer, log)) = pollster::block_on(capture_validation()) else {
+            eprintln!("no adapter: skipping the shadow-picture cache test");
+            return;
+        };
+        let tex = renderer.texture(1, 1, &[255; 4]);
+        let verts = [
+            crate::SkinVertex { pos: [-1.0, 0.0, 0.0], uv: [0.0, 0.0], joints: [0; 4], weights: [1.0, 0.0, 0.0, 0.0], normal: [0.0, 0.0, 1.0], look: [0.0; 4] },
+            crate::SkinVertex { pos: [1.0, 0.0, 0.0], uv: [1.0, 0.0], joints: [0; 4], weights: [1.0, 0.0, 0.0, 0.0], normal: [0.0, 0.0, 1.0], look: [0.0; 4] },
+            crate::SkinVertex { pos: [0.0, 2.0, 0.0], uv: [0.5, 1.0], joints: [0; 4], weights: [1.0, 0.0, 0.0, 0.0], normal: [0.0, 0.0, 1.0], look: [0.0; 4] },
+        ];
+        let indices = [0u32, 1, 2];
+        let mut model = renderer.skinned(&verts, &indices, indices.len(), [indices.len(), indices.len()], tex);
+        renderer.set_shadow(&mut model, &verts, &indices);
+        renderer.update_bones(&model, &[glam::Mat4::IDENTITY]);
+        let models = [&model];
+        let mut cam = crate::Camera::new(glam::Vec3::new(0.0, 1.0, 5.0), glam::Vec3::new(0.0, 1.0, 0.0), 0.8);
+        cam.shadow = Some(crate::Shadow { toward: glam::Vec3::Y, floor: 0.0, colour: glam::Vec3::ZERO, alpha: Some(0.5), around: None });
+
+        let first = renderer.render_with(&cam, &[], &[], &[], None, &models, None, &[], None).expect("first shadow frame");
+        let cached = renderer.shadow_picture_key.clone().expect("first submitted picture establishes the key");
+        let repeated = renderer.render_with(&cam, &[], &[], &[], None, &models, None, &[], None).expect("repeated shadow frame");
+        assert_eq!(renderer.shadow_picture_key.as_ref(), Some(&cached));
+        assert_eq!(first.draw_calls, repeated.draw_calls + 1, "the repeated frame omits exactly the picture's shadow draw");
+
+        renderer.set_shadow(&mut model, &verts, &indices);
+        let models = [&model];
+        let geometry = renderer.render_with(&cam, &[], &[], &[], None, &models, None, &[], None).expect("shadow geometry replacement redraws");
+        assert_eq!(geometry.draw_calls, first.draw_calls);
+        renderer.set_fill(&model, Some((glam::Vec3::X, glam::Vec3::ONE)));
+        let fill = renderer.render_with(&cam, &[], &[], &[], None, &models, None, &[], None).expect("fill-bone write redraws");
+        assert_eq!(fill.draw_calls, first.draw_calls);
+
+        renderer.update_bones(&model, &[glam::Mat4::from_translation(glam::Vec3::X)]);
+        let moved = renderer.render_with(&cam, &[], &[], &[], None, &models, None, &[], None).expect("pose change redraws");
+        assert_eq!(moved.draw_calls, first.draw_calls);
+        cam.shadow = Some(crate::Shadow { floor: 0.25, ..cam.shadow.unwrap() });
+        let changed_shadow = renderer.render_with(&cam, &[], &[], &[], None, &models, None, &[], None).expect("shadow global change redraws");
+        assert_eq!(changed_shadow.draw_calls, first.draw_calls);
+
+        renderer.set_settings(crate::RenderSettings { soft_shadows: true, ..Default::default() });
+        assert!(renderer.shadow_picture_key.is_none(), "recreated target is invalid until redrawn");
+        let resized = renderer.render_with(&cam, &[], &[], &[], None, &models, None, &[], None).expect("recreated target redraws");
+        assert_eq!(resized.draw_calls, first.draw_calls);
+        renderer.set_toggles(crate::diag::PassToggles { shadow_picture: true, ..Default::default() });
+        let _ = renderer.render_with(&cam, &[], &[], &[], None, &models, None, &[], None).expect("diagnostic bypass frame");
+        assert!(renderer.shadow_picture_key.is_none(), "a diagnostic bypass cannot retain cache validity");
+        renderer.set_toggles(Default::default());
+        let after_bypass = renderer.render_with(&cam, &[], &[], &[], None, &models, None, &[], None).expect("bypass exit redraws");
+        assert_eq!(after_bypass.draw_calls, first.draw_calls);
+
+        let _ = renderer.device().poll(wgpu::PollType::wait_indefinitely());
+        let errors = log.take();
+        assert!(errors.is_empty(), "validation errors on the headless device: {errors:?}");
+    }
 }
