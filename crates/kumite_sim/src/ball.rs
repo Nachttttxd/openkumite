@@ -379,23 +379,39 @@ impl Fight {
         // now; keep the last pose for the ball too if Tekken Tag's fast strikes pass through it
         // (a move that starts an effect object, Gon's fire and gas, strikes with the object's: 0x80047D98 reads
         // 0x8006E51C's segments when the descriptor's byte 0 is 0x18 or more)
-        b.strikes = self
-            .ball_actors()
-            .iter()
-            .copied()
-            .filter_map(|i| {
-                let f = self.actor(i)?;
-                let mut s = Vec::new();
-                f.attack_segments_into(gd, &mut s);
-                if let Some(v) = bodies.get(i) {
-                    f.pair_segments_into(gd, &v.bones, &mut s);
-                }
-                self.objects.strikes_into(i, &mut s);
-                Some((i, s))
-            })
-            .collect();
-        let roots = self.ball_actors().iter().copied().filter_map(|i| Some((i, self.actor(i)?.root()))).collect();
-        b.past = [roots, std::mem::take(&mut b.past[0])];
+        // round 48 (DeepSeek job, cut off mid-reply; design adopted): recycle the inner strike
+        // buffers and both past buffers instead of fresh Vecs every step; same contents/order/skips
+        let mut recycled: [Vec<(Vec3, Vec3)>; 4] = std::array::from_fn(|_| Vec::new());
+        let mut recycled_n = 0usize;
+        for (_, v) in b.strikes.drain(..) {
+            if recycled_n < recycled.len() {
+                recycled[recycled_n] = v;
+                recycled_n += 1;
+            }
+        }
+        for &i in self.ball_actors() {
+            let Some(f) = self.actor(i) else { continue };
+            let mut s = if recycled_n > 0 {
+                recycled_n -= 1;
+                std::mem::take(&mut recycled[recycled_n])
+            } else {
+                Vec::new()
+            };
+            s.clear();
+            f.attack_segments_into(gd, &mut s);
+            if let Some(v) = bodies.get(i) {
+                f.pair_segments_into(gd, &v.bones, &mut s);
+            }
+            self.objects.strikes_into(i, &mut s);
+            b.strikes.push((i, s));
+        }
+        b.past.swap(0, 1);
+        b.past[0].clear();
+        for &i in self.ball_actors() {
+            if let Some(f) = self.actor(i) {
+                b.past[0].push((i, f.root()));
+            }
+        }
         self.ball = Some(b);
         self.ball_rules = rules;
     }
@@ -579,9 +595,18 @@ impl Fight {
         let centre = to_sim(b.pos);
         let sphere = Sphere { centre, radius: RADIUS, zone: 0 };
         // who hit it with last step's strikes, the players' side first (with two: P1 before P2)
-        let hitters: Vec<(usize, Vec3)> = b.strikes.iter().filter_map(|(i, s)| s.iter().find(|(p, q)| segment_hits(*p, *q, &sphere)).map(|(p, q)| (*i, *q - *p))).collect();
-        let Some(&(h, d)) = hitters.first() else { return false };
-        let both = hitters.iter().any(|&(i, _)| side_of(i) != side_of(h));
+        // round 48 (ChatGPT job): single-pass first-hitter + both, no hitters Vec; full scan kept
+        let mut first: Option<(usize, Vec3)> = None;
+        let mut both = false;
+        for (i, s) in &b.strikes {
+            if let Some(&(p, q)) = s.iter().find(|(p, q)| segment_hits(*p, *q, &sphere)) {
+                match first {
+                    Some((h, _)) => both |= side_of(*i) != side_of(h),
+                    None => first = Some((*i, q - p)),
+                }
+            }
+        }
+        let Some((h, d)) = first else { return false };
         let o = self.ball_target(h);
         let Some(f) = self.actor(h) else { return false };
         if f.connected {

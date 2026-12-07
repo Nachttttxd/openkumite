@@ -19,7 +19,7 @@
 //! already in the ledger. `kumite_batch_ab.txt` always forces a run regardless.
 
 /// Bump when a round changes batching and the A/B must re-verify every stage once.
-pub const LEDGER_VERSION: u32 = 47; // round 47: GLB attribute streaming, no collector Vecs — stages re-verify once
+pub const LEDGER_VERSION: u32 = 48; // round 48: hitters scan + strikes/past buffer reuse — stages re-verify once
 
 /// What the gate decided for one stage load.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
