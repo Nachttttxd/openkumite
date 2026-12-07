@@ -918,31 +918,26 @@ impl Stage {
             let mut out = Vec::new();
             for prim in m.primitives() {
                 let r = prim.reader(get);
-                let pos: Vec<[f32; 3]> = r.read_positions().context("positions")?.collect();
-                let uv: Vec<[f32; 2]> = r.read_tex_coords(0).context("uv")?.into_f32().collect();
-                let col: Vec<[f32; 4]> = match r.read_colors(0) {
-                    Some(c) => c.into_rgba_f32().collect(),
-                    None => vec![[1.0; 4]; pos.len()],
-                };
-                if uv.len() < pos.len() || col.len() < pos.len() {
+                let pos = r.read_positions().context("positions")?;
+                let mut uv = r.read_tex_coords(0).context("uv")?.into_f32();
+                let mut col = r.read_colors(0).map(|c| c.into_rgba_f32());
+                let pos_len = pos.len();
+                if uv.len() < pos_len || col.as_ref().is_some_and(|c| c.len() < pos_len) {
                     bail!("a primitive's attributes disagree");
                 }
                 let texture = prim.material().pbr_metallic_roughness().base_color_texture().map_or(0, |t| t.texture().source().index());
                 // a floor's cells (TEXCOORD_1 the centre's x, z, TEXCOORD_2 the level and the count)
-                let cells: Vec<[f32; 4]> = match (r.read_tex_coords(1), r.read_tex_coords(2)) {
-                    (Some(c), Some(l)) => c
-                        .into_f32()
-                        .zip(l.into_f32())
-                        .map(|([x, z], [l, n])| {
-                            let c = xf.transform_point3(Vec3::new(x, 0.0, z));
-                            [c.x, c.z, l, n]
-                        })
-                        .collect(),
-                    _ => vec![[0.0; 4]; pos.len()],
+                let mut cells = match (r.read_tex_coords(1), r.read_tex_coords(2)) {
+                    (Some(c), Some(l)) => {
+                        let c = c.into_f32();
+                        let l = l.into_f32();
+                        if c.len().min(l.len()) < pos_len {
+                            bail!("a primitive's attributes disagree");
+                        }
+                        Some((c, l))
+                    }
+                    _ => None,
                 };
-                if cells.len() < pos.len() {
-                    bail!("a primitive's attributes disagree");
-                }
                 // Tekken Tag's arena: the normals of a material whose texture coordinates are made from them (extras `env`)
                 let extras = prim.material().extras().as_ref().and_then(|x| serde_json::from_str::<serde_json::Value>(x.get()).ok()).unwrap_or_default();
                 let env = extras["env"].as_f64().unwrap_or(0.0) as f32;
@@ -951,23 +946,62 @@ impl Stage {
                 // (a shade whose picture's alpha is the GS's, 128 = 1 (extras `gs_alpha`): the blend's As up to ~2,
                 // arena 4's sky glow)
                 let gs_alpha = if extras["gs_alpha"].as_f64().is_some_and(|f| f > 0.0) { 255.0 / 128.0 } else { 1.0 };
-                let normals: Vec<[f32; 4]> = match r.read_normals().filter(|_| env > 0.0) {
-                    Some(n) => n.map(|n| [n[0], n[1], n[2], w]).collect(),
-                    None => vec![[0.0, 0.0, 0.0, w]; pos.len()],
-                };
-                if normals.len() < pos.len() {
+                let mut normals = r.read_normals().filter(|_| env > 0.0);
+                if normals.as_ref().is_some_and(|n| n.len() < pos_len) {
                     bail!("a primitive's attributes disagree");
                 }
-                let vertices = pos
-                    .iter()
-                    .zip(&uv)
-                    .zip(&col)
-                    .zip(&cells)
-                    .zip(&normals)
-                    .map(|((((&p, &uv), &[r, g, b, a]), &cell), &normal)| Vertex { pos: xf.transform_point3(Vec3::from(p)).to_array(), uv, color: [r, g, b, a * gs_alpha], cell, normal })
-                    .collect();
+                let mut vertices = Vec::with_capacity(pos_len);
+                let mut color_alpha_below_one = false;
+                let (mut cells_all_zero, mut cells_any_positive) = (true, false);
+                for p in pos {
+                    let Some(uv) = uv.next() else {
+                        bail!("a primitive's attributes disagree");
+                    };
+                    let color = match col.as_mut() {
+                        Some(c) => match c.next() {
+                            Some(c) => c,
+                            None => bail!("a primitive's attributes disagree"),
+                        },
+                        None => [1.0; 4],
+                    };
+                    let cell = match cells.as_mut() {
+                        Some((x, level_count)) => {
+                            let Some([x, z]) = x.next() else {
+                                bail!("a primitive's attributes disagree");
+                            };
+                            let Some([level, count]) = level_count.next() else {
+                                bail!("a primitive's attributes disagree");
+                            };
+                            let center = xf.transform_point3(Vec3::new(x, 0.0, z));
+                            [center.x, center.z, level, count]
+                        }
+                        None => [0.0; 4],
+                    };
+                    let normal = match normals.as_mut() {
+                        Some(n) => match n.next() {
+                            Some([x, y, z]) => [x, y, z, w],
+                            None => bail!("a primitive's attributes disagree"),
+                        },
+                        None => [0.0, 0.0, 0.0, w],
+                    };
+                    let [red, green, blue, alpha] = color;
+                    color_alpha_below_one |= alpha < 1.0;
+                    cells_all_zero &= cell[3] == 0.0;
+                    cells_any_positive |= cell[3] > 0.0;
+                    vertices.push(Vertex { pos: xf.transform_point3(Vec3::from(p)).to_array(), uv, color: [red, green, blue, alpha * gs_alpha], cell, normal });
+                }
+                if let Some(colors) = col.as_mut() {
+                    color_alpha_below_one |= colors.any(|c| c[3] < 1.0);
+                }
+                if let Some((x, level_count)) = cells.as_mut() {
+                    while x.next().is_some() {
+                        let Some([_, count]) = level_count.next() else { break };
+                        cells_all_zero &= count == 0.0;
+                        cells_any_positive |= count > 0.0;
+                    }
+                }
                 let indices: Vec<u32> = r.read_indices().context("indices")?.into_u32().collect();
-                if indices.iter().any(|&i| i as usize >= pos.len()) {
+                if indices.iter().any(|&i| i as usize >= pos_len) {
                     bail!("an index past the vertices");
                 }
                 let motion = match prim.extras() {
@@ -995,14 +1029,14 @@ impl Stage {
                     Some("previous_frame") => 5,
                     // Tekken Tag's ordinary blend (ALPHA 0x44, unnamed) faded by its vertices' alpha: the hall's
                     // floor's dark edge, a mist
-                    None if prim.material().alpha_mode() == gltf::material::AlphaMode::Blend && col.iter().any(|c| c[3] < 1.0) => 3,
+                    None if prim.material().alpha_mode() == gltf::material::AlphaMode::Blend && color_alpha_below_one => 3,
                     // ... or by its picture's own: scenery mostly see-through (King's waterfall, Eddy's clouds) is
                     // blended, as the GS blends every 0x44 strip; a cut-out at half would leave its shape solid
                     // shortcut: the rest of the scenery is cut at half; upgrade: as the floor's cells below
-                    None if prim.material().alpha_mode() == gltf::material::AlphaMode::Blend && see_through.get(texture) == Some(&true) && cells.iter().all(|c| c[3] == 0.0) => 3,
+                    None if prim.material().alpha_mode() == gltf::material::AlphaMode::Blend && see_through.get(texture) == Some(&true) && cells_all_zero => 3,
                     // ... a floor cell's (Eddy's grass): its texels of full alpha drawn with their depth, the others
                     // blended over them (TEST 0x5180B: AFAIL FB_ONLY)
-                    None if prim.material().alpha_mode() == gltf::material::AlphaMode::Blend && cells.iter().any(|c| c[3] > 0.0) => 4,
+                    None if prim.material().alpha_mode() == gltf::material::AlphaMode::Blend && cells_any_positive => 4,
                     _ => 0,
                 };
                 out.push(Mesh { texture, vertices, indices, motion, blend });

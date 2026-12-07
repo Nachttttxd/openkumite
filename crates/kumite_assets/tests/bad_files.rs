@@ -244,6 +244,199 @@ fn character_streaming_preserves_attribute_and_index_rejections() {
     assert!(error.to_string().contains("an index past the vertices"), "{error:#}");
 }
 
+fn stage_base_model() -> (serde_json::Value, Vec<u8>) {
+    let (mut json, bin) = model();
+    json["nodes"][0]["translation"] = serde_json::json!([10.0, 0.0, 20.0]);
+    (json, bin)
+}
+
+fn set_stage_image_translucent(json: &mut serde_json::Value, bin: &mut Vec<u8>) {
+    // The base fixture's ninth buffer view is a 1×1 transparent PNG; replace it with a 1×1 PNG whose alpha is 128.
+    const PNG: &[u8] = &[
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1f, 0x15, 0xc4,
+        0x89, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0xf8, 0xcf, 0xc0, 0xd0, 0x00, 0x00, 0x04, 0x81, 0x01, 0x80, 0x2c, 0x55, 0xce, 0xb0, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45,
+        0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+    ];
+    let view = &json["bufferViews"][8];
+    let start = view["byteOffset"].as_u64().unwrap() as usize;
+    let old_len = view["byteLength"].as_u64().unwrap() as usize;
+    bin.splice(start..start + old_len, PNG.iter().copied());
+    bin.truncate(start + PNG.len());
+    bin.resize(bin.len().next_multiple_of(4), 0);
+    json["bufferViews"][8]["byteLength"] = PNG.len().into();
+    json["buffers"][0]["byteLength"] = bin.len().into();
+}
+
+fn stage_with_all_attributes(color_tail_alpha: f32, cell_tail_count: f32, translucent_texture: bool) -> Vec<u8> {
+    let (mut json, mut bin) = stage_base_model();
+    if translucent_texture {
+        set_stage_image_translucent(&mut json, &mut bin);
+    }
+    append_f32_attribute(&mut json, &mut bin, "COLOR_0", "VEC4", &[0.1, 0.2, 0.3, 1., 0.4, 0.5, 0.6, 1., 0.7, 0.8, 0.9, 1., 0.4, 0.3, 0.2, color_tail_alpha], 4);
+    append_f32_attribute(&mut json, &mut bin, "TEXCOORD_1", "VEC2", &[-2., 3., 4., 5., 6., 7., 8., 9.], 4);
+    append_f32_attribute(&mut json, &mut bin, "TEXCOORD_2", "VEC2", &[1., 0., 2., 0., 3., 0., 4., cell_tail_count], 4);
+    append_f32_attribute(&mut json, &mut bin, "NORMAL", "VEC3", &[1., 0., 0., 0., 1., 0., 0., 0., 1., 0., -1., 0.], 4);
+    json["materials"][0]["alphaMode"] = "BLEND".into();
+    json["materials"][0]["extras"] = serde_json::json!({"env": 2.0, "fog": 1.0, "gs_alpha": 1.0});
+    glb(&json, &bin)
+}
+
+fn stage_with_missing_optionals_and_translucent_texture() -> Vec<u8> {
+    let (mut json, mut bin) = stage_base_model();
+    set_stage_image_translucent(&mut json, &mut bin);
+    json["materials"][0]["alphaMode"] = "BLEND".into();
+    json["materials"][0]["extras"] = serde_json::json!({"env": 2.0, "fog": 1.0, "gs_alpha": 1.0});
+    glb(&json, &bin)
+}
+
+fn stage_with_inactive_short_optionals() -> Vec<u8> {
+    let (mut json, mut bin) = stage_base_model();
+    append_f32_attribute(&mut json, &mut bin, "TEXCOORD_1", "VEC2", &[9., 8.], 1);
+    append_f32_attribute(&mut json, &mut bin, "NORMAL", "VEC3", &[1., 0., 0.], 1);
+    glb(&json, &bin)
+}
+
+fn collected_stage_primitive(bytes: &[u8]) -> (Vec<kumite_assets::Vertex>, Vec<u32>, u8) {
+    let (doc, buffers, images) = gltf::import_slice(bytes).unwrap();
+    let get = |b: gltf::Buffer| Some(&buffers.get(b.index())?.0[..]);
+    let node = doc.scenes().next().unwrap().nodes().next().unwrap();
+    let xf = glam::Mat4::IDENTITY * glam::Mat4::from_cols_array_2d(&node.transform().matrix());
+    let see_through: Vec<bool> = images
+        .iter()
+        .map(|image| {
+            let (mut all, mut part) = (0usize, 0usize);
+            let mut observe = |alpha: u8| {
+                if alpha > 16 {
+                    all += 1;
+                    part += usize::from(alpha < 240);
+                }
+            };
+            match image.format {
+                gltf::image::Format::R8G8B8A8 => image.pixels.as_chunks::<4>().0.iter().for_each(|p| observe(p[3])),
+                gltf::image::Format::R8G8B8 => image.pixels.as_chunks::<3>().0.iter().for_each(|_| observe(255)),
+                _ => {}
+            }
+            part * 2 > all
+        })
+        .collect();
+    let prim = doc.meshes().next().unwrap().primitives().next().unwrap();
+    let r = prim.reader(get);
+    let pos: Vec<[f32; 3]> = r.read_positions().unwrap().collect();
+    let uv: Vec<[f32; 2]> = r.read_tex_coords(0).unwrap().into_f32().collect();
+    let col: Vec<[f32; 4]> = match r.read_colors(0) {
+        Some(c) => c.into_rgba_f32().collect(),
+        None => vec![[1.0; 4]; pos.len()],
+    };
+    assert!(uv.len() >= pos.len() && col.len() >= pos.len());
+    let cells: Vec<[f32; 4]> = match (r.read_tex_coords(1), r.read_tex_coords(2)) {
+        (Some(c), Some(l)) => c
+            .into_f32()
+            .zip(l.into_f32())
+            .map(|([x, z], [level, count])| {
+                let center = xf.transform_point3(glam::Vec3::new(x, 0.0, z));
+                [center.x, center.z, level, count]
+            })
+            .collect(),
+        _ => vec![[0.0; 4]; pos.len()],
+    };
+    assert!(cells.len() >= pos.len());
+    let extras = prim.material().extras().as_ref().and_then(|x| serde_json::from_str::<serde_json::Value>(x.get()).ok()).unwrap_or_default();
+    let env = extras["env"].as_f64().unwrap_or(0.0) as f32;
+    let w = env + if extras["fog"].as_f64().is_some_and(|f| f > 0.0) { 16.0 } else { 0.0 };
+    let gs_alpha = if extras["gs_alpha"].as_f64().is_some_and(|f| f > 0.0) { 255.0 / 128.0 } else { 1.0 };
+    let normals: Vec<[f32; 4]> = match r.read_normals().filter(|_| env > 0.0) {
+        Some(n) => n.map(|n| [n[0], n[1], n[2], w]).collect(),
+        None => vec![[0.0, 0.0, 0.0, w]; pos.len()],
+    };
+    assert!(normals.len() >= pos.len());
+    let vertices = pos
+        .iter()
+        .zip(&uv)
+        .zip(&col)
+        .zip(&cells)
+        .zip(&normals)
+        .map(|((((&p, &uv), &[r, g, b, a]), &cell), &normal)| kumite_assets::Vertex { pos: xf.transform_point3(glam::Vec3::from(p)).to_array(), uv, color: [r, g, b, a * gs_alpha], cell, normal })
+        .collect();
+    let indices: Vec<u32> = r.read_indices().unwrap().into_u32().collect();
+    assert!(!indices.iter().any(|&i| i as usize >= pos.len()));
+    let texture = prim.material().pbr_metallic_roughness().base_color_texture().map_or(0, |t| t.texture().source().index());
+    let blend = match prim.material().name() {
+        Some("additive") => 1,
+        Some("shade") => 2,
+        Some("previous_frame") => 5,
+        None if prim.material().alpha_mode() == gltf::material::AlphaMode::Blend && col.iter().any(|c| c[3] < 1.0) => 3,
+        None if prim.material().alpha_mode() == gltf::material::AlphaMode::Blend && see_through.get(texture) == Some(&true) && cells.iter().all(|c| c[3] == 0.0) => 3,
+        None if prim.material().alpha_mode() == gltf::material::AlphaMode::Blend && cells.iter().any(|c| c[3] > 0.0) => 4,
+        _ => 0,
+    };
+    (vertices, indices, blend)
+}
+
+#[test]
+fn stage_streamed_attributes_match_the_old_collector_and_all_consumers() {
+    let (missing, missing_bin) = stage_base_model();
+    let cases = [
+        (glb(&missing, &missing_bin), 0),
+        (stage_with_inactive_short_optionals(), 0),
+        (stage_with_missing_optionals_and_translucent_texture(), 3),
+        (stage_with_all_attributes(1.0, 1.0, false), 4),
+        (stage_with_all_attributes(0.5, 0.0, false), 3),
+        (stage_with_all_attributes(1.0, 1.0, true), 4),
+    ];
+    for (bytes, expected_blend) in cases {
+        let (expected_vertices, expected_indices, old_blend) = collected_stage_primitive(&bytes);
+        let stage = kumite_assets::Stage::from_glb(&bytes).unwrap();
+        assert_eq!(stage.meshes.len(), 1);
+        let mesh = &stage.meshes[0];
+        assert_eq!(mesh.indices, expected_indices);
+        assert_eq!(mesh.blend, old_blend);
+        assert_eq!(mesh.blend, expected_blend);
+        assert_eq!(mesh.texture, 0);
+        assert!(mesh.motion.is_none());
+        assert_eq!(mesh.vertices.len(), expected_vertices.len());
+        for (i, (actual, expected)) in mesh.vertices.iter().zip(&expected_vertices).enumerate() {
+            assert_eq!(actual.pos, expected.pos, "vertex {i} position");
+            assert_eq!(actual.uv, expected.uv, "vertex {i} uv");
+            assert_eq!(actual.color, expected.color, "vertex {i} color");
+            assert_eq!(actual.cell, expected.cell, "vertex {i} cell");
+            assert_eq!(actual.normal, expected.normal, "vertex {i} normal");
+        }
+    }
+}
+
+#[test]
+fn stage_streaming_preserves_short_attribute_and_index_errors() {
+    let mut bad = Vec::new();
+    let (mut json, bin) = stage_base_model();
+    json["accessors"][1]["count"] = 2.into();
+    bad.push(glb(&json, &bin));
+
+    let (mut json, mut bin) = stage_base_model();
+    append_f32_attribute(&mut json, &mut bin, "COLOR_0", "VEC4", &[1., 1., 1., 1., 0., 0., 0., 1.], 2);
+    bad.push(glb(&json, &bin));
+
+    let (mut json, mut bin) = stage_base_model();
+    append_f32_attribute(&mut json, &mut bin, "TEXCOORD_1", "VEC2", &[0., 0., 1., 1.], 2);
+    append_f32_attribute(&mut json, &mut bin, "TEXCOORD_2", "VEC2", &[0., 0., 1., 1.], 2);
+    bad.push(glb(&json, &bin));
+
+    let (mut json, mut bin) = stage_base_model();
+    append_f32_attribute(&mut json, &mut bin, "NORMAL", "VEC3", &[1., 0., 0., 0., 1., 0.], 2);
+    json["materials"][0]["extras"] = serde_json::json!({"env": 1.0});
+    bad.push(glb(&json, &bin));
+
+    for bytes in bad {
+        let error = kumite_assets::Stage::from_glb(&bytes).err().expect("short active attribute must fail");
+        assert!(error.to_string().contains("a primitive's attributes disagree"), "{error:#}");
+    }
+
+    let (json, mut bin) = stage_base_model();
+    let indices_at = json["bufferViews"][4]["byteOffset"].as_u64().unwrap() as usize;
+    bin[indices_at + 4..indices_at + 6].copy_from_slice(&3u16.to_le_bytes());
+    let error = kumite_assets::Stage::from_glb(&glb(&json, &bin)).err().expect("out-of-range index must fail");
+    assert!(error.to_string().contains("an index past the vertices"), "{error:#}");
+}
+
 /// Every converted model passes the checks (they refuse what the converter never writes, nothing it does).
 #[test]
 fn every_converted_glb_loads() {
