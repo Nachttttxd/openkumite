@@ -1256,18 +1256,25 @@ const SHADOW_MAP: u32 = 1024;
 const SHADOW_MAP_SOFT: u32 = 2048;
 const SHADOW_HALF: f32 = 2.9;
 
-/// Tekken Tag's shadow picture side: half on an integrated GPU, where the picture's fill is the fight's
-/// cost (the picture is 1024x1024 whatever the render scale, so it dwarfs a 0.25x scene); full on a
-/// discrete GPU. Soft shadows keep their 2048. The picture is sampled by world-space UV, so halving its
-/// texels only softens the shadow.
+/// Tekken Tag's shadow picture side: quarter on an integrated GPU (ledger 85, Manus round 77), where
+/// picture fill dominates (it is fixed-size regardless of render scale); full on a discrete GPU. Soft
+/// shadows keep their 2048. The picture is sampled by world-space UV, so fewer texels soften the
+/// shadow without changing its coverage.
 fn shadow_side(device_type: wgpu::DeviceType, soft: bool) -> u32 {
     if soft {
         SHADOW_MAP_SOFT
     } else if device_type == wgpu::DeviceType::IntegratedGpu {
-        SHADOW_MAP / 2
+        SHADOW_MAP / 4
     } else {
         SHADOW_MAP
     }
+}
+
+/// Shadows with zero alpha have no visible contribution. Exclude them from both the shadow-picture
+/// route and the legacy opaque-shadow route; otherwise an alpha-zero map shadow would fall through
+/// to the legacy pass, whose fragment shader is intentionally opaque.
+fn visible_shadow(shadow: Option<Shadow>) -> Option<Shadow> {
+    shadow.filter(|s| s.toward.y > 0.01 && s.alpha.is_none_or(|alpha| alpha > 0.0))
 }
 
 /// The group-2 spin layout's entries (round 11): the shader's `spin` uniform (group 2 binding 1,
@@ -3486,11 +3493,12 @@ impl Renderer {
                 log::info!("{line}");
             }
         }
-        // Tekken Tag's shadows: their darkening, when there are some to draw
-        let map_shadow = cam.shadow.filter(|s| s.toward.y > 0.01).and_then(|s| s.alpha);
+        // Tekken Tag's shadows: alpha zero contributes nothing, and must not fall through to the opaque legacy pass.
+        let active_shadow = visible_shadow(cam.shadow);
+        let map_shadow = active_shadow.and_then(|s| s.alpha);
         // (its picture about the fighters, reaching its half size past each, as the PS2's one about each fighter)
         let flat = |v: Vec3| Vec3::new(v.x, 0.0, v.z);
-        let (centre, half) = cam.shadow.and_then(|s| s.around).map_or((cam.target, SHADOW_HALF), |[a, b]| ((a + b) / 2.0, SHADOW_HALF + flat(a - b).length() / 2.0));
+        let (centre, half) = active_shadow.and_then(|s| s.around).map_or((cam.target, SHADOW_HALF), |[a, b]| ((a + b) / 2.0, SHADOW_HALF + flat(a - b).length() / 2.0));
         // (Tekken Tag's: in the frame's sRGB bytes, where it has a plain view)
         let gamma = cam.gamma && !self.overlay_format().is_srgb();
         let g = Globals {
@@ -3510,13 +3518,13 @@ impl Renderer {
             ambient: cam.light.map_or([0.0; 4], |l| l.ambient.extend(0.0).to_array()),
             material: cam.light.map_or([0.0; 4], |l| l.material.extend(0.0).to_array()),
             fill: cam.light.map_or([0.0; 4], |l| l.fill.extend(0.0).to_array()),
-            shadow: cam.shadow.filter(|s| s.toward.y > 0.01).map_or([0.0; 4], |s| [s.toward.x / s.toward.y, s.toward.z / s.toward.y, s.floor, 1.0]),
+            shadow: active_shadow.map_or([0.0; 4], |s| [s.toward.x / s.toward.y, s.toward.z / s.toward.y, s.floor, 1.0]),
             shadow_map: map_shadow.map_or([0.0; 4], |a| [centre.x, centre.z, 1.0 / half, a]),
             floor_levels: cam.floor_levels.map_or([0.0; 4], |l| l.limits),
             floor_cell: cam.floor_levels.map_or([0.0; 4], |l| [l.half[0], l.half[1], 1.0, l.reach]),
             floor_window: cam.floor_levels.map_or([0.0; 4], |l| [l.window[0], l.window[1], l.cell[0], l.cell[1]]),
             floor_centre: cam.floor_levels.map_or([0.0; 4], |l| [l.centre[0], l.centre[1], proj.y_axis.y / proj.x_axis.x, 0.0]),
-            shadow_colour: cam.shadow.map_or([0.0; 4], |s| {
+            shadow_colour: active_shadow.map_or([0.0; 4], |s| {
                 // sRGB to the frame's linear colour (as it is on its sRGB bytes)
                 let lin = |v: f32| {
                     if gamma {
@@ -3756,9 +3764,9 @@ impl Renderer {
         let pass_desc = |label, clear: bool| {
             let colour = if clear { wgpu::LoadOp::Clear(fill) } else { wgpu::LoadOp::Load };
             let depth = if clear { wgpu::LoadOp::Clear(1.0) } else { wgpu::LoadOp::Load };
-            (label, colour, depth)
+            (label, colour, depth, wgpu::StoreOp::Store)
         };
-        let begin = |enc: &mut wgpu::CommandEncoder, (label, colour, depth): (&'static str, wgpu::LoadOp<wgpu::Color>, wgpu::LoadOp<f32>)| {
+        let begin = |enc: &mut wgpu::CommandEncoder, (label, colour, depth, depth_store): (&'static str, wgpu::LoadOp<wgpu::Color>, wgpu::LoadOp<f32>, wgpu::StoreOp)| {
             enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some(label),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -3767,11 +3775,7 @@ impl Renderer {
                     resolve_target: None,
                     ops: wgpu::Operations { load: colour, store: wgpu::StoreOp::Store },
                 })],
-                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: &depth_view,
-                    depth_ops: Some(wgpu::Operations { load: depth, store: wgpu::StoreOp::Store }),
-                    stencil_ops: None,
-                }),
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment { view: &depth_view, depth_ops: Some(wgpu::Operations { load: depth, store: depth_store }), stencil_ops: None }),
                 timestamp_writes: None,
                 occlusion_query_set: None,
                 multiview_mask: None,
@@ -3804,6 +3808,58 @@ impl Renderer {
         // passes only read it, and the last read is the glow colour pass, so the borrow ends
         // before `capture_next` is written at the end of the frame)
         let visible = &self.visible;
+        // (ledger 85, ChatGPT round 93: draw_skinned is defined before the stage pass so the
+        // early models can draw inside it, after the strips — one tile pass boundary fewer on
+        // Mali; overlay/shadow/characters order unchanged. In test builds the old separate
+        // early pass is retained, because the separate-strips test drops the stage pass.)
+        // the characters' opaque primitives, then their blended layers
+        // (round 55, DeepSeek adapted to the Manus model view: draws through DrawState,
+        // pipeline set lazily on first draw per slot so empty blend pipelines cost no
+        // wgpu call; one early/front classification snapshot shared by both passes
+        // instead of two Vec<&SkinnedModel> partitions per frame. Groups/buffers rebind
+        // per model — distinct resources, nothing exact to dedupe beyond pipeline sets
+        // and the single-model buffer repeat DrawState already handles.)
+        let draw_skinned = |pass: &mut wgpu::RenderPass<'static>, is_early: &[bool], want_early: bool, stats: &mut RenderStats, calls: &mut crate::diag::CallBreakdown| {
+            let mut state = crate::draw_state::DrawState::default();
+            for (i, m) in models.iter().enumerate() {
+                if is_early.get(i).copied().unwrap_or(false) != want_early {
+                    continue;
+                }
+                // (round 36, Manus submit-audit2: a model whose primitives are all blended has an
+                // empty opaque range — skip its setters and draw; triangles still count, the
+                // blended layers below draw them)
+                if m.blend_from > 0 {
+                    state.pipeline(pass, &pipes.skinned_pipeline);
+                    state.group(pass, 1, m.texture.group(smooth));
+                    state.group(pass, 2, &m.bones_group);
+                    state.vertex0(pass, &m.vbuf, 0..m.vbuf.size());
+                    state.index(pass, &m.ibuf, 0..m.ibuf.size(), wgpu::IndexFormat::Uint32);
+                    pass.draw_indexed(0..m.blend_from, 0, 0..1);
+                    stats.draw_calls += 1;
+                    calls.fighters += 1;
+                }
+                stats.triangles += m.count / 3;
+            }
+            // (Law's satin: the environment-mapped opaque layer, multiplied by the next one's alpha, the third added)
+            for (k, pipe) in pipes.skinned_blend_pipelines.iter().enumerate() {
+                for (i, m) in models.iter().enumerate() {
+                    if is_early.get(i).copied().unwrap_or(false) != want_early {
+                        continue;
+                    }
+                    let Some((from, to)) = blend_range(m.blend_from, m.layers, m.count, k) else { continue };
+                    state.pipeline(pass, pipe);
+                    state.group(pass, 1, m.texture.group(smooth));
+                    state.group(pass, 2, &m.bones_group);
+                    state.vertex0(pass, &m.vbuf, 0..m.vbuf.size());
+                    state.index(pass, &m.ibuf, 0..m.ibuf.size(), wgpu::IndexFormat::Uint32);
+                    pass.draw_indexed(from..to, 0, 0..1);
+                    stats.draw_calls += 1;
+                    calls.fighters += 1;
+                }
+            }
+        };
+        let mut early_stack = [false; EARLY_STACK_CAP];
+        let is_early: &[bool];
         diag::mark(&mut self.profiler, "stage");
         {
             let mut pass = begin(&mut enc, pass_desc("stage", true));
@@ -4112,7 +4168,7 @@ impl Renderer {
                 #[cfg(test)]
                 let strip_probe = if self.separate_stage_strips_for_test {
                     drop(pass);
-                    let mut strips_pass = begin(&mut enc, ("stage strips", wgpu::LoadOp::Load, wgpu::LoadOp::Load));
+                    let mut strips_pass = begin(&mut enc, ("stage strips", wgpu::LoadOp::Load, wgpu::LoadOp::Load, wgpu::StoreOp::Store));
                     draw_strips(&mut strips_pass)
                 } else {
                     draw_strips(&mut pass)
@@ -4127,63 +4183,31 @@ impl Renderer {
             if strip_probe.0 > 0 {
                 log::info!("strip-cell-cull: {} of {} static strips cell-culled, strip_cull_us={}", strip_probe.0, strip_probe.1, strip_probe.2.as_micros());
             }
+            #[cfg(not(test))]
+            {
+                // (ledger 85: early models after every strip, in the stage pass itself; the
+                // classification is taken here, at the same point relative to the early draws
+                // as before, so no early_scratch borrow is held across the stage's self calls)
+                is_early = fill_early_flags(&mut early_stack, &mut self.early_scratch, models.iter().map(|m| m.early.load(std::sync::atomic::Ordering::Relaxed)));
+                diag::mark(&mut self.profiler, "characters");
+                if !tog.fighters && is_early.iter().any(|&e| e) {
+                    pass.set_bind_group(0, &self.globals_group, &[]);
+                    draw_skinned(&mut pass, is_early, true, &mut stats, &mut calls);
+                }
+            }
         }
-        // the characters' opaque primitives, then their blended layers
-        // (round 55, DeepSeek adapted to the Manus model view: draws through DrawState,
-        // pipeline set lazily on first draw per slot so empty blend pipelines cost no
-        // wgpu call; one early/front classification snapshot shared by both passes
-        // instead of two Vec<&SkinnedModel> partitions per frame. Groups/buffers rebind
-        // per model — distinct resources, nothing exact to dedupe beyond pipeline sets
-        // and the single-model buffer repeat DrawState already handles.)
-        let draw_skinned = |pass: &mut wgpu::RenderPass<'static>, is_early: &[bool], want_early: bool, stats: &mut RenderStats, calls: &mut crate::diag::CallBreakdown| {
-            let mut state = crate::draw_state::DrawState::default();
-            for (i, m) in models.iter().enumerate() {
-                if is_early.get(i).copied().unwrap_or(false) != want_early {
-                    continue;
-                }
-                // (round 36, Manus submit-audit2: a model whose primitives are all blended has an
-                // empty opaque range — skip its setters and draw; triangles still count, the
-                // blended layers below draw them)
-                if m.blend_from > 0 {
-                    state.pipeline(pass, &pipes.skinned_pipeline);
-                    state.group(pass, 1, m.texture.group(smooth));
-                    state.group(pass, 2, &m.bones_group);
-                    state.vertex0(pass, &m.vbuf, 0..m.vbuf.size());
-                    state.index(pass, &m.ibuf, 0..m.ibuf.size(), wgpu::IndexFormat::Uint32);
-                    pass.draw_indexed(0..m.blend_from, 0, 0..1);
-                    stats.draw_calls += 1;
-                    calls.fighters += 1;
-                }
-                stats.triangles += m.count / 3;
-            }
-            // (Law's satin: the environment-mapped opaque layer, multiplied by the next one's alpha, the third added)
-            for (k, pipe) in pipes.skinned_blend_pipelines.iter().enumerate() {
-                for (i, m) in models.iter().enumerate() {
-                    if is_early.get(i).copied().unwrap_or(false) != want_early {
-                        continue;
-                    }
-                    let Some((from, to)) = blend_range(m.blend_from, m.layers, m.count, k) else { continue };
-                    state.pipeline(pass, pipe);
-                    state.group(pass, 1, m.texture.group(smooth));
-                    state.group(pass, 2, &m.bones_group);
-                    state.vertex0(pass, &m.vbuf, 0..m.vbuf.size());
-                    state.index(pass, &m.ibuf, 0..m.ibuf.size(), wgpu::IndexFormat::Uint32);
-                    pass.draw_indexed(from..to, 0, 0..1);
-                    stats.draw_calls += 1;
-                    calls.fighters += 1;
-                }
-            }
-        };
         // (round 55: single early/front classification, one atomic read per model per
         // frame at the same point the partition read them; stack for the common case,
         // heap fallback past the cap)
-        let mut early_stack = [false; EARLY_STACK_CAP];
-        let is_early = fill_early_flags(&mut early_stack, &mut self.early_scratch, models.iter().map(|m| m.early.load(std::sync::atomic::Ordering::Relaxed)));
-        diag::mark(&mut self.profiler, "characters");
-        if !tog.fighters && is_early.iter().any(|&e| e) {
-            let mut pass = begin(&mut enc, ("early models", wgpu::LoadOp::Load, wgpu::LoadOp::Load));
-            pass.set_bind_group(0, &self.globals_group, &[]);
-            draw_skinned(&mut pass, is_early, true, &mut stats, &mut calls);
+        #[cfg(test)]
+        {
+            is_early = fill_early_flags(&mut early_stack, &mut self.early_scratch, models.iter().map(|m| m.early.load(std::sync::atomic::Ordering::Relaxed)));
+            diag::mark(&mut self.profiler, "characters");
+            if !tog.fighters && is_early.iter().any(|&e| e) {
+                let mut pass = begin(&mut enc, ("early models", wgpu::LoadOp::Load, wgpu::LoadOp::Load, wgpu::StoreOp::Store));
+                pass.set_bind_group(0, &self.globals_group, &[]);
+                draw_skinned(&mut pass, is_early, true, &mut stats, &mut calls);
+            }
         }
         // the 2D drawn behind the fighters, then the fighters over it
         if let Some(o) = overlay.as_deref_mut() {
@@ -4193,7 +4217,7 @@ impl Renderer {
                 None => o.draw_under(&self.device, &self.queue, &mut enc, &overlay_view()?, [self.config.width, self.config.height], 1.0),
             }
             if let Some((_, _, group)) = &msaa {
-                let mut pass = begin(&mut enc, ("reload", wgpu::LoadOp::Load, wgpu::LoadOp::Load));
+                let mut pass = begin(&mut enc, ("reload", wgpu::LoadOp::Load, wgpu::LoadOp::Load, wgpu::StoreOp::Store));
                 pass.set_pipeline(&pipes.reload);
                 pass.set_bind_group(0, group, &[]);
                 pass.draw(0..3, 0..1);
@@ -4233,10 +4257,13 @@ impl Renderer {
             }
         }
         {
-            let mut pass = begin(&mut enc, pass_desc("characters", false));
+            // (ledger 85, ChatGPT round 92: characters is the last scene-depth user this frame —
+            // resolve/glow/blit never read it and the next frame clears it, so discard the tile
+            // depth store instead of writing it back)
+            let mut pass = begin(&mut enc, ("characters", wgpu::LoadOp::Load, wgpu::LoadOp::Load, wgpu::StoreOp::Discard));
             pass.set_bind_group(0, &self.globals_group, &[]);
             // the shadows first, on the floor under the fighters (Tekken Tag's after them, below)
-            if !tog.fighters && map_shadow.is_none() && cam.shadow.is_some_and(|s| s.toward.y > 0.01) {
+            if !tog.fighters && map_shadow.is_none() && active_shadow.is_some() {
                 pass.set_pipeline(&pipes.shadow_pipeline);
                 let mut state = crate::draw_state::DrawState::default();
                 for m in models {
@@ -4946,6 +4973,23 @@ mod stage_submit_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shadow_picture_resolution_matches_gpu_cost_tiers() {
+        assert_eq!(shadow_side(wgpu::DeviceType::IntegratedGpu, false), 256);
+        assert_eq!(shadow_side(wgpu::DeviceType::DiscreteGpu, false), 1024);
+        assert_eq!(shadow_side(wgpu::DeviceType::IntegratedGpu, true), 2048);
+    }
+
+    #[test]
+    fn alpha_zero_disables_both_shadow_routes_but_none_keeps_legacy_shadow() {
+        let shadow = |alpha| Shadow { toward: Vec3::Y, floor: 0.0, colour: Vec3::ZERO, alpha, around: None };
+        assert!(visible_shadow(Some(shadow(Some(0.0)))).is_none());
+        assert!(visible_shadow(Some(shadow(Some(0.5)))).is_some());
+        assert!(visible_shadow(Some(shadow(None))).is_some());
+        assert!(visible_shadow(Some(Shadow { toward: Vec3::ZERO, ..shadow(None) })).is_none());
+        assert!(visible_shadow(None).is_none());
+    }
 
     #[test]
     fn sky_generation_wrap_invalidates_sort_and_centroid_caches() {
