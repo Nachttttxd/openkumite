@@ -2388,6 +2388,8 @@ impl App {
         // (round 25: the strips list is built once here — the statics and sky are final,
         // so the frame reads it instead of rebuilding it from 5616 meshes.)
         scene.rebuild_strips();
+        // (round 53: the new stage's statics must not inherit the old all-cells verdict.)
+        r.invalidate_visible_cache();
         {
             let ms = |a: Option<Instant>, b: Option<Instant>| match (a, b) {
                 (Some(a), Some(b)) => b.duration_since(a).as_secs_f64() * 1e3,

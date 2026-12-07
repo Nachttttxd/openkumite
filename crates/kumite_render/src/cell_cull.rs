@@ -159,6 +159,53 @@ fn cell_mesh_off_inner(bounds: [Vec3; 2], cells: Option<CellSpan>, win: &CellWin
     true
 }
 
+/// (Round 53, ChatGPT strip-cull job, adopted with the test-signature fix noted in the
+/// implementation log.) The window classification and guarded reciprocal floor below make
+/// `PreparedFrameCull::off` cheaper than the reference `cell_mesh_off_inner` while returning
+/// the identical conservative result: frame invariants (centre/span validity, span
+/// reciprocals, reach limit) are computed once in `prepare`, a single-copy range and a plain
+/// mesh's zero copy are tested directly, an axis gap past reach rejects before `hypot`, and
+/// the reciprocal floor estimate is accepted only far from an integer boundary (margin
+/// 1/8 > the original f32 sequence's worst 3/32 rounding below the shift limit), otherwise
+/// the exact original f32 division runs.
+#[derive(Clone, Copy, Debug)]
+enum PreparedSpan {
+    /// The reference culler would conservatively decline cell culling.
+    Invalid,
+    /// `span.x <= 0`: the shader does not wrap (and `span.y` is ignored, as in the reference).
+    NoWrap,
+    /// Both spans are positive and finite.
+    Wrap { reciprocal: [f64; 2] },
+}
+
+const FAST_FLOOR_MARGIN: f64 = 0.125;
+const FAST_FLOOR_LIMIT_MARGIN: f64 = 0.25;
+
+/// Reciprocal estimate of the reference `floor((centre - value) / span + 0.5 -/+ BOUNDARY_EPS)`,
+/// or `None` when the exact f32 sequence must run (near an integer boundary, near the shift
+/// limit, or non-finite). The subtraction stays f32, exactly as in the reference.
+fn try_prepared_shift_floor(centre: f32, value: f32, reciprocal: f64, subtract_boundary: bool) -> Option<f32> {
+    let delta = centre - value;
+    let approximate = f64::from(delta) * reciprocal + 0.5f64;
+    let adjusted = if subtract_boundary { approximate - f64::from(BOUNDARY_EPS) } else { approximate + f64::from(BOUNDARY_EPS) };
+    if !adjusted.is_finite() || adjusted.abs() >= f64::from(MAX_SHIFT_INDEX) - FAST_FLOOR_LIMIT_MARGIN || (adjusted - adjusted.round()).abs() <= FAST_FLOOR_MARGIN {
+        return None;
+    }
+    Some(adjusted.floor() as f32)
+}
+
+fn prepared_shift_floor(centre: f32, value: f32, span: f32, reciprocal: f64, subtract_boundary: bool) -> f32 {
+    if let Some(k) = try_prepared_shift_floor(centre, value, reciprocal, subtract_boundary) {
+        return k;
+    }
+    let q = (centre - value) / span + 0.5;
+    if subtract_boundary {
+        (q - BOUNDARY_EPS).floor()
+    } else {
+        (q + BOUNDARY_EPS).floor()
+    }
+}
+
 /// Per-frame inputs of every cell-aware cull. The per-static probe and the batch cull share it, so
 /// a batch is never culled unless every member would be.
 #[derive(Clone, Copy, Debug)]
@@ -172,9 +219,31 @@ pub struct FrameCull {
 }
 
 impl FrameCull {
-    /// Prepare the shared matrix product once for a run of culls with these camera inputs.
+    /// Prepare the shared matrix product and window arithmetic once for a run of culls.
     pub(crate) fn prepare(&self) -> PreparedFrameCull {
-        PreparedFrameCull { window: self.window, grass_lattice: self.grass_lattice, transform: OffScreenTransform::new(self.place, self.view_proj) }
+        let (centre, span) = (self.window.centre, self.window.span);
+        let centre_finite = centre.iter().all(|v| v.is_finite());
+        let prepared_span = if !centre_finite || span[0].is_nan() {
+            PreparedSpan::Invalid
+        } else if span[0] > 0.0 {
+            if span[0].is_finite() && span[1] > 0.0 && span[1].is_finite() {
+                PreparedSpan::Wrap { reciprocal: [1.0f64 / f64::from(span[0]), 1.0f64 / f64::from(span[1])] }
+            } else {
+                PreparedSpan::Invalid
+            }
+        } else {
+            PreparedSpan::NoWrap
+        };
+        PreparedFrameCull {
+            active: self.window.active,
+            centre,
+            span,
+            prepared_span,
+            reach_limit: self.window.reach * 1.001 + 1.0e-3,
+            reach_enabled: self.window.reach.is_finite() && self.window.reach > 0.0,
+            grass_lattice: self.grass_lattice,
+            transform: OffScreenTransform::new(self.place, self.view_proj),
+        }
     }
 
     /// Certainly not visible this frame. `bounds` and `cells` are one mesh's, or a batch's union of its members'.
@@ -189,17 +258,91 @@ impl FrameCull {
 /// frame's fixed camera/place inputs; callers create a new value for each render pass/frame.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct PreparedFrameCull {
-    window: CellWindow,
+    active: bool,
+    centre: [f32; 2],
+    span: [f32; 2],
+    prepared_span: PreparedSpan,
+    reach_limit: f32,
+    reach_enabled: bool,
     grass_lattice: Option<f32>,
     transform: OffScreenTransform,
 }
 
 impl PreparedFrameCull {
     /// Certainly not visible this frame. `bounds` and `cells` are one mesh's, or a batch's union of its members'.
+    /// Identical result to the reference `cell_mesh_off_inner` (round 53; differential-tested below).
     pub(crate) fn off(&self, bounds: [Vec3; 2], cells: Option<CellSpan>) -> bool {
-        let mut w = self.window;
-        w.grass_pad = self.grass_lattice.map_or(0.0, |l| l + bounds[1].y.max(0.0));
-        cell_mesh_off_inner(bounds, cells, &w, Mat4::IDENTITY, Mat4::IDENTITY, Some(self.transform))
+        let grass_pad = self.grass_lattice.map_or(0.0, |l| l + bounds[1].y.max(0.0));
+        let Some(cs) = cells.filter(|_| self.active) else {
+            return self.transform.off_screen(bounds, crate::CULL_GUARD);
+        };
+        if !(cs.lo.iter().chain(&cs.hi).all(|v| v.is_finite()) && grass_pad.is_finite()) {
+            return false;
+        }
+        let (span, k) = match self.prepared_span {
+            PreparedSpan::Invalid => return false,
+            PreparedSpan::NoWrap => ([0.0; 2], [(0.0f32, 0.0f32); 2]),
+            PreparedSpan::Wrap { reciprocal } => {
+                let mut k = [(0.0f32, 0.0f32); 2];
+                for (a, &s) in self.span.iter().enumerate() {
+                    let mut lo_k = prepared_shift_floor(self.centre[a], cs.hi[a], s, reciprocal[a], true);
+                    let mut hi_k = prepared_shift_floor(self.centre[a], cs.lo[a], s, reciprocal[a], false);
+                    if cs.plain {
+                        lo_k = lo_k.min(0.0);
+                        hi_k = hi_k.max(0.0);
+                    }
+                    if !(lo_k.abs() < MAX_SHIFT_INDEX && hi_k.abs() < MAX_SHIFT_INDEX) {
+                        return false;
+                    }
+                    k[a] = (lo_k, hi_k);
+                }
+                (self.span, k)
+            }
+        };
+        let copies = (k[0].1 - k[0].0 + 1.0) * (k[1].1 - k[1].0 + 1.0);
+        if !(1.0..=MAX_COPIES).contains(&copies) {
+            return false;
+        }
+        let by_reach = self.reach_enabled && !cs.plain;
+        let limit = self.reach_limit;
+        let pad = Vec3::splat(grass_pad.max(0.0));
+        let [lo, hi] = bounds;
+        // True means this copy cannot keep the mesh visible (reach-dropped or off-screen).
+        let copy_off = |kx: i32, kz: i32| {
+            let (sx, sz) = (kx as f32 * span[0], kz as f32 * span[1]);
+            if by_reach {
+                let gap = |a: usize, shift: f32| (cs.lo[a] + shift - self.centre[a]).max(self.centre[a] - (cs.hi[a] + shift)).max(0.0);
+                let (gx, gz) = (gap(0, sx), gap(1, sz));
+                if !gx.is_nan() && !gz.is_nan() && (gx > limit || gz > limit) {
+                    return true;
+                }
+                if gx.hypot(gz) > limit {
+                    return true;
+                }
+            }
+            let shift = Vec3::new(sx, 0.0, sz);
+            self.transform.off_screen([lo + shift - pad, hi + shift + pad], crate::CULL_GUARD)
+        };
+        let (x0, x1, z0, z1) = (k[0].0 as i32, k[0].1 as i32, k[1].0 as i32, k[1].1 as i32);
+        if x0 == x1 && z0 == z1 {
+            return copy_off(x0, z0);
+        }
+        // Plain vertices never wrap: the range always includes the zero copy, and if it is
+        // visible the mesh is kept regardless of the other copies.
+        if cs.plain && !copy_off(0, 0) {
+            return false;
+        }
+        for kx in x0..=x1 {
+            for kz in z0..=z1 {
+                if cs.plain && kx == 0 && kz == 0 {
+                    continue;
+                }
+                if !copy_off(kx, kz) {
+                    return false;
+                }
+            }
+        }
+        true
     }
 }
 
@@ -445,5 +588,111 @@ mod tests {
             }
         }
         assert!(batches_off > 0 && batches_off < batches, "{batches_off} of {batches}: the cases must hit both outcomes");
+    }
+    fn assert_prepared_matches(frame: FrameCull, bounds: [Vec3; 2], cells: Option<CellSpan>, label: &str) {
+        let mut window = frame.window;
+        window.grass_pad = frame.grass_lattice.map_or(0.0, |l| l + bounds[1].y.max(0.0));
+        let expected = cell_mesh_off(bounds, cells, &window, frame.place, frame.view_proj);
+        assert_eq!(frame.prepare().off(bounds, cells), expected, "{label}: {bounds:?} {cells:?} {window:?}");
+    }
+
+    #[test]
+    fn prepared_floor_fast_path_matches_original_f32_floor() {
+        let (span, centre) = (10.0f32, 0.0f32);
+        let reciprocal = 1.0f64 / f64::from(span);
+        let mut fast_cases = 0usize;
+        for value in [-37.5, -27.5, -22.5, 12.5] {
+            for subtract in [true, false] {
+                let q = (centre - value) / span + 0.5;
+                let expected = if subtract { (q - BOUNDARY_EPS).floor() } else { (q + BOUNDARY_EPS).floor() };
+                let fast = try_prepared_shift_floor(centre, value, reciprocal, subtract).expect("non-boundary case uses the fast path");
+                assert_eq!(fast.to_bits(), expected.to_bits());
+                assert_eq!(prepared_shift_floor(centre, value, span, reciprocal, subtract).to_bits(), expected.to_bits());
+                fast_cases += 1;
+            }
+        }
+        for subtract in [true, false] {
+            assert!(try_prepared_shift_floor(centre, -25.0, reciprocal, subtract).is_none(), "integer boundary falls back");
+        }
+        let mut seed = 0x91E1_0DA5_C79E_7B1Du64;
+        let mut next = move || {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            f32::from_bits((seed >> 32) as u32)
+        };
+        for _ in 0..50_000 {
+            let (centre, value, span) = (next(), next(), next().abs());
+            if !centre.is_finite() || !value.is_finite() || !span.is_finite() || span <= 0.0 {
+                continue;
+            }
+            let reciprocal = 1.0f64 / f64::from(span);
+            for subtract in [true, false] {
+                let q = (centre - value) / span + 0.5;
+                let expected = if subtract { (q - BOUNDARY_EPS).floor() } else { (q + BOUNDARY_EPS).floor() };
+                if let Some(fast) = try_prepared_shift_floor(centre, value, reciprocal, subtract) {
+                    assert_eq!(fast.to_bits(), expected.to_bits(), "fast floor changed its integer");
+                    fast_cases += 1;
+                }
+                assert_eq!(prepared_shift_floor(centre, value, span, reciprocal, subtract).to_bits(), expected.to_bits());
+            }
+        }
+        assert!(fast_cases >= 8);
+    }
+
+    #[test]
+    fn prepared_cull_matches_reference_at_boundaries_and_invalid_inputs() {
+        let base = win(0.0, 10.0, 1000.0);
+        for delta in -4i64..=4 {
+            let x = f32::from_bits((5.0f32.to_bits() as i64 + delta) as u32);
+            for plain in [false, true] {
+                let cells = Some(CellSpan { lo: [x, 0.0], hi: [x, 0.0], plain });
+                assert_prepared_matches(frame(base), b(9.5, 10.5), cells, "wrap boundary");
+                assert_prepared_matches(frame(base), b(-0.5, 0.5), cells, "zero-copy boundary");
+            }
+        }
+        let windows = [
+            CellWindow { span: [f32::NAN, 10.0], ..base },
+            CellWindow { span: [10.0, 0.0], ..base },
+            CellWindow { span: [10.0, f32::NAN], ..base },
+            CellWindow { span: [0.0, f32::NAN], ..base },
+            CellWindow { span: [f32::NEG_INFINITY, f32::NAN], ..base },
+            CellWindow { span: [f32::INFINITY, 10.0], ..base },
+            CellWindow { centre: [f32::NAN, 0.0], ..base },
+            CellWindow { centre: [0.0, f32::INFINITY], ..base },
+            CellWindow { reach: f32::NAN, ..base },
+            CellWindow { reach: f32::INFINITY, ..base },
+            CellWindow { reach: 0.0, ..base },
+            CellWindow { reach: -1.0, ..base },
+        ];
+        let cells_options = [None, Some(CellSpan::UNBOUNDED), Some(CellSpan { lo: [0.0, 0.0], hi: [10.0, 10.0], plain: false }), Some(CellSpan { lo: [0.0, 0.0], hi: [10.0, 10.0], plain: true })];
+        let bounds_options = [b(5.0, 6.0), b(-0.5, 0.5), [Vec3::splat(f32::NAN); 2]];
+        for (wi, window) in windows.into_iter().enumerate() {
+            for (ci, cells) in cells_options.into_iter().enumerate() {
+                for (bi, bounds) in bounds_options.into_iter().enumerate() {
+                    for grass_lattice in [None, Some(0.2), Some(f32::NAN)] {
+                        assert_prepared_matches(FrameCull { view_proj: Mat4::IDENTITY, place: Mat4::IDENTITY, window, grass_lattice }, bounds, cells, &format!("w{wi} c{ci} b{bi} g{grass_lattice:?}"));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn prepared_cull_matches_reference_for_arbitrary_float_inputs() {
+        let mut seed = 0xA076_1D64_78BD_642Fu64;
+        let mut next = move || {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            f32::from_bits((seed >> 32) as u32)
+        };
+        for i in 0..20_000 {
+            let bounds = [Vec3::new(next(), next(), next()), Vec3::new(next(), next(), next())];
+            let window = CellWindow { active: i % 5 != 0, span: [next(), next()], centre: [next(), next()], reach: next(), grass_pad: 0.0 };
+            let cells = match i % 5 {
+                0 => None,
+                1 => Some(CellSpan::UNBOUNDED),
+                _ => Some(CellSpan { lo: [next(), next()], hi: [next(), next()], plain: i % 2 == 0 }),
+            };
+            let grass_lattice = if i % 3 == 0 { Some(next()) } else { None };
+            assert_prepared_matches(FrameCull { view_proj: Mat4::IDENTITY, place: Mat4::IDENTITY, window, grass_lattice }, bounds, cells, &format!("arbitrary {i}"));
+        }
     }
 }

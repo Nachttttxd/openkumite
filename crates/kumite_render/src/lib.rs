@@ -795,6 +795,36 @@ fn statics_visible<'a>(meshes: impl Iterator<Item = (&'a [Vec3; 2], bool)>, floo
     out.extend(meshes.map(|(bounds, cells)| cells || !off_screen(*bounds, floor, view_proj)));
 }
 
+/// (Round 53, DeepSeek prep-visible job, adapted to the real `cells: bool`.) When every
+/// static is a floor-cell mesh, `statics_visible` yields all-true regardless of camera —
+/// yet walking 5616 large `StaticMesh` values to learn that cost 2.13 ms/frame on Tag.
+/// This caches the all-cells verdict for one statics list identity (first/last mesh
+/// address + length; the scene's statics are one contiguous list, so the identity is
+/// stable across frames) and the frame then fills `visible` with one resize. A different
+/// list recomputes through the exact generic path and re-caches; stage load also calls
+/// `Renderer::invalidate_visible_cache`, so a reloaded stage at a reused address with the
+/// same length can never inherit the old verdict. Mixed lists never take the fast path.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct StaticsVisibleCache {
+    first: usize,
+    last: usize,
+    len: usize,
+    all_cells: bool,
+}
+
+impl StaticsVisibleCache {
+    fn key(statics: &[&StaticMesh]) -> (usize, usize, usize) {
+        (statics.first().map_or(0, |m| std::ptr::from_ref(*m) as usize), statics.last().map_or(0, |m| std::ptr::from_ref(*m) as usize), statics.len())
+    }
+    fn of(statics: &[&StaticMesh]) -> Self {
+        let (first, last, len) = Self::key(statics);
+        Self { first, last, len, all_cells: statics.iter().all(|m| m.cells) }
+    }
+    fn fast_path(cache: Option<Self>, statics: &[&StaticMesh]) -> bool {
+        cache.is_some_and(|c| c.all_cells && (c.first, c.last, c.len) == Self::key(statics))
+    }
+}
+
 /// The strips pass's list (round 25, DeepSeek reply #2 §3): the stage's added, multiplying
 /// and blended strips, in draw order — (the pipeline's base, whether the mesh is one of the
 /// sky's, its index in its list). The exact chain the frame built per frame before, kept
@@ -1159,6 +1189,8 @@ pub struct Renderer {
     /// `render_with` instead of once per pass (round 13: 3-4 evaluations per static per frame
     /// before). Indexed by the statics list's position, never by a sky mesh's.
     visible: Vec<bool>,
+    /// Round 53: the all-cells verdict for the current statics list (see `StaticsVisibleCache`).
+    visible_cache: std::cell::Cell<Option<StaticsVisibleCache>>,
     /// The frame's transient vertices (lines, blob shadows, particles, backdrop, the negative triangle):
     /// one buffer per list, reused across frames and grown as needed, instead of a fresh buffer each
     /// frame. The slots are handed out in order within a frame (the second half, reset at the top of
@@ -1721,6 +1753,7 @@ impl Renderer {
             #[cfg(not(target_arch = "wasm32"))]
             sort_skip_log: None,
             visible: Vec::new(),
+            visible_cache: std::cell::Cell::new(None),
             scratch: Default::default(),
             backdrop: Vec::new(),
             negative: None,
@@ -2804,6 +2837,12 @@ impl Renderer {
         buf.clone()
     }
 
+    /// Round 53: a new stage's statics are final — drop the cached all-cells verdict so a
+    /// list reusing the old allocation's address/length cannot inherit it.
+    pub fn invalidate_visible_cache(&self) {
+        self.visible_cache.set(None);
+    }
+
     /// Draw one frame: sky meshes first (camera-centred, no depth), then static meshes, the overlay's "under"
     /// part, then characters, particles and the debug `lines`; then the `overlay`, and present.
     #[allow(clippy::too_many_arguments)] // one frame's independent parts
@@ -2941,11 +2980,14 @@ impl Renderer {
         // static per frame instead of one per pass; `no_cull` marks every static visible, so the
         // passes all draw it — the culling A/B)
         diag::mark(&mut self.profiler, "prep-visible");
-        if tog.no_cull {
+        if tog.no_cull || StaticsVisibleCache::fast_path(self.visible_cache.get(), statics) {
+            // no_cull, or (round 53) every static is a cell mesh so the generic predicate is
+            // all-true anyway: one fill instead of walking every StaticMesh.
             self.visible.clear();
             self.visible.resize(statics.len(), true);
         } else {
             statics_visible(statics.iter().map(|m| (&m.bounds, m.cells)), cam.floor, view_proj, &mut self.visible);
+            self.visible_cache.set(Some(StaticsVisibleCache::of(statics)));
         }
         // Tekken Tag's shadows: their darkening, when there are some to draw
         let map_shadow = cam.shadow.filter(|s| s.toward.y > 0.01).and_then(|s| s.alpha);
@@ -4388,6 +4430,21 @@ mod tests {
         let mut out = vec![false; 99]; // a longer buffer is truncated, not kept
         super::statics_visible(cases.iter().map(|(b, c)| (b, *c)), Mat4::IDENTITY, cull_cam(), &mut out);
         assert_eq!(out, vec![true, false, true, true, false]);
+    }
+
+    #[test]
+    fn the_all_cells_visible_cache_only_fires_for_the_same_list() {
+        // (round 53: the fast fill is exactly the generic all-true result, but only for the
+        // list the verdict was computed on — a mixed list or a different list recomputes)
+        let empty: &[&super::StaticMesh] = &[];
+        let cache = super::StaticsVisibleCache::of(empty);
+        assert!(cache.all_cells, "empty is all-cells by vacuity");
+        assert!(super::StaticsVisibleCache::fast_path(Some(cache), empty));
+        assert!(!super::StaticsVisibleCache::fast_path(None, empty));
+        let mixed = super::StaticsVisibleCache { all_cells: false, ..cache };
+        assert!(!super::StaticsVisibleCache::fast_path(Some(mixed), empty));
+        let other_len = super::StaticsVisibleCache { len: 3, ..cache };
+        assert!(!super::StaticsVisibleCache::fast_path(Some(other_len), empty));
     }
 
     #[test]
