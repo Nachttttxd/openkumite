@@ -268,6 +268,29 @@ impl Data {
             .unwrap_or_default()
             .to_string()
     }
+
+    fn picture_ref(&self, path: &[&str]) -> &str {
+        path.iter()
+            .fold(&self.raw, |v, k| match k.parse::<usize>() {
+                Ok(i) => &v[i],
+                Err(_) => &v[*k],
+            })
+            .as_str()
+            .unwrap_or_default()
+    }
+
+    fn picture_index_ref(&self, path: &[&str], index: usize) -> &str {
+        path.iter().fold(&self.raw, |v, k| match k.parse::<usize>() {
+            Ok(i) => &v[i],
+            Err(_) => &v[*k],
+        })[index]
+            .as_str()
+            .unwrap_or_default()
+    }
+
+    fn name_ref(&self, model: usize) -> Option<&str> {
+        self.selections.get(&model).and_then(|&s| self.raw["select"]["quick"]["names"]["texts"][s].as_str())
+    }
 }
 
 /// The sound id the front end plays for `role` (roster.json `front_end.sounds`: FRONTEND.md 9).
@@ -394,6 +417,13 @@ pub fn progress() -> Progress {
     PROGRESS.lock().map_or_else(|e| e.into_inner().clone(), |p| p.clone())
 }
 
+fn with_progress<R>(f: impl FnOnce(&Progress) -> R) -> R {
+    match PROGRESS.lock() {
+        Ok(p) => f(&p),
+        Err(e) => f(&e.into_inner()),
+    }
+}
+
 pub fn set_progress(p: Progress) {
     match PROGRESS.lock() {
         Ok(mut g) => *g = p,
@@ -507,6 +537,10 @@ pub type Members = [[(i32, i32, i32); 2]; 2];
 
 /// One side's fighters: (roster index, costume).
 pub type Team = Vec<(usize, usize)>;
+
+fn shown_rows(picks: &[(usize, usize)], hover: Option<usize>) -> impl Iterator<Item = (usize, Option<usize>)> + '_ {
+    picks.iter().map(|&(i, costume)| (i, Some(costume))).chain(hover.map(|i| (i, None)))
+}
 
 /// A mode's run: who fights, the ladder, the score.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -1114,9 +1148,8 @@ impl Select {
         free.get(at % free.len().max(1)).copied()
     }
 
-    /// Side `k`'s characters shown: its picks (roster index, costume), then the one under its cursor (costume None).
-    fn shown(&self, d: &Data, roster: &Roster, p: &Progress, k: usize) -> Vec<(usize, Option<usize>)> {
-        let Some(side) = self.sides.get(k) else { return vec![] };
+    fn shown_hover(&self, d: &Data, roster: &Roster, p: &Progress, k: usize) -> Option<usize> {
+        let side = self.sides.get(k)?;
         let hover = (!side.done)
             .then(|| d.slots.get(side.cursor))
             .flatten()
@@ -1126,16 +1159,18 @@ impl Select {
             })
             .and_then(|c| roster.index_of(c))
             .filter(|i| !side.picks.iter().any(|q| q.0 == *i));
-        side.picks.iter().map(|q| (q.0, Some(q.1))).chain(hover.map(|i| (i, None))).collect()
+        hover
     }
 
-    /// The 3D characters standing now (FRONTEND.md 9): per side its last two of [`Select::shown`], as (slot = side + 2
+    /// The 3D characters standing now (FRONTEND.md 9): per side its last two shown rows, as (slot = side + 2
     /// * member, model record, picked).
     pub fn posers(&self, d: &Data, roster: &Roster, p: &Progress) -> Vec<(usize, usize, bool)> {
         let mut out = vec![];
         for k in (0..2).filter(|&k| self.sides[k].player.is_some()) {
-            let list = self.shown(d, roster, p, k);
-            for (j, &(i, costume)) in list.iter().skip(list.len().saturating_sub(2)).enumerate() {
+            let side = &self.sides[k];
+            let hover = self.shown_hover(d, roster, p, k);
+            let len = side.picks.len() + usize::from(hover.is_some());
+            for (j, (i, costume)) in shown_rows(&side.picks, hover).skip(len.saturating_sub(2)).enumerate() {
                 if let Some(&record) = roster.characters.get(i).and_then(|c| c.costumes.get(costume.unwrap_or(0)).or(c.costumes.first())) {
                     out.push((k + 2 * j, record, costume.is_some()));
                 }
@@ -2269,6 +2304,14 @@ fn music(d: &Data) -> Vec<(usize, String)> {
     list.iter().filter_map(|m| Some((m["bgm"].as_u64().filter(|&b| b != 254)? as usize, m["name"].as_str().unwrap_or_default().to_string()))).collect()
 }
 
+fn music_track(d: &Data, index: usize) -> Option<(usize, &str)> {
+    music_track_at(d.endings.as_ref()?.raw["theater"]["music"].as_array()?, index)
+}
+
+fn music_track_at(tracks: &[Value], index: usize) -> Option<(usize, &str)> {
+    tracks.iter().filter_map(|m| Some((m["bgm"].as_u64().filter(|&b| b != 254)? as usize, m["name"].as_str().unwrap_or_default()))).nth(index)
+}
+
 /// The stage select's rows shown at once.
 const STAGE_ROWS: usize = 11;
 
@@ -2999,7 +3042,6 @@ fn draw_select(painter: &egui::Painter, v: &View, art: &Art, d: &Data, roster: &
     // (a pick's costume's: Kuma's PANDA; one under the cursor its costume 0's)
     let model = |(i, costume): (usize, usize)| roster.characters.get(i).and_then(|c| c.costumes.get(costume)).copied();
     let picked = |q: (usize, usize)| model(q).map_or(body(q.0), |m| d.body(m, body(q.0)));
-    let shown = |k: usize| -> Vec<usize> { s.shown(d, roster, p, k).into_iter().map(|(i, c)| c.map_or(first_body(d, body(i)), |c| picked((i, c)))).collect() };
     // (the 3D characters stand in front of the lightning, behind the rest)
     crate::debug::mark_under(painter);
     let frame = sel["frame"]["picture"].as_str().unwrap_or_default();
@@ -3024,13 +3066,13 @@ fn draw_select(painter: &egui::Painter, v: &View, art: &Art, d: &Data, roster: &
             for m in 0..members {
                 let (x, y) = (num(&f["x"][2 * k + m]), num(&f["y"]));
                 let (file, level, grey) = match (side.picks.get(m), quick_hover(d, roster, p, s, k)) {
-                    (Some(q), _) => (d.picture(&["select", "faces", &picked(*q).to_string()]), 128.0, Some(num(&fr["picked"]))),
+                    (Some(q), _) => (d.picture_index_ref(&["select", "faces"], picked(*q)), 128.0, Some(num(&fr["picked"]))),
                     (None, Some(Some(c))) if m == n => {
                         let same = side.picks.first().is_some_and(|q| body(q.0) == c);
-                        (d.picture(&["select", "faces", &first_body(d, c).to_string()]), if same { num(&fr["same"]) } else { 128.0 }, Some(pulse))
+                        (d.picture_index_ref(&["select", "faces"], first_body(d, c)), if same { num(&fr["same"]) } else { 128.0 }, Some(pulse))
                     }
-                    (None, Some(None)) if m == n => (d.picture(&["select", "random_face"]), 128.0, Some(pulse)),
-                    _ => (d.picture(&["select", "random_face"]), 128.0, None),
+                    (None, Some(None)) if m == n => (d.picture_ref(&["select", "random_face"]), 128.0, Some(pulse)),
+                    _ => (d.picture_ref(&["select", "random_face"]), 128.0, None),
                 };
                 lit(painter, v, art, &file, [x, y, size, size], level);
                 for b in fr["bars"].as_array().into_iter().flatten().filter(|_| grey.is_some()) {
@@ -3050,9 +3092,9 @@ fn draw_select(painter: &egui::Painter, v: &View, art: &Art, d: &Data, roster: &
             continue;
         }
         let mut face = match slot.character {
-            None => d.picture(&["select", "random_face"]),
-            Some(c) if d.selectable(p.stage, c) && roster.by_id(c).is_some() => d.picture(&["select", "faces", &first_body(d, c).to_string()]),
-            Some(_) => d.picture(&["select", "locked_face"]),
+            None => d.picture_ref(&["select", "random_face"]),
+            Some(c) if d.selectable(p.stage, c) && roster.by_id(c).is_some() => d.picture_index_ref(&["select", "faces"], first_body(d, c)),
+            Some(_) => d.picture_ref(&["select", "locked_face"]),
         };
         let mut l = level("normal");
         if let Some(j) = (0..2).find(|&j| s.sides[j].player.is_some() && !s.sides[j].done && s.sides[j].cursor == k) {
@@ -3061,28 +3103,27 @@ fn draw_select(painter: &egui::Painter, v: &View, art: &Art, d: &Data, roster: &
                 l = level("picked");
             }
             if let (None, Some(c)) = (slot.character, s.roll(d, roster, p, j)) {
-                face = d.picture(&["select", "faces", &first_body(d, c).to_string()]);
+                face = d.picture_index_ref(&["select", "faces"], first_body(d, c));
             }
         }
         lit(painter, v, art, &face, [slot.x, slot.y + dy, size, size], l);
     }
     for k in (0..2).filter(|&k| s.sides[k].player.is_some()) {
-        let list = shown(k);
+        let side = &s.sides[k];
+        let hover = s.shown_hover(d, roster, p, k);
+        let list_len = side.picks.len() + usize::from(hover.is_some());
         // QUICK SELECT: no plates but the members' names at the lines' points (0x3BEAB0), side 0's ending there, side
         // 1's from there; the member being picked blinking, the cursor on the first pick's character SELECTED
         if quick {
             let (q, nm) = (&sel["quick"], &sel["quick"]["names"]);
-            let side = &s.sides[k];
             let one = matches!(s.mode, ONE_ARCADE | ONE_VS);
-            let name = |c: usize| nm["texts"][c * 8].as_str().unwrap_or_default().to_string();
+            let name = |c: usize| nm["texts"][c * 8].as_str().unwrap_or_default();
             let picking = if s.frame & int(&nm["blink"][0]) as u32 == 0 { int(&nm["blink"][1]) } else { int(&nm["colour"]) };
             for m in 0..if one { 1 } else { 2 } {
                 let next = m == side.picks.len();
                 let (text, colour) = match (side.picks.get(m), quick_hover(d, roster, p, s, k)) {
-                    (Some(q), _) => (model(*q).and_then(|m| d.name(m)).unwrap_or_else(|| name(body(q.0))), int(&nm["colour"])),
-                    (None, Some(Some(c))) if next && m == 1 && side.picks.first().is_some_and(|q| body(q.0) == c) => {
-                        (nm["selected"][0].as_str().unwrap_or_default().to_string(), int(&nm["selected"][1]))
-                    }
+                    (Some(q), _) => (model(*q).and_then(|m| d.name_ref(m)).unwrap_or_else(|| name(body(q.0))), int(&nm["colour"])),
+                    (None, Some(Some(c))) if next && m == 1 && side.picks.first().is_some_and(|q| body(q.0) == c) => (nm["selected"][0].as_str().unwrap_or_default(), int(&nm["selected"][1])),
                     (None, Some(Some(c))) if next => (name(c), picking),
                     (None, Some(None)) if next => match s.roll(d, roster, p, k) {
                         Some(c) => (name(c), picking),
@@ -3098,9 +3139,9 @@ fn draw_select(painter: &egui::Painter, v: &View, art: &Art, d: &Data, roster: &
             }
         }
         let plates = if quick { 0 } else { sel["plates"][k].as_array().map_or(0, Vec::len) };
-        for (j, &b) in list.iter().skip(list.len().saturating_sub(plates)).enumerate() {
+        for (j, b) in shown_rows(&side.picks, hover).map(|(i, costume)| costume.map_or(first_body(d, body(i)), |costume| picked((i, costume)))).skip(list_len.saturating_sub(plates)).enumerate() {
             let at = &sel["plates"][k][j];
-            sprite(painter, v, art, &d.picture(&["hud", "plates", &b.to_string(), "picture"]), num(&at[0]), num(&at[1]), Color32::WHITE);
+            sprite(painter, v, art, d.raw["hud"]["plates"][b]["picture"].as_str().unwrap_or_default(), num(&at[0]), num(&at[1]), Color32::WHITE);
         }
         // "1ST" while the side has no pick (0x3CC660), "2ND" once `second_after` frames after a pick passed while
         // its partner's place stands nobody (0x3CB4B4); neither in 1 ON 1 (modes 5, 6; 1ST shows in 6); the number
@@ -3109,7 +3150,7 @@ fn draw_select(painter: &egui::Painter, v: &View, art: &Art, d: &Data, roster: &
         let side = &s.sides[k];
         let first = side.picks.is_empty() && s.mode != ONE_ARCADE;
         let second =
-            !side.picks.is_empty() && !matches!(s.mode, ONE_ARCADE | ONE_VS) && s.frame >= side.since + int(&o["second_after"]) as u32 && list.len() <= side.picks.len() && o["second"].is_string();
+            !side.picks.is_empty() && !matches!(s.mode, ONE_ARCADE | ONE_VS) && s.frame >= side.since + int(&o["second_after"]) as u32 && list_len <= side.picks.len() && o["second"].is_string();
         // (none with QUICK SELECT: 0x3CC654)
         if !side.done && (first || second) && !quick {
             let text = if first { o["text"].as_str() } else { o["second"].as_str() }.unwrap_or_default();
@@ -3140,7 +3181,7 @@ fn draw_select(painter: &egui::Painter, v: &View, art: &Art, d: &Data, roster: &
         let (Some(player), false, Some(slot)) = (side.player, side.done, d.slots.get(side.cursor)) else { continue };
         let (x, y) = (slot.x, slot.y + dy);
         lit(painter, v, art, sel["cursors"][k].as_str().unwrap_or_default(), [x + num(&r[0]), y + num(&r[1]), num(&r[2]), num(&r[3])], level);
-        let tag = if player == k { d.picture(&["select", "tags", &k.to_string()]) } else { d.picture(&["select", "tags", "6"]) };
+        let tag = d.picture_index_ref(&["select", "tags"], if player == k { k } else { 6 });
         sprite(painter, v, art, &tag, x + num(&sel["tag_dx"][k]), y + num(&sel["tag_dy"]), Color32::WHITE);
     }
     // the side nobody plays: INSERT COIN, or the credits, while the frame has `show_mask`'s bits (`select.insert`, from
@@ -5152,10 +5193,12 @@ pub fn draw_practice_hud(painter: &egui::Painter, v: &View, art: &Art, d: &Data,
     if p.value(d, "ATTACK DATA") == Some(1) {
         let t = &h["total"];
         for (k, total) in p.total.iter().enumerate() {
-            chrome(painter, v, art, d, &format!("TOTAL DMG:{total}"), num(&t["x"][k]), num(&t["y"]), Some(int(&t["colour"])), num(&t["size"]));
+            chrome_from_chars(painter, v, art, d, &|| practice_total_chars(*total), num(&t["x"][k]), num(&t["y"]), Some(int(&t["colour"])), num(&t["size"]));
         }
         let (dmg, base) = p.last;
-        at(&h["damage"], &format!("DMG:{dmg} ({:03}%)", if base > 0 { dmg * 100 / base } else { 0 }));
+        let percent = if base > 0 { dmg * 100 / base } else { 0 };
+        let t = &h["damage"];
+        chrome_from_chars(painter, v, art, d, &|| practice_damage_chars(dmg, percent), num(&t["xy"][0]), num(&t["xy"][1]), Some(int(&t["colour"])), num(&t["size"]));
     }
     // (the demo's states print neither, 0x379824 being state 0's)
     if p.demo.state == 0 {
@@ -5881,8 +5924,8 @@ pub fn tag_brawl_hud(painter: &egui::Painter, v: &View, art: &Art, d: &Data, g: 
     let [round, _, fight] = if g.round == 1 { kumite_game::bout::CALL_FIRST } else { kumite_game::bout::CALL_OTHER };
     let f = g.phase_frame;
     match g.phase {
-        TagPhase::Call if f >= fight.saturating_sub(44) => banner(painter, v, art, d, "ready", 0),
-        TagPhase::Call if f >= round + 5 => banner(painter, v, art, d, "round", g.round),
+        TagPhase::Call if f >= fight.saturating_sub(44) => hud_banner(painter, v, art, d, "ready", 0),
+        TagPhase::Call if f >= round + 5 => hud_banner(painter, v, art, d, "round", g.round),
         TagPhase::RoundOver { .. } => {
             let key = match ko {
                 Some(Announcement::TimeUp) => "time_up",
@@ -5890,15 +5933,19 @@ pub fn tag_brawl_hud(painter: &egui::Painter, v: &View, art: &Art, d: &Data, g: 
                 Some(Announcement::DoubleKo) => "double_ko",
                 _ => "ko",
             };
-            banner(painter, v, art, d, key, 0);
+            hud_banner(painter, v, art, d, key, 0);
         }
         TagPhase::Result { winner } | TagPhase::MatchOver { winner } => match winner {
-            None => banner(painter, v, art, d, "draw", 0),
+            None => hud_banner(painter, v, art, d, "draw", 0),
             // one team with players: YOU WIN / YOU LOSE; else who won
-            Some(w) if info.humans.iter().filter(|&&h| h).count() == 1 => banner(painter, v, art, d, if info.humans[w] { "you_win" } else { "you_lose" }, 0),
+            Some(w) if info.humans.iter().filter(|&&h| h).count() == 1 => hud_banner(painter, v, art, d, if info.humans[w] { "you_win" } else { "you_lose" }, 0),
             Some(w) => {
-                let name = if g.wins.len() == 2 { format!("TEAM {}", w + 1) } else { info.names[w].clone() };
-                font(painter, v, art, d, &format!("{name} WINS"), W / 2.0, 190.0, 0.6, Color32::WHITE);
+                if g.wins.len() == 2 {
+                    font_from_chars(painter, v, art, d, || "TEAM ".chars().chain(IntegerChars::unsigned((w + 1) as u64)).chain(" WINS".chars()), W / 2.0, 190.0, 0.6, Color32::WHITE);
+                } else {
+                    let name = &info.names[w];
+                    font_from_chars(painter, v, art, d, || name.chars().chain(" WINS".chars()), W / 2.0, 190.0, 0.6, Color32::WHITE);
+                }
             }
         },
         _ => {}
@@ -6057,6 +6104,377 @@ pub fn ball_hud(painter: &egui::Painter, v: &View, art: &Art, d: &Data, gauges: 
     }
 }
 
+/// Borrow BowlScene's localized text (or fallback) without the owned String returned by BowlScene::text.
+fn bowl_text<'a>(scene: &'a kumite_game::bowl::BowlScene, key: &str, fallback: &'a str) -> &'a str {
+    bowl_text_from(&scene.texts, key, fallback)
+}
+
+fn bowl_text_from<'a>(texts: &'a std::collections::BTreeMap<String, Value>, key: &str, fallback: &'a str) -> &'a str {
+    texts.get(key).and_then(Value::as_str).unwrap_or(fallback)
+}
+
+struct BowlOrdinalChars<'a> {
+    template: &'a str,
+    ordinal: &'a str,
+    template_at: usize,
+    ordinal_at: usize,
+    in_ordinal: bool,
+}
+
+impl Iterator for BowlOrdinalChars<'_> {
+    type Item = char;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            if self.in_ordinal {
+                if self.ordinal_at == self.ordinal.len() {
+                    self.in_ordinal = false;
+                    continue;
+                }
+                let rest = self.ordinal.get(self.ordinal_at..)?;
+                let ch = rest.chars().next()?;
+                self.ordinal_at += ch.len_utf8();
+                return Some(ch);
+            }
+            let rest = self.template.get(self.template_at..)?;
+            if rest.starts_with("%s") {
+                self.template_at += 2;
+                self.ordinal_at = 0;
+                self.in_ordinal = true;
+            } else {
+                let ch = rest.chars().next()?;
+                self.template_at += ch.len_utf8();
+                return Some(ch);
+            }
+        }
+    }
+}
+
+struct BowlRankChars<'a> {
+    chars: BowlOrdinalChars<'a>,
+    score: u16,
+    pending: [Option<char>; 2],
+    score_chars: Option<IntegerChars>,
+    score_padding: usize,
+}
+
+fn bowl_rank_chars<'a>(template: &'a str, ordinal: &'a str, score: u16) -> BowlRankChars<'a> {
+    BowlRankChars { chars: BowlOrdinalChars { template, ordinal, template_at: 0, ordinal_at: 0, in_ordinal: false }, score, pending: [None; 2], score_chars: None, score_padding: 0 }
+}
+
+impl BowlRankChars<'_> {
+    fn next_input(&mut self) -> Option<char> {
+        let first = self.pending[0];
+        self.pending = [self.pending[1], None];
+        first.or_else(|| self.chars.next())
+    }
+
+    fn score(&mut self) {
+        self.score_padding = 3usize.saturating_sub(decimal_digits(u32::from(self.score)));
+        self.score_chars = Some(IntegerChars::unsigned(u64::from(self.score)));
+    }
+}
+
+impl Iterator for BowlRankChars<'_> {
+    type Item = char;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            if self.score_padding > 0 {
+                self.score_padding -= 1;
+                return Some(' ');
+            }
+            if let Some(ch) = self.score_chars.as_mut().and_then(Iterator::next) {
+                return Some(ch);
+            }
+            self.score_chars = None;
+
+            let first = self.next_input()?;
+            if first != '%' {
+                return Some(first);
+            }
+            let second = self.next_input();
+            let third = second.and_then(|_| self.next_input());
+            if second == Some('3') && third == Some('d') {
+                self.score();
+            } else {
+                if let Some(second) = second {
+                    self.pending[0] = Some(second);
+                    self.pending[1] = third;
+                }
+                return Some('%');
+            }
+        }
+    }
+}
+
+fn bowlers_or_defaults<'a>(saved: Option<&'a [kumite_game::bowl::Record]>, defaults: &'a [kumite_game::bowl::Record]) -> &'a [kumite_game::bowl::Record] {
+    saved.unwrap_or(defaults)
+}
+
+fn bowl_face_picture(raw: &Value, body: usize) -> &str {
+    raw["select"]["faces"][body].as_str().unwrap_or_default()
+}
+
+fn bowl_record_name_chars(name: &str, preview: Option<char>) -> impl Iterator<Item = char> + '_ {
+    name.chars().chain(preview)
+}
+
+/// Draw Bowl chrome text through the existing row/glyph streaming path instead of collecting a font row Vec.
+/// Stream the game's printf grammar without allocating its output.
+struct PrintfChars<'a> {
+    rest: &'a str,
+    args: PrintfArgs<'a>,
+    arg_at: usize,
+    pending: [char; 18],
+    pending_at: usize,
+    pending_len: usize,
+}
+
+enum PrintfArgs<'a> {
+    Single(Option<u32>),
+    Slice(&'a [u32]),
+}
+
+fn printf_chars(fmt: &str, arg: u32) -> PrintfChars<'_> {
+    PrintfChars { rest: fmt, args: PrintfArgs::Single(Some(arg)), arg_at: 0, pending: ['\0'; 18], pending_at: 0, pending_len: 0 }
+}
+
+fn printf_args_chars<'a>(fmt: &'a str, args: &'a [u32]) -> PrintfChars<'a> {
+    PrintfChars { rest: fmt, args: PrintfArgs::Slice(args), arg_at: 0, pending: ['\0'; 18], pending_at: 0, pending_len: 0 }
+}
+
+impl Iterator for PrintfChars<'_> {
+    type Item = char;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.pending_at < self.pending_len {
+            let c = self.pending[self.pending_at];
+            self.pending_at += 1;
+            return Some(c);
+        }
+        let c = self.rest.chars().next()?;
+        self.rest = &self.rest[c.len_utf8()..];
+        if c != '%' {
+            return Some(c);
+        }
+        let spec = self.rest;
+        let digits = spec.find(|c: char| !c.is_ascii_digit()).unwrap_or(spec.len());
+        let conv = spec[digits..].chars().next();
+        if !matches!(conv, Some('d' | 'D' | 'x')) {
+            return Some('%');
+        }
+        let value = match &mut self.args {
+            PrintfArgs::Single(arg) => arg.take().unwrap_or(0),
+            PrintfArgs::Slice(args) => {
+                let value = args.get(self.arg_at).copied().unwrap_or(0);
+                self.arg_at += 1;
+                value
+            }
+        };
+        let radix = if conv == Some('x') { 16 } else { 10 };
+        let mut value = value;
+        let mut number = [0; 10];
+        let mut number_len = 0;
+        loop {
+            let digit = (value % radix) as u8;
+            number[number_len] = if digit < 10 { b'0' + digit } else { b'a' + digit - 10 };
+            number_len += 1;
+            value /= radix;
+            if value == 0 {
+                break;
+            }
+        }
+        let width = spec[..digits].parse::<usize>().unwrap_or(0).min(8);
+        let pad = if spec.starts_with('0') { '0' } else { ' ' };
+        let padding = width.saturating_sub(number_len);
+        self.pending[..padding].fill(pad);
+        for (i, digit) in number[..number_len].iter().rev().enumerate() {
+            self.pending[padding + i] = char::from(*digit);
+        }
+        self.pending_at = 0;
+        self.pending_len = padding + number_len;
+        self.rest = &spec[digits + 1..];
+        self.next()
+    }
+}
+
+fn decimal_digits(mut value: u32) -> usize {
+    let mut digits = 1;
+    while value >= 10 {
+        value /= 10;
+        digits += 1;
+    }
+    digits
+}
+
+fn font_glyphs_from(chars: impl Iterator<Item = char>) -> impl Iterator<Item = char> {
+    chars.flat_map(char::to_uppercase).map(|c| if matches!(c, '´' | '`') { '\'' } else { c })
+}
+
+/// Draw the chrome font from a repeatable character stream, matching `font_in` without its row/text allocations.
+fn font_from_chars<I, F>(painter: &egui::Painter, v: &View, art: &Art, d: &Data, chars: F, x: f32, y: f32, scale: f32, tint: Color32)
+where
+    I: Iterator<Item = char>,
+    F: Fn() -> I,
+{
+    let v = &v.side(sv([x, 0.0, 0.0, 0.0])[0]);
+    let f = &d.raw["fonts"]["big"];
+    let picture = f["picture"].as_str().unwrap_or_default();
+    let Some((tex, [tw, th])) = art.pic(picture) else { return };
+    let (gw, gh) = (num(&f["glyph"][0]).max(1.0), num(&f["glyph"][1]).max(1.0));
+    let advance = |c: char| gw * scale * if "I1!.:'- ".contains(c) { 0.42 } else { 0.78 };
+    let normalized = || font_glyphs_from(chars());
+    let mut at = x - normalized().map(advance).sum::<f32>() / 2.0;
+    for c in normalized() {
+        let g = if c == '+' { '-' } else { c };
+        if let Some((r, k)) = f["rows"].as_array().into_iter().flatten().filter_map(Value::as_str).enumerate().find_map(|(r, row)| row.chars().position(|glyph| glyph == g).map(|k| (r, k))) {
+            let (u, vv) = (k as f32 * gw / tw as f32, r as f32 * gh / th as f32);
+            let uv = Rect::from_min_max(Pos2::new(u, vv), Pos2::new(u + gw / tw as f32, vv + gh / th as f32));
+            let [rx, ry, rw, rh] = sv([at - (gw * scale - advance(c)) / 2.0, y, gw * scale, gh * scale]);
+            let cell = v.rect(rx, ry, rw, rh);
+            painter.image(tex.id(), cell, uv, tint);
+            if c == '+' {
+                let m = cell.center() + egui::vec2(-0.14 * cell.width(), 0.13 * cell.height());
+                let turn = |p: Pos2| m + egui::vec2(m.y - p.y, p.x - m.x);
+                let mut mesh = egui::Mesh::with_texture(tex.id());
+                for (p, t) in [(cell.left_top(), uv.left_top()), (cell.right_top(), uv.right_top()), (cell.right_bottom(), uv.right_bottom()), (cell.left_bottom(), uv.left_bottom())] {
+                    mesh.vertices.push(egui::epaint::Vertex { pos: turn(p), uv: t, color: tint });
+                }
+                mesh.indices.extend([0, 1, 2, 0, 2, 3]);
+                painter.add(egui::Shape::mesh(mesh));
+            }
+        }
+        at += advance(c);
+    }
+}
+
+fn signed_zero_padded(value: i64, width: usize) -> impl Iterator<Item = char> {
+    let negative = value < 0;
+    let digits = IntegerChars::unsigned(value.unsigned_abs());
+    let digit_count = digits.bytes.len() - digits.at;
+    let zeroes = width.saturating_sub(digit_count + usize::from(negative));
+    negative.then_some('-').into_iter().chain(std::iter::repeat('0').take(zeroes)).chain(digits)
+}
+
+fn practice_total_chars(total: i32) -> impl Iterator<Item = char> {
+    "TOTAL DMG:".chars().chain(IntegerChars::signed(i64::from(total)))
+}
+
+fn practice_damage_chars(damage: i32, percent: i32) -> impl Iterator<Item = char> {
+    "DMG:".chars().chain(IntegerChars::signed(i64::from(damage))).chain(" (".chars()).chain(signed_zero_padded(i64::from(percent), 3)).chain("%)".chars())
+}
+
+struct IntegerChars {
+    bytes: [u8; 20],
+    at: usize,
+}
+
+impl IntegerChars {
+    fn unsigned(mut value: u64) -> Self {
+        let mut bytes = [0; 20];
+        let mut at = bytes.len();
+        loop {
+            at -= 1;
+            bytes[at] = b'0' + (value % 10) as u8;
+            value /= 10;
+            if value == 0 {
+                break;
+            }
+        }
+        Self { bytes, at }
+    }
+
+    fn signed(value: i64) -> Self {
+        let mut chars = Self::unsigned(value.unsigned_abs());
+        if value < 0 {
+            chars.at -= 1;
+            chars.bytes[chars.at] = b'-';
+        }
+        chars
+    }
+}
+
+impl Iterator for IntegerChars {
+    type Item = char;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let byte = *self.bytes.get(self.at)?;
+        self.at += 1;
+        Some(char::from(byte))
+    }
+}
+
+fn chrome_glyph_place(rows: &Value, glyph: char) -> Option<(usize, usize)> {
+    rows.as_array().into_iter().flatten().filter_map(Value::as_str).enumerate().find_map(|(row, text)| text.chars().position(|c| c == glyph).map(|column| (row, column)))
+}
+
+/// Draw chrome-font characters without collecting `fonts.big.rows`; `chars` can be replayed for wide-HUD layout.
+fn chrome_from_chars<I>(painter: &egui::Painter, v: &View, art: &Art, d: &Data, chars: &dyn Fn() -> I, x: f32, y: f32, colour: Option<usize>, size: f32) -> f32
+where
+    I: Iterator<Item = char>,
+{
+    if v.wide > 0.0 {
+        let end = chrome_from_chars(&painter.with_clip_rect(Rect::NOTHING), &v.side(x), art, d, chars, x, y, colour, size);
+        let mid = if x < W / 2.0 && end > W / 2.0 { W / 2.0 } else { (x + end) / 2.0 };
+        return chrome_from_chars(painter, &v.side(sv([mid, 0.0, 0.0, 0.0])[0]), art, d, chars, x, y, colour, size);
+    }
+    let f = &d.raw["fonts"]["big"];
+    let rows = &f["rows"];
+    let picture = colour.and_then(|c| f["colours"][c].as_str()).or(f["picture"].as_str()).unwrap_or_default();
+    let Some((tex, [tw, th])) = art.pic(picture) else { return x };
+    let (gw, gh, scale) = (num(&f["glyph"][0]).max(1.0), num(&f["glyph"][1]).max(1.0), size / 10.0);
+    let per_row = rows.as_array().into_iter().flatten().find_map(Value::as_str).map_or(1, |row| row.chars().count());
+    let mut at = x;
+    for c in chars() {
+        let place = chrome_glyph_place(rows, c);
+        if c == 'A' {
+            at -= num(&f["kern_a"]) * scale;
+        }
+        if let Some((row, column)) = place.filter(|_| c != ' ') {
+            let (u, vv) = (column as f32 * gw / tw as f32, row as f32 * gh / th as f32);
+            let uv = Rect::from_min_max(Pos2::new(u, vv), Pos2::new(u + gw / tw as f32, vv + gh / th as f32));
+            let [rx, ry, rw, rh] = sv([at, y + num(&f["foot_dy"]), gw * scale, gh * scale]);
+            painter.image(tex.id(), v.rect(rx, ry, rw, rh), uv, Color32::WHITE);
+        }
+        let (row, column) = place.unwrap_or((0, 0));
+        at += num(&f["advance"][row * per_row + column]) * scale;
+    }
+    at
+}
+
+fn hud_banner(painter: &egui::Painter, v: &View, art: &Art, d: &Data, key: &str, n: u32) {
+    let b = &d.raw["hud"]["banners"][key];
+    let text = b["text"].as_str().unwrap_or_default();
+    chrome_from_chars(painter, v, art, d, &|| printf_chars(text, n), num(&b["x"]), num(&b["y"]), Some(int(&b["colour"])), b["size"].as_f64().map_or(10.0, |s| s as f32));
+}
+
+fn bowl_chrome(painter: &egui::Painter, v: &View, art: &Art, d: &Data, text: &str, x: f32, y: f32, colour: Option<usize>, size: f32) -> f32 {
+    chrome_from_chars(painter, v, art, d, &|| text.chars(), x, y, colour, size)
+}
+
+fn bowl_chrome_chars<I: Iterator<Item = char>>(painter: &egui::Painter, v: &View, art: &Art, d: &Data, chars: &dyn Fn() -> I, x: f32, y: f32, colour: Option<usize>, size: f32) -> f32 {
+    chrome_from_chars(painter, v, art, d, chars, x, y, colour, size)
+}
+
+/// Match String::replace("%C", hand) while yielding characters without allocating the replaced String.
+fn bowl_hand_chars(text: &str, hand: char) -> impl Iterator<Item = char> + '_ {
+    let mut parts = text.split("%C");
+    let mut part = parts.next().unwrap_or_default().chars();
+    let mut insert_hand = false;
+    std::iter::from_fn(move || loop {
+        if insert_hand {
+            insert_hand = false;
+            return Some(hand);
+        }
+        if let Some(ch) = part.next() {
+            return Some(ch);
+        }
+        part = parts.next()?.chars();
+        insert_hand = true;
+    })
+}
+
 /// Tekken Bowl's HUD (OpenKumite's: the original's, 0x3E4BC0, and its gauges' sprites are not decoded): each player's
 /// score sheet (ten frames, the balls' marks, the running totals; the one bowling lit), the prompt and the meters of
 /// the throw's step (the spin meter between the hand's bounds, the power meter), SPEED in MPH (0x3EAC88) once the
@@ -6083,29 +6501,35 @@ pub fn bowl_hud(painter: &egui::Painter, v: &View, art: &Art, d: &Data, scene: &
         Phase::Throw(_) if b.rolled.is_none() => Some(3),
         _ => None,
     };
-    if let (Some(s), false) = (step, progress().bowl_off[0]) {
+    if let (Some(s), false) = (step, with_progress(|p| p.bowl_off[0])) {
         let ball = b.cards.get(b.current).map_or(0, |c| c.at().ball.min(2));
         help_line(painter, v, art, d, 93 + 4 * ball + s, 0);
     }
-    let text = |t: &str, x: f32, y: f32, colour: usize, size: f32| chrome(painter, v, art, d, t, x, y, Some(colour), size);
+    let text = |t: &str, x: f32, y: f32, colour: usize, size: f32| bowl_chrome(painter, v, art, d, t, x, y, Some(colour), size);
     // BOWL STYLE / SWITCH HANDS:R or L, 120 frames after SELECT switched the hand (0x3EBADC)
     if b.style > 0 {
-        text(&scene.text("bowl_style", "BOWL STYLE"), 239.0, 364.0, 15, 4.0);
-        text(&scene.text("switch_hands", "SWITCH HANDS:%C").replace("%C", if bowler.is_some_and(|p| p.left) { "L" } else { "R" }), 174.0, 384.0, 15, 5.0);
+        text(bowl_text(scene, "bowl_style", "BOWL STYLE"), 239.0, 364.0, 15, 4.0);
+        let hands = bowl_text(scene, "switch_hands", "SWITCH HANDS:%C");
+        let hand = if bowler.is_some_and(|p| p.left) { 'L' } else { 'R' };
+        bowl_chrome_chars(painter, v, art, d, &|| bowl_hand_chars(hands, hand), 174.0, 384.0, Some(15), 5.0);
     }
     // REPLAY while the slow replay after the roll plays, blinking (0x3EF348)
     if b.replay.on && b.replay.slow && b.replay.left == 0 && frame & 0x30 != 0 {
-        text(&scene.text("replay", "REPLAY"), 48.0, 412.0, 14, 5.0);
+        text(bowl_text(scene, "replay", "REPLAY"), 48.0, 412.0, 14, 5.0);
     }
     // SPEED from z 4000 on and over a spectator's K.O. (0x3EAD18): the mph's whole part, its hundredths, MPH; dashes
     // for a charge
     let past = b.rolled.is_some() && (b.ball.pos.z >= 4000.0 || matches!(b.phase, Phase::Charge(_)));
     if past && matches!(b.phase, Phase::Throw(_) | Phase::Charge(_) | Phase::Ko(_)) {
         let mph = b.mph();
-        let (whole, part) = if matches!(b.phase, Phase::Charge(_)) || b.speed <= 0.0 { (" --".into(), ".--".into()) } else { (format!("{:3}", mph / 100), format!(".{:02}", mph % 100)) };
         text("SPEED", 464.0, 396.0, 5, 4.0);
-        text(&whole, 448.0, 412.0, 5, 5.0);
-        text(&part, 512.0, 417.0, 5, 4.0);
+        if matches!(b.phase, Phase::Charge(_)) || b.speed <= 0.0 {
+            text(" --", 448.0, 412.0, 5, 5.0);
+            text(".--", 512.0, 417.0, 5, 4.0);
+        } else {
+            bowl_chrome_chars(painter, v, art, d, &|| printf_chars("%3d", mph / 100), 448.0, 412.0, Some(5), 5.0);
+            bowl_chrome_chars(painter, v, art, d, &|| printf_chars(".%02d", mph % 100), 512.0, 417.0, Some(5), 4.0);
+        }
         text("MPH", 564.0, 422.0, 5, 3.0);
     }
     // OVER CHARGED, blinking (0x3EB830)
@@ -6138,24 +6562,24 @@ pub fn bowl_results(painter: &egui::Painter, v: &View, art: &Art, d: &Data, scen
         for (m, body) in teams.get(p).into_iter().flatten().enumerate() {
             let x = 216.0 + 64.0 * m as f32;
             image(painter, v, art, "003_110.png", [x - 2.0, 62.0 + dy, 55.0, 56.0], Color32::WHITE);
-            image(painter, v, art, &d.picture(&["select", "faces", &body.to_string()]), [x, 64.0 + dy, 51.0, 52.0], Color32::WHITE);
+            image(painter, v, art, bowl_face_picture(&d.raw, *body), [x, 64.0 + dy, 51.0, 52.0], Color32::WHITE);
         }
-        chrome(painter, v, art, d, &format!("PLAYER{}", p + 1), 48.0, 116.0 + dy, Some(14), 5.0);
+        bowl_chrome_chars(painter, v, art, d, &|| "PLAYER".chars().chain(IntegerChars::unsigned((p + 1) as u64)), 48.0, 116.0 + dy, Some(14), 5.0);
         let (word, w, colour) = match b.winner() {
-            None => (scene.text("draw", "DRAW"), 70.0, 10),
-            Some(k) if k == p => (scene.text("winners", "WINNERS"), 115.0, if frame & 2 != 0 { 2 } else { 11 }),
-            Some(_) => (scene.text("losers", "LOSERS"), 101.0, 12),
+            None => (bowl_text(scene, "draw", "DRAW"), 70.0, 10),
+            Some(k) if k == p => (bowl_text(scene, "winners", "WINNERS"), 115.0, if frame & 2 != 0 { 2 } else { 11 }),
+            Some(_) => (bowl_text(scene, "losers", "LOSERS"), 101.0, 12),
         };
-        chrome(painter, v, art, d, &word, 472.0 - w, 78.0 + dy, Some(colour), 8.0);
-        chrome(painter, v, art, d, &format!("{:3}", card.total()), 415.0, 110.0 + dy, Some(colour), 8.0);
+        bowl_chrome(painter, v, art, d, &word, 472.0 - w, 78.0 + dy, Some(colour), 8.0);
+        bowl_chrome_chars(painter, v, art, d, &|| printf_chars("%3d", u32::from(card.total())), 415.0, 110.0 + dy, Some(colour), 8.0);
         bowl_card_of(painter, v, art, d, b, p, [36.0, 128.0 + dy], frame);
         if let Some(place) = placed.get(p).copied().flatten().filter(|&k| k < 5 && frame & 0x30 != 0) {
             let c = Some(if frame & 2 != 0 { 11 } else { 2 });
             if frame & 0x40 != 0 {
-                chrome(painter, v, art, d, &scene.text("new", "NEW"), 97.0, 78.0 + dy, c, 4.0);
-                chrome(painter, v, art, d, &scene.text("record", "RECORD!"), 63.0, 96.0 + dy, c, 4.0);
+                bowl_chrome(painter, v, art, d, bowl_text(scene, "new", "NEW"), 97.0, 78.0 + dy, c, 4.0);
+                bowl_chrome(painter, v, art, d, bowl_text(scene, "record", "RECORD!"), 63.0, 96.0 + dy, c, 4.0);
             } else {
-                chrome(painter, v, art, d, ["1ST", "2ND", "3RD", "4TH", "5TH"][place], 91.0, 84.0 + dy, c, 5.0);
+                bowl_chrome(painter, v, art, d, ["1ST", "2ND", "3RD", "4TH", "5TH"][place], 91.0, 84.0 + dy, c, 5.0);
             }
         }
     }
@@ -6185,15 +6609,12 @@ pub fn bowl_records(
     cursor: Option<usize>,
     frame: u64,
 ) {
-    let mut list = list.to_vec();
-    let letters = record_letters(d);
-    if let (Some(k), Some(c)) = (new, cursor) {
-        if let (Some(r), true) = (list.get_mut(k), frame & 0x10 == 0) {
-            r.name.push(letters.get(c).copied().unwrap_or(' '));
-        }
-    }
-    bowl_top(painter, v, art, d, scene, &list, new, 255);
-    chrome(painter, v, art, d, &scene.text("king", "THE KING OF IRONBOWL"), 112.0, 40.0, Some(15), 5.0);
+    let preview = match (new, cursor) {
+        (Some(k), Some(c)) if frame & 0x10 == 0 && list.get(k).is_some() => Some((k, d.raw["records"]["letters"].as_str().unwrap_or_default().chars().nth(c).unwrap_or(' '))),
+        _ => None,
+    };
+    bowl_top_preview(painter, v, art, d, scene, list, new, 255, preview);
+    bowl_chrome(painter, v, art, d, bowl_text(scene, "king", "THE KING OF IRONBOWL"), 112.0, 40.0, Some(15), 5.0);
     if cursor.is_none() {
         exit_start(painter, v, art, d);
     }
@@ -6203,7 +6624,7 @@ pub fn bowl_records(
 fn exit_start(painter: &egui::Painter, v: &View, art: &Art, d: &Data) {
     let h = &d.raw["help"]["band"]["rect"];
     Art::shade(painter, v, sv([num(&h[0]), 419.0, num(&h[2]), 48.0]), [rgba(&d.raw["help"]["band"]["colour"]); 4]);
-    chrome(painter, v, art, d, "EXIT:START", 72.0, 440.0, Some(5), 4.0);
+    bowl_chrome(painter, v, art, d, "EXIT:START", 72.0, 440.0, Some(5), 4.0);
 }
 
 /// TOP 5 BOWLERS from the Bowl pause (0x3F3118): over the hall as it stands, with no shade of its own; the row under
@@ -6211,6 +6632,21 @@ fn exit_start(painter: &egui::Painter, v: &View, art: &Art, d: &Data) {
 /// (or EXIT:START with the help off); `sheet` (the frame): the cursor's record's SCORE SHEET instead of the list.
 #[allow(clippy::too_many_arguments)]
 pub fn bowl_pause_top(painter: &egui::Painter, v: &View, art: &Art, d: &Data, scene: &kumite_game::bowl::BowlScene, list: &[kumite_game::bowl::Record], cursor: usize, sheet: Option<u64>) {
+    bowl_pause_top_body(painter, v, art, d, scene, list, cursor, sheet);
+    bowl_pause_top_help(painter, v, art, d, scene, with_progress(|p| p.setting(d, HELP_ROW) != 0));
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn bowl_pause_top_from_progress(painter: &egui::Painter, v: &View, art: &Art, d: &Data, scene: &kumite_game::bowl::BowlScene, cursor: usize, sheet: Option<u64>) {
+    with_progress(|p| {
+        let list = bowlers_or_defaults(p.bowlers.as_deref(), &scene.records.defaults);
+        bowl_pause_top_body(painter, v, art, d, scene, list, cursor, sheet);
+        bowl_pause_top_help(painter, v, art, d, scene, p.setting(d, HELP_ROW) != 0);
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn bowl_pause_top_body(painter: &egui::Painter, v: &View, art: &Art, d: &Data, scene: &kumite_game::bowl::BowlScene, list: &[kumite_game::bowl::Record], cursor: usize, sheet: Option<u64>) {
     match (sheet, list.get(cursor)) {
         (Some(frame), Some(r)) => bowl_sheet(painter, v, art, d, scene, r, cursor, frame),
         _ => {
@@ -6218,8 +6654,11 @@ pub fn bowl_pause_top(painter: &egui::Painter, v: &View, art: &Art, d: &Data, sc
             bowl_top(painter, v, art, d, scene, list, None, 0);
         }
     }
-    chrome(painter, v, art, d, &scene.text("king", "THE KING OF IRONBOWL"), 112.0, 40.0, Some(15), 5.0);
-    if progress().setting(d, HELP_ROW) != 0 {
+    bowl_chrome(painter, v, art, d, bowl_text(scene, "king", "THE KING OF IRONBOWL"), 112.0, 40.0, Some(15), 5.0);
+}
+
+fn bowl_pause_top_help(painter: &egui::Painter, v: &View, art: &Art, d: &Data, scene: &kumite_game::bowl::BowlScene, help: bool) {
+    if help {
         help_line(painter, v, art, d, 109, 0);
     } else {
         exit_start(painter, v, art, d);
@@ -6233,7 +6672,7 @@ pub fn bowl_pause_top(painter: &egui::Painter, v: &View, art: &Art, d: &Data, sc
 #[allow(clippy::too_many_arguments)]
 fn bowl_sheet(painter: &egui::Painter, v: &View, art: &Art, d: &Data, scene: &kumite_game::bowl::BowlScene, r: &kumite_game::bowl::Record, place: usize, frame: u64) {
     use kumite_sim::bowl::Mark;
-    chrome(painter, v, art, d, &scene.text("score_sheet", "SCORE SHEET"), 203.0, 80.0, Some(10), 5.0);
+    bowl_chrome(painter, v, art, d, bowl_text(scene, "score_sheet", "SCORE SHEET"), 203.0, 80.0, Some(10), 5.0);
     let colour = match r.score {
         300.. => [11, 2][usize::from(frame & 2 != 0)],
         230.. => 11,
@@ -6241,23 +6680,23 @@ fn bowl_sheet(painter: &egui::Painter, v: &View, art: &Art, d: &Data, scene: &ku
         100.. => 9,
         _ => 21,
     };
-    let ordinal = scene.texts.get("ordinals").and_then(|o| o.get(place)).and_then(|o| o.as_str()).unwrap_or_default().to_string();
-    let rank = scene.text("rank", "RANK %s:%3d").replace("%s", &ordinal).replace("%3d", &format!("{:3}", r.score));
-    chrome(painter, v, art, d, &rank, 106.0, 212.0, Some(colour), 8.0);
+    let ordinal = scene.texts.get("ordinals").and_then(|o| o.get(place)).and_then(Value::as_str).unwrap_or_default();
+    let rank = bowl_text(scene, "rank", "RANK %s:%3d");
+    bowl_chrome_chars(painter, v, art, d, &|| bowl_rank_chars(rank, ordinal, r.score), 106.0, 212.0, Some(colour), 8.0);
     bowl_card(painter, v, art, d, std::slice::from_ref(&r.card), None, [36.0, 100.0], (1, 10), true, frame);
     for (m, body) in r.bodies.iter().enumerate() {
         let y = 296.0 + 80.0 * m as f32;
         image(painter, v, art, "003_110.png", [202.0, y - 2.0, 55.0, 56.0], Color32::WHITE);
-        image(painter, v, art, &d.picture(&["select", "faces", &body.to_string()]), [204.0, y, 51.0, 52.0], Color32::WHITE);
+        image(painter, v, art, bowl_face_picture(&d.raw, *body), [204.0, y, 51.0, 52.0], Color32::WHITE);
     }
-    chrome(painter, v, art, d, &scene.text("summary", "SUMMARY"), 365.0, 259.0, Some(19), 5.0);
+    bowl_chrome(painter, v, art, d, bowl_text(scene, "summary", "SUMMARY"), 365.0, 259.0, Some(19), 5.0);
     let count = |kinds: &[Mark]| r.card.marks.iter().filter(|m| kinds.contains(m)).count();
     let counts = [count(&[Mark::Strike]), count(&[Mark::Spare]), count(&[Mark::Miss]), count(&[Mark::Foul]), count(&[Mark::Split])];
-    let labels = scene.texts.get("summary_rows").and_then(|l| l.as_array()).cloned().unwrap_or_default();
+    let labels = scene.texts.get("summary_rows").and_then(Value::as_array);
     for (k, (n, c)) in counts.iter().zip([2, 17, 1, 10, 22]).enumerate() {
         let y = 285.0 + 26.0 * k as f32;
-        chrome(painter, v, art, d, labels.get(k).and_then(|l| l.as_str()).unwrap_or_default(), 336.0, y, Some(c), 5.0);
-        chrome(painter, v, art, d, &format!(":{n:2}"), 476.0, y, Some(c), 5.0);
+        bowl_chrome(painter, v, art, d, labels.and_then(|rows| rows.get(k)).and_then(Value::as_str).unwrap_or_default(), 336.0, y, Some(c), 5.0);
+        bowl_chrome_chars(painter, v, art, d, &|| printf_chars(":%2d", *n as u32), 476.0, y, Some(c), 5.0);
     }
 }
 
@@ -6436,7 +6875,7 @@ fn bowl_callout(painter: &egui::Painter, v: &View, art: &Art, d: &Data, scene: &
         _ => return,
     };
     if f < 150 {
-        chrome(painter, v, art, d, c, x, y, Some(colour), 10.0);
+        bowl_chrome(painter, v, art, d, c, x, y, Some(colour), 10.0);
     }
 }
 
@@ -6491,7 +6930,7 @@ pub fn draw_bowl_options(painter: &egui::Painter, v: &View, art: &Art, d: &Data,
         Art::shade(painter, v, sv(r), [Color32::from_gray(195); 4]);
     }
     Art::shade(painter, v, sv([x - 6.0, y - 6.0, w + 12.0, h + 12.0]), [rgba(&p["colour"]); 4]);
-    let off = progress().bowl_off;
+    let off = with_progress(|p| p.bowl_off);
     let bar = |bx: f32, by: f32| {
         let (on, b0, b1) = (rgba(&p["bar"]["colour"]), num(&p["bar"]["y"][0]), num(&p["bar"]["y"][1]));
         Art::shade(painter, v, sv([155.0, by + b0, bx + 30.0, b1 - b0]), [on, Color32::TRANSPARENT, on, Color32::TRANSPARENT]);
@@ -6503,34 +6942,34 @@ pub fn draw_bowl_options(painter: &egui::Painter, v: &View, art: &Art, d: &Data,
         let y = 200.0 + 20.0 * k as f32;
         let on = !off[k];
         // (the label before its value's printf codes)
-        let text = scene.text(key, label);
+        let text = bowl_text(scene, key, label);
         let label = text.split('%').next().unwrap_or_default();
         if cursor == k {
             bar([291.0, 322.0][k], y);
             sprite(painter, v, art, arrow, [450.0, 483.0][k], y - ah, Color32::WHITE);
         }
-        let end = chrome(painter, v, art, d, label, 155.0, y, Some(if cursor == k { 11 } else { 5 }), 4.0);
-        chrome(painter, v, art, d, if on { "ON" } else { "OFF" }, end, y, Some(if on { 16 } else { 12 }), 4.0);
+        let end = bowl_chrome(painter, v, art, d, label, 155.0, y, Some(if cursor == k { 11 } else { 5 }), 4.0);
+        bowl_chrome(painter, v, art, d, if on { "ON" } else { "OFF" }, end, y, Some(if on { 16 } else { 12 }), 4.0);
     }
-    if d.jukebox_open(&progress()) {
+    if with_progress(|p| d.jukebox_open(p)) {
         // JUKEBOX: its track (OFF: none), the arrows either side under the cursor
-        let name = progress().jukebox.and_then(|k| music(d).get(k).map(|m| m.1.clone())).unwrap_or_else(|| "OFF".into());
+        let name = with_progress(|p| p.jukebox).and_then(|k| music_track(d, k).map(|m| m.1)).unwrap_or("OFF");
         if cursor == 2 {
             bar(298.0, 240.0);
             let left = d.raw["menu"]["arrows"]["pictures"][0].as_str().unwrap_or_default();
             sprite(painter, v, art, left, 296.0, 240.0 - ah, Color32::WHITE);
             sprite(painter, v, art, arrow, 475.0, 240.0 - ah, Color32::WHITE);
         }
-        let label = scene.text("jukebox", "JUKEBOX: ");
-        let end = chrome(painter, v, art, d, label.split('%').next().unwrap_or_default(), 155.0, 240.0, Some(if cursor == 2 { 11 } else { 5 }), 4.0);
-        chrome(painter, v, art, d, &name, end, 240.0, Some(17), 4.0);
+        let label = bowl_text(scene, "jukebox", "JUKEBOX: ");
+        let end = bowl_chrome(painter, v, art, d, label.split('%').next().unwrap_or_default(), 155.0, 240.0, Some(if cursor == 2 { 11 } else { 5 }), 4.0);
+        bowl_chrome(painter, v, art, d, name, end, 240.0, Some(17), 4.0);
     } else {
-        chrome(painter, v, art, d, &scene.text("bonus", "BONUS AT 200 PTS"), 155.0, 240.0, Some(17), 4.0);
+        bowl_chrome(painter, v, art, d, bowl_text(scene, "bonus", "BONUS AT 200 PTS"), 155.0, 240.0, Some(17), 4.0);
     }
     if cursor == 3 {
         bar(70.0, 260.0);
     }
-    chrome(painter, v, art, d, &scene.text("exit", "EXIT"), 155.0, 260.0, Some(if cursor == 3 { 11 } else { 5 }), 4.0);
+    bowl_chrome(painter, v, art, d, bowl_text(scene, "exit", "EXIT"), 155.0, 260.0, Some(if cursor == 3 { 11 } else { 5 }), 4.0);
     if cursor < 3 {
         help_line(painter, v, art, d, 106 + cursor, usize::from(!off.get(cursor).copied().unwrap_or(false)));
     }
@@ -6552,9 +6991,23 @@ pub fn bowl_pause_card(painter: &egui::Painter, v: &View, art: &Art, d: &Data, s
 /// its place large at x 16 with ST / ND / RD / TH after it, the team's two faces in their frames from x 176 (52 apart),
 /// the score right-aligned on 364 (size 9) and PTS at 408, the name at 468.
 pub fn bowl_top(painter: &egui::Painter, v: &View, art: &Art, d: &Data, scene: &kumite_game::bowl::BowlScene, list: &[kumite_game::bowl::Record], new: Option<usize>, back: u8) {
+    bowl_top_preview(painter, v, art, d, scene, list, new, back, None);
+}
+
+fn bowl_top_preview(
+    painter: &egui::Painter,
+    v: &View,
+    art: &Art,
+    d: &Data,
+    scene: &kumite_game::bowl::BowlScene,
+    list: &[kumite_game::bowl::Record],
+    new: Option<usize>,
+    back: u8,
+    preview: Option<(usize, char)>,
+) {
     // (`back`: after the results on their black, 255; from the pause over the hall, 0)
     Art::shade(painter, v, crate::art::FULL, [Color32::from_black_alpha(back); 4]);
-    chrome(painter, v, art, d, &scene.text("top", "TOP 5 BOWLERS"), 183.0, 64.0, Some(10), 5.0);
+    bowl_chrome(painter, v, art, d, bowl_text(scene, "top", "TOP 5 BOWLERS"), 183.0, 64.0, Some(10), 5.0);
     for (k, r) in list.iter().enumerate().take(5) {
         let y = 135.0 + 71.0 * k as f32;
         // (the new record: its row's band, colour 11)
@@ -6563,21 +7016,22 @@ pub fn bowl_top(painter: &egui::Painter, v: &View, art: &Art, d: &Data, scene: &
             record_band(painter, v, y);
         }
         let (c, score_c) = if lit { (11, 11) } else { (15, 21) };
-        let end = chrome(painter, v, art, d, &format!("{:2}", k + 1), 16.0, y - 27.0, Some(c), 10.0);
-        chrome(painter, v, art, d, ["ST", "ND", "RD"].get(k).copied().unwrap_or("TH"), end, y - 7.0, Some(c), 5.0);
+        let end = bowl_chrome_chars(painter, v, art, d, &|| printf_chars("%2d", (k + 1) as u32), 16.0, y - 27.0, Some(c), 10.0);
+        bowl_chrome(painter, v, art, d, ["ST", "ND", "RD"].get(k).copied().unwrap_or("TH"), end, y - 7.0, Some(c), 5.0);
         for (m, body) in r.bodies.iter().enumerate() {
             let x = 176.0 + 52.0 * m as f32;
             image(painter, v, art, "003_110.png", [x - 2.0, y - 59.0, 55.0, 56.0], Color32::WHITE);
-            image(painter, v, art, &d.picture(&["select", "faces", &body.to_string()]), [x, y - 57.0, 51.0, 52.0], Color32::WHITE);
+            image(painter, v, art, bowl_face_picture(&d.raw, *body), [x, y - 57.0, 51.0, 52.0], Color32::WHITE);
         }
         let x = match r.score {
             0..=9 => 364.0,
             10..=99 => 326.0,
             _ => 288.0,
         };
-        chrome(painter, v, art, d, &r.score.to_string(), x, y - 23.0, Some(score_c), 9.0);
-        chrome(painter, v, art, d, "PTS", 408.0, y - 3.0, Some(score_c), 4.0);
-        chrome(painter, v, art, d, &r.name, 468.0, y - 27.0, Some(c), 10.0);
+        bowl_chrome_chars(painter, v, art, d, &|| IntegerChars::unsigned(u64::from(r.score)), x, y - 23.0, Some(score_c), 9.0);
+        bowl_chrome(painter, v, art, d, "PTS", 408.0, y - 3.0, Some(score_c), 4.0);
+        let preview_char = preview.filter(|(row, _)| *row == k).map(|(_, ch)| ch);
+        bowl_chrome_chars(painter, v, art, d, &|| bowl_record_name_chars(&r.name, preview_char), 468.0, y - 27.0, Some(c), 10.0);
     }
 }
 
@@ -6585,6 +7039,120 @@ pub fn bowl_top(painter: &egui::Painter, v: &View, art: &Art, d: &Data, scene: &
 #[allow(clippy::unwrap_used, clippy::indexing_slicing)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bowl_rank_stream_matches_ordered_string_replacements() {
+        for (template, ordinal) in
+            [("RANK %s:%3d", "1ST"), ("%s %s = %3d / %3d", "2ND"), ("%s:%3d", "ORD%3d"), ("%s:%3d", "%s"), ("%sD", "X%3"), ("%3%s", "d"), ("no placeholders", ""), ("%s:%3d", "")]
+        {
+            for score in [0, 9, 10, 300, u16::MAX] {
+                let old = template.replace("%s", ordinal).replace("%3d", &format!("{score:3}"));
+                let new: String = bowl_rank_chars(template, ordinal, score).collect();
+                assert_eq!(new.as_bytes(), old.as_bytes(), "template={template:?}, ordinal={ordinal:?}, score={score}");
+            }
+        }
+    }
+
+    #[test]
+    fn bowl_top_list_borrow_matches_saved_or_default_clone_values() {
+        let saved = vec![kumite_game::bowl::Record { name: "SAVED".into(), score: 123, ..Default::default() }];
+        let defaults = vec![kumite_game::bowl::Record { name: "DEFAULT".into(), score: 45, ..Default::default() }];
+        let old_saved = saved.clone();
+        let borrowed_saved = bowlers_or_defaults(Some(saved.as_slice()), &defaults);
+        assert_eq!(borrowed_saved, old_saved.as_slice());
+        assert!(std::ptr::eq(borrowed_saved, saved.as_slice()), "saved records are borrowed, not cloned");
+
+        let old_defaults = defaults.clone();
+        let borrowed_defaults = bowlers_or_defaults(None, &defaults);
+        assert_eq!(borrowed_defaults, old_defaults.as_slice());
+        assert!(std::ptr::eq(borrowed_defaults, defaults.as_slice()), "default records are borrowed, not cloned");
+    }
+
+    #[test]
+    fn tag_brawl_winner_stream_matches_old_format_and_name_clone_bytes() {
+        for winner in 0..4usize {
+            let old_team = format!("TEAM {} WINS", winner + 1);
+            let new_team: String = "TEAM ".chars().chain(IntegerChars::unsigned((winner + 1) as u64)).chain(" WINS".chars()).collect();
+            assert_eq!(new_team.as_bytes(), old_team.as_bytes());
+            for name in ["KING", "ARMOR KING", "ÉCHIDNA"] {
+                let old_named = format!("{name} WINS");
+                let new_named: String = name.chars().chain(" WINS".chars()).collect();
+                assert_eq!(new_named.as_bytes(), old_named.as_bytes());
+                assert_eq!(font_glyphs_from(new_named.chars()).collect::<String>().as_bytes(), font_glyphs_from(old_named.chars()).collect::<String>().as_bytes());
+            }
+        }
+    }
+
+    #[test]
+    fn bowl_text_borrow_matches_the_owned_fallback_method() {
+        let texts = std::collections::BTreeMap::from([("present".to_owned(), serde_json::json!("localized")), ("not_string".to_owned(), serde_json::json!(12))]);
+        for (key, fallback) in [("present", "fallback"), ("missing", "fallback"), ("not_string", "fallback")] {
+            let old = texts.get(key).and_then(Value::as_str).unwrap_or(fallback).to_string();
+            let borrowed = bowl_text_from(&texts, key, fallback);
+            assert_eq!(borrowed.as_bytes(), old.as_bytes());
+        }
+    }
+
+    #[test]
+    fn bowl_hand_placeholder_stream_matches_string_replace_for_all_occurrences() {
+        for template in ["SWITCH HANDS:%C", "%C%C", "none", "left %C right %C", "%Ctail"] {
+            for hand in ['L', 'R'] {
+                let old = template.replace("%C", &hand.to_string());
+                let new: String = bowl_hand_chars(template, hand).collect();
+                assert_eq!(new.as_bytes(), old.as_bytes(), "template={template:?}, hand={hand}");
+            }
+        }
+    }
+
+    #[test]
+    fn bowl_hud_number_streams_match_old_format_bytes() {
+        for value in [0, 1, 9, 10, 99, 100, u16::MAX as u32] {
+            assert_eq!(printf_chars("%3d", value).collect::<String>().as_bytes(), format!("{value:3}").as_bytes());
+            assert_eq!(printf_chars("%2d", value).collect::<String>().as_bytes(), format!("{value:2}").as_bytes());
+            assert_eq!(IntegerChars::unsigned(u64::from(value)).collect::<String>().as_bytes(), value.to_string().as_bytes());
+            assert_eq!(printf_chars(".%02d", value % 100).collect::<String>().as_bytes(), format!(".{:02}", value % 100).as_bytes());
+        }
+    }
+
+    #[test]
+    fn bowl_record_preview_stream_matches_the_old_cloned_name_mutation() {
+        for name in ["", "PAU", "ÉCHO"] {
+            for preview in [None, Some('A'), Some(' ')] {
+                let mut old = name.to_owned();
+                if let Some(ch) = preview {
+                    old.push(ch);
+                }
+                let new: String = bowl_record_name_chars(name, preview).collect();
+                assert_eq!(new.as_bytes(), old.as_bytes(), "name={name:?}, preview={preview:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn bowl_face_and_music_borrowed_lookups_match_owned_path_values() {
+        let root = serde_json::json!({"select":{"faces":["face0.png", "face1.png", "face2.png", "face3.png"]}});
+        for body in 0..4usize {
+            let old = ["select", "faces", &body.to_string()]
+                .iter()
+                .fold(&root, |v, key| match key.parse::<usize>() {
+                    Ok(index) => &v[index],
+                    Err(_) => &v[*key],
+                })
+                .as_str()
+                .unwrap_or_default();
+            let new = bowl_face_picture(&root, body);
+            assert_eq!(new.as_bytes(), old.as_bytes(), "body={body}");
+        }
+
+        let tracks = serde_json::json!([
+            {"bgm": 7, "name": "FIRST"}, {"bgm": 254, "name": "EXIT"},
+            {"bgm": 9, "name": "SECOND"}, {"name": "NO BGM"}
+        ]);
+        let old: Vec<_> = tracks.as_array().unwrap().iter().filter_map(|m| Some((m["bgm"].as_u64().filter(|&b| b != 254)? as usize, m["name"].as_str().unwrap_or_default().to_string()))).collect();
+        let new: Vec<_> = (0..old.len()).filter_map(|k| music_track_at(tracks.as_array().unwrap(), k)).collect();
+        assert_eq!(new, old.iter().map(|(id, name)| (*id, name.as_str())).collect::<Vec<_>>());
+        assert_eq!(new.get(1).copied(), Some((9, "SECOND")));
+    }
 
     /// A front end in miniature: four characters, two selectable from the start, the schedule's next ones.
     /// ... with the PS2's unlocks (`--ttt-unlocks original`).
@@ -8131,6 +8699,89 @@ mod tests {
     /// whose body cannot load — a bare temp assets dir — must return with a pending
     /// request and no poser built; the failure then arrives through the drain, lands in
     /// `failed`, and is not re-requested. A synchronous load would leave nothing pending.)
+    fn practice_damage_character_streams_match_signed_format_bytes() {
+        for value in [i32::MIN, -10_000, -100, -10, -1, 0, 1, 9, 10, 99, 100, 999, 1_000, i32::MAX] {
+            let old = format!("{value:03}");
+            let new: String = signed_zero_padded(i64::from(value), 3).collect();
+            assert_eq!(new.as_bytes(), old.as_bytes(), "zero-padded value {value}");
+
+            let old_total = format!("TOTAL DMG:{value}");
+            let new_total: String = practice_total_chars(value).collect();
+            assert_eq!(new_total.as_bytes(), old_total.as_bytes(), "total value {value}");
+        }
+        for (damage, percent) in [(i32::MIN, i32::MIN), (-1, -1), (0, 0), (1, 9), (99, 100), (999, 1_000), (i32::MAX, i32::MAX)] {
+            let old = format!("DMG:{damage} ({percent:03}%)");
+            let new: String = practice_damage_chars(damage, percent).collect();
+            assert_eq!(new.as_bytes(), old.as_bytes(), "damage={damage}, percent={percent}");
+        }
+    }
+
+    #[test]
+    fn select_shown_rows_match_legacy_vec_order_and_plate_tail() {
+        for picks in [vec![], vec![(3, 2)], vec![(1, 0), (4, 3), (8, 1), (9, 0), (10, 2)]] {
+            for hover in [None, Some(5), Some(1)] {
+                let old: Vec<_> = picks.iter().map(|&(i, costume)| (i, Some(costume))).chain(hover.map(|i| (i, None))).collect();
+                let new: Vec<_> = shown_rows(&picks, hover).collect();
+                assert_eq!(new, old, "picks={picks:?}, hover={hover:?}");
+                assert_eq!(new.len(), picks.len() + usize::from(hover.is_some()));
+
+                let old_tail: Vec<_> = old.iter().skip(old.len().saturating_sub(3)).copied().collect();
+                let new_tail: Vec<_> = shown_rows(&picks, hover).skip(new.len().saturating_sub(3)).collect();
+                assert_eq!(new_tail, old_tail, "plate tail, picks={picks:?}, hover={hover:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn select_borrowed_picture_and_name_lookups_match_owned_paths() {
+        let d = Data {
+            raw: serde_json::json!({
+                "select": {"random_face": "random.png", "locked_face": "locked.png", "faces": ["face0.png", "face1.png", "face2.png"], "tags": ["tag0.png", "tag1.png", "tag6.png"], "quick": {"names": {"texts": ["ZERO", "MODEL ONE"]}}},
+                "hud": {"plates": [{"picture": "plate0.png"}, {"picture": "plate1.png"}]}
+            }),
+            slots: vec![],
+            start: vec![],
+            schedule: vec![],
+            rivals: vec![],
+            fallback: vec![],
+            pairs: vec![],
+            arenas: vec![],
+            arcade: vec![],
+            round_frames: vec![],
+            endings: None,
+            ball: None,
+            force: false,
+            survival: vec![],
+            original_unlocks: false,
+            selections: std::collections::HashMap::from([(7, 1)]),
+        };
+        for path in [["select", "random_face"], ["select", "locked_face"]] {
+            let old = d.picture(&path);
+            let borrowed = d.picture_ref(&path);
+            assert_eq!(borrowed.as_bytes(), old.as_bytes());
+        }
+        for index in 0..=4 {
+            let old = d.picture(&["select", "faces", &index.to_string()]);
+            let borrowed = d.picture_index_ref(&["select", "faces"], index);
+            assert_eq!(borrowed.as_bytes(), old.as_bytes(), "face index {index}");
+
+            let old_tag = d.picture(&["select", "tags", &index.to_string()]);
+            let borrowed_tag = d.picture_index_ref(&["select", "tags"], index);
+            assert_eq!(borrowed_tag.as_bytes(), old_tag.as_bytes(), "tag index {index}");
+        }
+        for index in 0..=2 {
+            let old = d.picture(&["hud", "plates", &index.to_string(), "picture"]);
+            let borrowed = d.raw["hud"]["plates"][index]["picture"].as_str().unwrap_or_default();
+            assert_eq!(borrowed.as_bytes(), old.as_bytes(), "plate index {index}");
+        }
+        let old_name = d.name(7).unwrap();
+        let borrowed_name = d.name_ref(7).unwrap();
+        assert_eq!(borrowed_name.as_bytes(), old_name.as_bytes());
+        assert_eq!(borrowed_name.as_ptr(), d.raw["select"]["quick"]["names"]["texts"][1].as_str().unwrap().as_ptr());
+        assert_eq!(d.name_ref(99), None);
+    }
+
+    #[test]
     #[test]
     fn select_step_on_a_miss_requests_async_and_never_loads_synchronously() {
         let mut d = every();

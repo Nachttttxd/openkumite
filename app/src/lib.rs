@@ -8432,8 +8432,7 @@ impl App {
                         }
                         match (b.page, b.pause) {
                             (Some(BowlPage::Top(c, open)), _) => {
-                                let top = ttt::progress().bowlers.unwrap_or_else(|| b.scene.records.defaults.clone());
-                                ttt::bowl_pause_top(&painter, &view, art, d, &b.scene, &top, c, open.then_some(frames));
+                                ttt::bowl_pause_top_from_progress(&painter, &view, art, d, &b.scene, c, open.then_some(frames));
                             }
                             (Some(BowlPage::Options(c)), _) => ttt::draw_bowl_options(&painter, &view, art, d, &b.scene, c),
                             (Some(BowlPage::Card), _) => ttt::bowl_pause_card(&painter, &view, art, d, &b.scene, frames),

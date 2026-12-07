@@ -3672,7 +3672,17 @@ impl Fight {
         m.fight.ball_rules = self.ball.is_some();
         let n = m.actors.len();
         let fighting = self.state == RoundState::Fighting;
-        let pads: Vec<Pad> = (0..n).map(|k| if fighting { pads.get(k).copied().unwrap_or_default() } else { Pad::default() }).collect();
+        // stack buffers for the normal (widen_coop-capped) width; Vec fallback keeps n>12 exact
+        let mut pads_arr = [Pad::default(); 12];
+        let mut pads_vec: Vec<Pad> = Vec::new();
+        if n <= 12 {
+            for (k, slot) in pads_arr.iter_mut().take(n).enumerate() {
+                *slot = if fighting { pads.get(k).copied().unwrap_or_default() } else { Pad::default() };
+            }
+        } else {
+            pads_vec = (0..n).map(|k| if fighting { pads.get(k).copied().unwrap_or_default() } else { Pad::default() }).collect();
+        }
+        let pads: &[Pad] = if n <= 12 { &pads_arr[..n] } else { &pads_vec };
         // the actors into the melee's places (they are placeholders there between steps), and back after
         let swap = |fighters: &mut [Fighter; 2], extra: &mut Fighter, partner: &mut Fighter, more: &mut [Fighter], m: &mut melee::Melee| {
             let [f0, f1] = fighters;
@@ -3683,12 +3693,25 @@ impl Fight {
         };
         swap(&mut self.fighters, &mut extra, &mut partner, &mut self.more, &mut m);
         let none = BodyVolumes::default();
-        let vols: Vec<&BodyVolumes> = (0..n).map(|k| bodies.get(k).copied().unwrap_or(&none)).collect();
         let fallback = anims[0];
-        let anims: Vec<&dyn Animations> = (0..n).map(|k| anims.get(k).copied().unwrap_or(fallback)).collect();
-        m.step(&pads, &vols, &anims);
+        let mut vols_arr: [&BodyVolumes; 12] = [&none; 12];
+        let mut anims_arr: [&dyn Animations; 12] = [fallback; 12];
+        let mut vols_vec: Vec<&BodyVolumes> = Vec::new();
+        let mut anims_vec: Vec<&dyn Animations> = Vec::new();
+        if n <= 12 {
+            for k in 0..n {
+                vols_arr[k] = bodies.get(k).copied().unwrap_or(&none);
+                anims_arr[k] = anims.get(k).copied().unwrap_or(fallback);
+            }
+        } else {
+            vols_vec = (0..n).map(|k| bodies.get(k).copied().unwrap_or(&none)).collect();
+            anims_vec = (0..n).map(|k| anims.get(k).copied().unwrap_or(fallback)).collect();
+        }
+        let vols: &[&BodyVolumes] = if n <= 12 { &vols_arr[..n] } else { &vols_vec };
+        let anims: &[&dyn Animations] = if n <= 12 { &anims_arr[..n] } else { &anims_vec };
+        m.step(pads, vols, anims);
         swap(&mut self.fighters, &mut extra, &mut partner, &mut self.more, &mut m);
-        self.hits = m.hits.clone();
+        self.hits.clone_from(&m.hits); // clone_from, not swap: m.hits is read next Melee::step (landed) before its clear
         let linked = !m.links.is_empty();
         (self.coop, self.partner, self.extra) = (Some(m), Some(partner), Some(extra));
         // Ball 2 ON 2: the court for the four, then the ball

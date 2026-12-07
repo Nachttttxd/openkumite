@@ -28,3 +28,6 @@ ok_converter_common = { git = "https://github.com/openkumite/ok_converter_common
 
 [lints]
 workspace = true
+
+[features]
+pose-cache-verify = []

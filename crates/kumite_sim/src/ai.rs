@@ -899,6 +899,15 @@ fn word_to_pad(w: u16) -> u16 {
     (0..4).filter(|b| w & (0x100 << b) != 0).fold(d, |p, b| p | BTN[b])
 }
 
+/// Refill the motion-input queue in place (capacity retained): first word's pad out, rest queued until a 0.
+/// Same semantics as collecting skip(1).take_while(!=0) into a fresh VecDeque, without the per-command allocs.
+fn refill_seq(seq: &mut VecDeque<u16>, mut words: impl Iterator<Item = u16>) -> u16 {
+    let first = words.next();
+    seq.clear();
+    seq.extend(words.take_while(|&w| w != 0));
+    first.map_or(0, word_to_pad)
+}
+
 /// The pad of a CPU output word (forward = towards the opponent).
 fn to_pad(out: u16, facing_right: bool) -> Pad {
     let (fwd, back) = (out & 0x2000 != 0, out & 0x8000 != 0);
@@ -2163,8 +2172,7 @@ impl Ai {
         }
         // Ball: the ball behind me, a backdash towards it (0x800B46A0)
         if cx.ball.is_some_and(|b| b.behind(usize::from(cx.me.side > 0))) {
-            let back = cx.data.backdash.clone();
-            self.play(&back);
+            self.play(cx.data.backdash.as_slice());
             return;
         }
 
@@ -2958,8 +2966,7 @@ impl Ai {
         } else if u < 0x829 {
             self.mark(|c| c.e.cmd == 0xC002)
         } else if ((self.myzone - 2) as u32) < 2 && u < 0x9C3 {
-            let seq = cx.data.okizeme.clone();
-            self.play(&seq); // u/f, u/f+2
+            self.play(cx.data.okizeme.as_slice()); // u/f, u/f+2
             -1
         } else {
             self.mark(|c| low_or_ground(c, true))
@@ -3013,7 +3020,8 @@ impl Ai {
             self.out = 0;
             return true;
         }
-        let back = cx.data.backdash.clone();
+        let data = cx.data;
+        let back = data.backdash.as_slice();
         match self.evade {
             3 => {
                 self.reset_mv();
@@ -3056,7 +3064,7 @@ impl Ai {
                 if cx.a.opp_turn < 0x4001 || self.hiszone < 2 {
                     if d < 0xB87 {
                         if self.until < 9 || self.myzone > 1 {
-                            self.play(&back);
+                            self.play(back);
                             return true;
                         }
                         if self.pool_stepin(cx) > 0 {
@@ -3087,7 +3095,7 @@ impl Ai {
                 if d < 0xB87 {
                     if self.until < 29 {
                         if self.hiszone > 1 || self.until < 8 {
-                            self.play(&back);
+                            self.play(back);
                         } else {
                             // jump up-forward
                             self.out = 0x3000;
@@ -4038,25 +4046,22 @@ impl Ai {
         }
         // 0x8002CD7C: the dash records, the motion input tables (Tekken 3's 0xC00E..0xC04C, 0xC7FF..0xC827; Tekken
         // Tag's from 0x8006)
-        let steps: Vec<u16> = match cmd {
+        self.out = match cmd {
             0xC001 | 0xC002 => match cx.data.dash_records.iter().find(|r| r.0 == cmd) {
-                Some(r) => r.1.clone(),
+                Some(r) => refill_seq(&mut self.seq, r.1.iter().copied()),
                 None => return,
             },
             _ => match cx.gd.shared.sequences.entries.iter().find(|s| s.cmd == cmd) {
-                Some(s) => s.steps.iter().map(|st| st.raw as u16).collect(),
+                Some(s) => refill_seq(&mut self.seq, s.steps.iter().map(|st| st.raw as u16)),
                 None => return,
             },
         };
-        self.seq = steps.iter().skip(1).copied().take_while(|&w| w != 0).collect();
-        self.out = steps.first().map_or(0, |&w| word_to_pad(w));
         self.last_rec = rec;
     }
 
     /// 0x8006183C: play a canned input: its first word now, the rest a word a frame until a 0.
     fn play(&mut self, seq: &[u16]) {
-        self.out = seq.first().map_or(0, |&w| word_to_pad(w));
-        self.seq = seq.iter().skip(1).copied().take_while(|&w| w != 0).collect();
+        self.out = refill_seq(&mut self.seq, seq.iter().copied());
     }
 
     /// 0x80061A58: a sidestep; side -1 picks it from where he faces (random when ambiguous), flipped by the
@@ -4074,8 +4079,7 @@ impl Ai {
         } else {
             side
         };
-        let seq = cx.data.sidestep[(side & 1) as usize].clone();
-        self.play(&seq);
+        self.play(cx.data.sidestep[(side & 1) as usize].as_slice());
         self.reset_mv();
         self.sidesteps += 1;
     }
@@ -4358,8 +4362,7 @@ impl Ai {
                     return -1;
                 }
                 if (24..=25).contains(&cx.hf) && self.dist < 3000 {
-                    let seq = cx.data.poke.clone();
-                    self.play(&seq);
+                    self.play(cx.data.poke.as_slice());
                     return -2;
                 }
                 if self.dist < 4000 {
@@ -4506,8 +4509,7 @@ impl Ai {
                     return if self.hiszone < 2 { -1 } else { 0x2000 };
                 }
                 if self.hiszone > 2 && (self.dist as u32) < 0xA8D {
-                    let seq = cx.data.backdash.clone();
-                    self.play(&seq);
+                    self.play(cx.data.backdash.as_slice());
                     return -2;
                 }
                 if self.hiszone < 2 && self.until > 10 {
@@ -4713,6 +4715,20 @@ mod tests {
         assert!(p.down && p.right && p.buttons == 1);
         // every button of a word, in its pad bit
         assert_eq!(to_pad(0x80 | 0x10 | 0x40 | 0x20, true).buttons, 0xF);
+    }
+
+    #[test]
+    fn refill_seq_matches_collect_semantics_and_reuses_capacity() {
+        for words in [&[][..], &[0][..], &[0, 4, 5][..], &[1, 0, 2][..], &[0x209, 3, 0, 4][..]] {
+            let mut seq: VecDeque<u16> = VecDeque::with_capacity(8);
+            seq.extend([99, 98]);
+            let cap = seq.capacity();
+            let out = refill_seq(&mut seq, words.iter().copied());
+            let want: VecDeque<u16> = words.iter().skip(1).copied().take_while(|&w| w != 0).collect();
+            assert_eq!(seq, want, "{words:?}");
+            assert_eq!(out, words.first().map_or(0, |&w| word_to_pad(w)), "{words:?}");
+            assert_eq!(seq.capacity(), cap);
+        }
     }
 
     struct NoAnims;

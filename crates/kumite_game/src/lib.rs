@@ -20,6 +20,8 @@ pub mod floor;
 pub mod force;
 pub mod hands;
 pub mod head;
+mod pose_cache;
+pub use pose_cache::pose_cache_stats;
 pub mod probe;
 pub mod rumble;
 pub mod scene;
@@ -81,6 +83,8 @@ pub struct Body {
     pub flaps: bool,
     /// Tekken Tag: each slot's twist copies (`upperarm_A.1`...) and their slot's node: drawn with its matrix (0x3478F0).
     pub twins: Vec<(usize, usize)>,
+    /// Names the content state of the fields `shown_pose` reads (pose cache key).
+    pose_ver: pose_cache::PoseVersion,
 }
 
 /// The joints of the bone slots, slot by slot (the arcade engine's matrix slots; Tekken Tag's converter names them so).
@@ -603,6 +607,7 @@ fn load_body(assets: &Assets, record: usize, rules: &serde_json::Value, index: &
         springs: if tag { springs(id) } else { Vec::new() },
         flaps: id == 20,
         twins,
+        pose_ver: pose_cache::PoseVersion::fresh(),
     };
     // the copying character: its own moveset is never played; outside a bout's rounds it stays the setup's fighter
     // shortcut: Force's bosses and the tag brawl's draw their fighter too (0x800B2770), here they keep this one,
@@ -748,6 +753,13 @@ impl Mimic {
 
 /// The copying character's body `own` playing `donor`'s clips, as the fighter of moveset `id`: its accessory nodes
 /// (`bone_*`: the stick) hidden but with the sword fighter's.
+impl Body {
+    /// Call after any mutation of character, hidden, bones, slots or twins.
+    pub(crate) fn renew_pose(&mut self) {
+        self.pose_ver = pose_cache::PoseVersion::fresh();
+    }
+}
+
 fn copy_body(own: &Body, donor: &Character, id: i64) -> Body {
     let hidden = copy_hidden(&own.character, id);
     Body {
@@ -771,6 +783,7 @@ fn copy_body(own: &Body, donor: &Character, id: i64) -> Body {
         springs: Vec::new(),
         flaps: false,
         twins: own.twins.clone(),
+        pose_ver: pose_cache::PoseVersion::fresh(),
     }
 }
 
@@ -1426,6 +1439,7 @@ impl Game {
         }
         body.hidden = blades_hidden(&body.character, id);
         body.extra = strike_slots(UNKNOWN as u64, id);
+        body.renew_pose();
     }
 
     /// The copying character `i` becomes its pool's fighter `k` (for the round about to start).
@@ -2534,7 +2548,57 @@ pub(crate) fn step_hands_face(body: &Body, f: &kumite_sim::Fighter, gd: &kumite_
 }
 
 /// A snapshot's pose (node world matrices in metres, as animated) and placement; `other` lends a borrowed clip.
+fn pose_key(body: &Body, other: &Body, shown: &Snapshot) -> pose_cache::PoseKey {
+    let ease = shown.ease.as_ref().map(|(turns, k)| {
+        let mut flat = [0i16; 162];
+        for (i, row) in turns.iter().enumerate() {
+            for (j, v) in row.iter().enumerate() {
+                flat[i * 9 + j] = *v;
+            }
+        }
+        (flat, k.to_bits())
+    });
+    pose_cache::PoseKey {
+        body_ver: body.pose_ver.get(),
+        body_root: body.root,
+        body_scale: body.motion_scale,
+        body_size: body.size,
+        lens: [body.bones.len(), body.slots.len(), body.twins.len(), body.hidden.len()],
+        other_ver: if shown.partner { other.pose_ver.get() } else { 0 },
+        other_scale: if shown.partner { other.motion_scale } else { 0 },
+        other_size: if shown.thrown { other.size } else { 0 },
+        clip: shown.clip,
+        partner: shown.partner,
+        thrown: shown.thrown,
+        ease,
+    }
+}
+
+#[cfg(feature = "pose-cache-verify")]
+fn verify_pose_hit(cached: &(Vec<Mat4>, Mat4), body: &Body, other: &Body, shown: &Snapshot) {
+    let fresh = shown_pose_uncached(body, other, shown);
+    pose_cache::assert_same_pose("hit pose", &cached.0, &fresh.0);
+    pose_cache::assert_same_mat4("hit place", &cached.1, &fresh.1);
+}
+
+/// The shown pose, exact-cached by everything it reads (see `pose_cache`); the
+/// placement is recomputed on every call, hit or miss.
 pub fn shown_pose(body: &Body, other: &Body, shown: &Snapshot) -> (Vec<Mat4>, Mat4) {
+    let key = pose_key(body, other, shown);
+    if let Some(pose) = pose_cache::lookup(&key) {
+        let out = (pose, placement(shown.root, shown.yaw));
+        #[cfg(feature = "pose-cache-verify")]
+        verify_pose_hit(&out, body, other, shown);
+        return out;
+    }
+    let out = shown_pose_uncached(body, other, shown);
+    #[cfg(feature = "pose-cache-verify")]
+    pose_cache::assert_same_mat4("miss place", &placement(shown.root, shown.yaw), &out.1);
+    pose_cache::store(key, &out.0);
+    out
+}
+
+fn shown_pose_uncached(body: &Body, other: &Body, shown: &Snapshot) -> (Vec<Mat4>, Mat4) {
     let place = placement(shown.root, shown.yaw);
     let mut pose = match shown.clip {
         Some((clip, frame)) if shown.partner => body.character.pose_from(&other.character, clip, frame, true),
