@@ -917,7 +917,16 @@ fn force_move(sight: &Sight, s: &ForceSight) -> Option<Pad> {
     use crate::Fight;
     let (me, f) = (sight.me, s.fight);
     let standing = |i: usize| f.actor(i).filter(|a| !a.inactive && a.health > 0);
-    let partners: Vec<usize> = (0..f.actor_count()).filter(|&i| i != s.me && Fight::is_player(i) && standing(i).is_some()).collect();
+    // round 46 (DeepSeek job, real body): fixed buffers, no per-step Vecs. Players are 0/3/4/5
+    // (partners at most 3); actors cap at 12 in widen_coop, so non-players (near/close) at most 8.
+    let (mut partners_buf, mut partners_len) = ([0usize; 3], 0usize);
+    for i in 0..f.actor_count() {
+        if i != s.me && Fight::is_player(i) && standing(i).is_some() {
+            partners_buf[partners_len] = i;
+            partners_len += 1;
+        }
+    }
+    let partners = &partners_buf[..partners_len];
     let coop = !partners.is_empty();
     // (co-op: crouched too, posture & 1 (0x2021, 0x2829): some stances a walk never leaves; the routine's moves
     // stand up)
@@ -937,12 +946,19 @@ fn force_move(sight: &Sight, s: &ForceSight) -> Option<Pad> {
     // hurt takes its nearest first
     let hurt = |a: &Fighter| a.health <= a.max_health - 50 * ONE && (!coop || a.health <= a.max_health / 2);
     if hurt(me) {
-        let mut players: Vec<usize> = (0..f.actor_count()).filter(|&i| Fight::is_player(i) && standing(i).is_some_and(hurt)).collect();
+        let (mut players_buf, mut players_len) = ([0usize; 4], 0usize);
+        for i in 0..f.actor_count() {
+            if Fight::is_player(i) && standing(i).is_some_and(hurt) {
+                players_buf[players_len] = i;
+                players_len += 1;
+            }
+        }
+        let players = &mut players_buf[..players_len];
         players.sort_by_key(|&i| (standing(i).map_or(0, |a| a.health), i));
         // (one that cannot sidestep only reaches the chickens on its own line, within the pickup's 500)
         let deep = |c: &glam::Vec3| flat(*c - p).dot(glam::Vec3::Y.cross(f.screen_right)).abs();
         let mut left: Vec<glam::Vec3> = s.pickups.iter().copied().filter(|c| sidesteps(me, sight.gd) || deep(c) < 400.0).collect();
-        for i in players {
+        for &i in players.iter() {
             let Some(k) = (0..left.len()).min_by(|&a, &b| dist2(left[a], pos(i)).total_cmp(&dist2(left[b], pos(i)))) else { break };
             let c = left.swap_remove(k);
             if i == s.me {
@@ -950,7 +966,14 @@ fn force_move(sight: &Sight, s: &ForceSight) -> Option<Pad> {
             }
         }
     }
-    let near: Vec<usize> = (0..f.actor_count()).filter(|&i| !Fight::is_player(i) && standing(i).is_some() && dist2(pos(i), p) < 2500.0 * 2500.0).collect();
+    let (mut near_buf, mut near_len) = ([0usize; 8], 0usize);
+    for i in 0..f.actor_count() {
+        if !Fight::is_player(i) && standing(i).is_some() && dist2(pos(i), p) < 2500.0 * 2500.0 {
+            near_buf[near_len] = i;
+            near_len += 1;
+        }
+    }
+    let near = &near_buf[..near_len];
     // co-op: my foe (the co-op melee's pick, spread over the soldiers) standing out of reach, a partner's or one
     // waiting as I do: in to it, as a player does, dashing on into a run (forward: along the line to it; f, n, f
     // held)
@@ -972,9 +995,16 @@ fn force_move(sight: &Sight, s: &ForceSight) -> Option<Pad> {
     }
     // the two nearest soldiers on either side, both still over 700 away: out of their line, so both come from
     // in front (by the stage's edge, back towards its middle)
-    let mut close: Vec<usize> = near.iter().copied().filter(|&i| dist2(pos(i), p) < 1800.0 * 1800.0).collect();
+    let (mut close_buf, mut close_len) = ([0usize; 8], 0usize);
+    for &i in near {
+        if dist2(pos(i), p) < 1800.0 * 1800.0 {
+            close_buf[close_len] = i;
+            close_len += 1;
+        }
+    }
+    let close = &mut close_buf[..close_len];
     close.sort_by(|&a, &b| dist2(pos(a), p).total_cmp(&dist2(pos(b), p)));
-    if let [a, b, ..] = close[..] {
+    if let [a, b, ..] = *close {
         let (da, db) = (flat(pos(a) - p), flat(pos(b) - p));
         if da.dot(db) < -0.5 * da.length() * db.length() && da.length() > 700.0 {
             let side = flat(pos(b) - pos(a)).cross(glam::Vec3::Y);

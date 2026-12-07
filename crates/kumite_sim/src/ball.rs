@@ -309,9 +309,16 @@ impl Fight {
 
     /// A side's place: its fighter's, or (2 ON 2) the middle of its two.
     fn side_pos(&self, side: usize) -> [i32; 3] {
-        let members: Vec<[i32; 3]> = self.ball_actors().iter().copied().filter(|&i| side_of(i) == side).map(|i| self.pos_of(i)).collect();
-        let n = members.len().max(1) as i32;
-        let sum = members.iter().fold([0; 3], |a, p| [a[0] + p[0], a[1] + p[1], a[2] + p[2]]);
+        // round 46 (ChatGPT job): single-pass sum, no members Vec; same order, same n.max(1) division
+        let (mut sum, mut count) = ([0; 3], 0i32);
+        for &i in self.ball_actors() {
+            if side_of(i) == side {
+                let p = self.pos_of(i);
+                sum = [sum[0] + p[0], sum[1] + p[1], sum[2] + p[2]];
+                count += 1;
+            }
+        }
+        let n = count.max(1);
         [sum[0] / n, sum[1] / n, sum[2] / n]
     }
 
@@ -493,7 +500,8 @@ impl Fight {
                         b.charge[side] = 0;
                         (b.state, b.timer) = (7, 5);
                         b.events.push(BallEvent::Impact);
-                        for v in self.point_losers(side) {
+                        let (losers, losers_len) = self.point_losers(side);
+                        for &v in &losers[..losers_len] {
                             if let Some(f) = self.actor_mut(v) {
                                 f.health = (f.health - 30 * ONE).max(0);
                             }
@@ -545,14 +553,25 @@ impl Fight {
     }
 
     /// Who a point on `side` costs: its fighter, or (2 ON 2) both of its two still standing.
-    fn point_losers(&self, side: usize) -> Vec<usize> {
-        let members: Vec<usize> = self.ball_actors().iter().copied().filter(|&i| side_of(i) == side).collect();
-        let standing: Vec<usize> = members.iter().copied().filter(|&i| self.actor(i).is_some_and(|f| f.health > 0)).collect();
-        if standing.is_empty() {
-            members
-        } else {
-            standing
+    fn point_losers(&self, side: usize) -> ([usize; 4], usize) {
+        // round 46 (ChatGPT job): fixed court buffer, stable in-place standing compaction;
+        // nobody standing leaves the members untouched (the old empty-standing fallback)
+        let (mut members, mut len) = ([0usize; 4], 0usize);
+        for &i in self.ball_actors() {
+            if side_of(i) == side {
+                members[len] = i;
+                len += 1;
+            }
         }
+        let mut standing = 0usize;
+        for read in 0..len {
+            let i = members[read];
+            if self.actor(i).is_some_and(|f| f.health > 0) {
+                members[standing] = i;
+                standing += 1;
+            }
+        }
+        (members, if standing == 0 { len } else { standing })
     }
 
     /// The fighters' attack segments against the ball (0x80047D98): returns whether one hit it.
