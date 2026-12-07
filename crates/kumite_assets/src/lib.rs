@@ -1339,7 +1339,20 @@ fn import_glb(bytes: &[u8]) -> Result<(gltf::Document, Vec<gltf::buffer::Data>, 
             }
         }
     }
-    Ok(gltf::import_slice(bytes)?)
+    // round 45 (Manus): reuse the validated preflight parse instead of import_slice
+    // reparsing the GLB and cloning its BIN chunk; custom checks above run first.
+    {
+        use gltf::json::validation::Validate;
+        let mut errors = Vec::new();
+        json.validate(json, gltf::json::Path::new, &mut |path, error| errors.push((path(), error)));
+        if !errors.is_empty() {
+            return Err(gltf::Error::Validation(errors).into());
+        }
+    }
+    let gltf::Gltf { document, blob } = raw;
+    let buffers = gltf::import_buffers(&document, None, blob)?;
+    let images = gltf::import_images(&document, None, &buffers)?;
+    Ok((document, buffers, images))
 }
 
 /// A glb's largest texture side (pixels: an arcade stage's sky is one full turn, up to 5120 wide), its images' pixels
@@ -1387,9 +1400,57 @@ fn to_image(d: gltf::image::Data) -> Result<Image> {
 
 #[cfg(test)]
 mod tests {
-    use super::{channel_frame, to_image, Character, Clip, Image, Node, PoseScratch};
+    use super::{channel_frame, import_glb, to_image, Character, Clip, Image, Node, PoseScratch};
     use glam::{Mat4, Quat, Vec3};
     use std::collections::HashMap;
+
+    #[test]
+    fn import_glb_reuses_preflight_parse() {
+        // Manus round-45 differential test: 1x1 embedded PNG, both import routes must agree.
+        fn glb_with_bin(json: &str, bin: &[u8]) -> Vec<u8> {
+            let json_len = (json.len() + 3) & !3;
+            let bin_len = (bin.len() + 3) & !3;
+            let total = 12 + 8 + json_len + 8 + bin_len;
+            let mut bytes = Vec::with_capacity(total);
+            bytes.extend_from_slice(b"glTF");
+            bytes.extend_from_slice(&2u32.to_le_bytes());
+            bytes.extend_from_slice(&(total as u32).to_le_bytes());
+            bytes.extend_from_slice(&(json_len as u32).to_le_bytes());
+            bytes.extend_from_slice(b"JSON");
+            bytes.extend_from_slice(json.as_bytes());
+            bytes.resize(20 + json_len, b' ');
+            bytes.extend_from_slice(&(bin_len as u32).to_le_bytes());
+            bytes.extend_from_slice(b"BIN\0");
+            bytes.extend_from_slice(bin);
+            bytes.resize(total, 0);
+            bytes
+        }
+        let png: [u8; 68] = [
+            137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 6, 0, 0, 0, 31, 21, 196, 137, 0, 0, 0, 11, 73, 68, 65, 84, 120, 156, 99, 96, 0, 2, 0, 0, 5, 0, 1,
+            122, 94, 171, 63, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
+        ];
+        let mut bin = vec![1, 2, 3, 4];
+        bin.extend_from_slice(&png);
+        let json = format!(
+            r#"{{"asset":{{"version":"2.0"}},"buffers":[{{"byteLength":{}}}],"bufferViews":[{{"buffer":0,"byteOffset":0,"byteLength":4}},{{"buffer":0,"byteOffset":4,"byteLength":{}}}],"images":[{{"bufferView":1,"mimeType":"image/png"}}],"textures":[{{"source":0}}]}}"#,
+            bin.len(),
+            png.len()
+        );
+        let bytes = glb_with_bin(&json, &bin);
+        let (document, buffers, images) = import_glb(&bytes).unwrap();
+        let (expected_document, expected_buffers, expected_images) = gltf::import_slice(&bytes).unwrap();
+        assert_eq!(serde_json::to_value(document.as_json()).unwrap(), serde_json::to_value(expected_document.as_json()).unwrap());
+        assert_eq!(buffers.len(), expected_buffers.len());
+        for (buffer, expected) in buffers.iter().zip(&expected_buffers) {
+            assert_eq!(buffer.0, expected.0);
+        }
+        assert_eq!(images.len(), expected_images.len());
+        for (image, expected) in images.iter().zip(&expected_images) {
+            assert_eq!(image.format, expected.format);
+            assert_eq!((image.width, image.height), (expected.width, expected.height));
+            assert_eq!(image.pixels, expected.pixels);
+        }
+    }
 
     #[test]
     fn to_image_moves_rgba8_and_expands_rgb8_exactly() {

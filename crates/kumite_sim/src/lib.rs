@@ -3700,8 +3700,12 @@ impl Fight {
         if self.state == RoundState::Fighting && !linked {
             self.clock = self.clock.saturating_sub(1);
             // the players (0, the partner, Force's 3P and 4P) are down when all of them are
-            let players: Vec<&Fighter> = self.player_actors().into_iter().filter_map(|i| self.actor(i)).collect();
-            let players_down = players.iter().all(|p| p.health <= 0);
+            // round 45: no player list Vec (DeepSeek job, real signature); fold down+best health in one pass
+            let (player_ids, player_n) = self.player_actors();
+            let (players_down, players_best) = player_ids[..player_n]
+                .iter()
+                .filter_map(|&i| self.actor(i))
+                .fold((true, None::<i64>), |(down, best), p| (down && p.health <= 0, Some(best.map_or(i64::from(p.health), |b| b.max(i64::from(p.health))))));
             // (Ball 2 ON 2: the other side is down when both of it are)
             let others_down = self.fighters[1].health <= 0 && (self.ball.is_none() || self.extra.as_ref().is_none_or(|e| e.health <= 0));
             if players_down {
@@ -3714,7 +3718,7 @@ impl Fight {
                     let total = |s: [usize; 2]| s.into_iter().filter_map(|i| self.actor(i)).map(|f| i64::from(f.health.max(0))).sum::<i64>();
                     (total([0, 3]), total([1, 2]))
                 } else {
-                    (players.iter().map(|p| i64::from(p.health)).max().unwrap_or(0), i64::from(self.fighters[1].health))
+                    (players_best.unwrap_or(0), i64::from(self.fighters[1].health))
                 };
                 self.state = RoundState::TimeUp { winner: if a == b { None } else { Some(if a > b { 0 } else { 1 }) } };
             }
@@ -3723,13 +3727,19 @@ impl Fight {
 
     /// The players' actors: 0, the co-op partner (3), and Force's 3P and 4P (4, 5) when the melee is that
     /// wide. (A place nobody plays holds an inactive fighter at no health.)
-    pub fn player_actors(&self) -> Vec<usize> {
-        let mut v = vec![0];
+    pub fn player_actors(&self) -> ([usize; 4], usize) {
+        // round 45: at most 0, 3, 4, 5 — fixed buffer + count, no per-step Vec
+        let mut v = [0usize; 4];
+        let mut n = 1;
         if self.partner.is_some() {
-            v.push(3);
+            v[n] = 3;
+            n += 1;
         }
-        v.extend((4..6).filter(|&i| i < 4 + self.more.len()));
-        v
+        for i in (4..6).filter(|&i| i < 4 + self.more.len()) {
+            v[n] = i;
+            n += 1;
+        }
+        (v, n)
     }
 
     /// Actor `i` is on the players' side (0, 3, 4, 5).
