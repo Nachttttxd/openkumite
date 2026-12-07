@@ -56,9 +56,33 @@ pub fn radix_sort_pairs(v: &mut Vec<(u32, u32)>, tmp: &mut Vec<(u32, u32)>) {
     }
 }
 
+/// One triangle's vertex-position sum, in the original addition order `(p[a] + p[b]) + p[c]`.
+#[inline]
+fn centroid_sum(pos: &[Vec3], triangle: &[u32; 3]) -> Vec3 {
+    pos[triangle[0] as usize] + pos[triangle[1] as usize] + pos[triangle[2] as usize]
+}
+
 /// `p_a + p_b + p_c` per triangle, for the depth key of a mesh that is not filtered by facing.
 pub fn centroid_sums(pos: &[Vec3], tris: &[[u32; 3]]) -> Vec<Vec3> {
-    tris.iter().map(|t| pos[t[0] as usize] + pos[t[1] as usize] + pos[t[2] as usize]).collect()
+    tris.iter().map(|triangle| centroid_sum(pos, triangle)).collect()
+}
+
+/// Recalculate centroid sums into an existing allocation (round 59: a moving mesh's
+/// generation changes every frame, so replacing the cached Vec allocated per frame).
+pub(crate) fn centroid_sums_into(pos: &[Vec3], tris: &[[u32; 3]], out: &mut Vec<Vec3>) {
+    out.clear();
+    out.extend(tris.iter().map(|triangle| centroid_sum(pos, triangle)));
+}
+
+/// Refresh one mesh's centroid cache only when its (generation, triangle count) key
+/// changes, refilling the previous Vec instead of collecting a new one.
+pub(crate) fn refresh_centroid_cache(cache: &mut Option<(u64, Vec<Vec3>)>, generation: u64, pos: &[Vec3], tris: &[[u32; 3]]) {
+    if cache.as_ref().is_some_and(|(g, sums)| *g == generation && sums.len() == tris.len()) {
+        return;
+    }
+    let mut sums = cache.take().map_or_else(Vec::new, |(_, sums)| sums);
+    centroid_sums_into(pos, tris, &mut sums);
+    *cache = Some((generation, sums));
 }
 
 /// Reusable buffers for `triangle_order`.
@@ -391,5 +415,27 @@ mod tests {
         assert!(!needs_write(&mut last, &[1, 2, 3]));
         assert!(needs_write(&mut last, &[1, 2, 9]));
         assert_eq!(last, vec![1, 2, 9]);
+    }
+
+    #[test]
+    fn centroid_cache_refills_in_place_and_invalidates_on_key_change() {
+        let pos = [Vec3::new(-0.0, 1.25, 2.5), Vec3::new(3.0, -4.0, 5.0), Vec3::new(6.5, 7.5, -8.5), Vec3::new(9.0, 10.0, 11.0)];
+        let tris = [[0, 1, 2], [2, 3, 0]];
+        let bits = |values: &[Vec3]| values.iter().map(|v| v.to_array().map(f32::to_bits)).collect::<Vec<_>>();
+        let mut cache = None;
+        refresh_centroid_cache(&mut cache, 7, &pos, &tris);
+        assert_eq!(bits(&cache.as_ref().unwrap().1), bits(&centroid_sums(&pos, &tris)));
+        let pointer = cache.as_ref().unwrap().1.as_ptr();
+        // Same key: hit, same allocation. New generation: refill, same allocation.
+        refresh_centroid_cache(&mut cache, 7, &pos, &tris);
+        assert_eq!(cache.as_ref().unwrap().1.as_ptr(), pointer);
+        let moved = pos.map(|p| p + Vec3::ONE);
+        refresh_centroid_cache(&mut cache, 8, &moved, &tris);
+        assert_eq!(cache.as_ref().unwrap().0, 8);
+        assert_eq!(bits(&cache.as_ref().unwrap().1), bits(&centroid_sums(&moved, &tris)));
+        assert_eq!(cache.as_ref().unwrap().1.as_ptr(), pointer);
+        // Triangle-count change at the same generation also refreshes.
+        refresh_centroid_cache(&mut cache, 8, &moved, &tris[..1]);
+        assert_eq!(cache.as_ref().unwrap().1.len(), 1);
     }
 }

@@ -541,6 +541,17 @@ impl SkinnedModel {
     }
 }
 
+/// Advance a sorted mesh's position-generation key (round 59). On u64 wrap, forget
+/// both caches keyed by it, so an old generation-0 entry cannot become valid again.
+fn advance_sky_generation(generation: &mut u64, sort_meter: &mut crate::sort_cache::SortSkipMeter, centroids: &mut Option<(u64, Vec<Vec3>)>) {
+    let wrapped = *generation == u64::MAX;
+    *generation = generation.wrapping_add(1);
+    if wrapped {
+        sort_meter.forget();
+        *centroids = None;
+    }
+}
+
 pub struct StaticMesh {
     vbuf: wgpu::Buffer,
     ibuf: wgpu::Buffer,
@@ -2892,7 +2903,7 @@ impl Renderer {
         // that reuses the previous order must not treat this call as identical. This also
         // settles Claude's question: `move_mesh` DOES update the CPU-side `m.sorted`
         // positions, so sorting a Track mesh never uses stale positions.)
-        m.generation = m.generation.wrapping_add(1);
+        advance_sky_generation(&mut m.generation, m.sort_meter.get_mut(), m.centroids.get_mut());
         // (round 29: gathered into the frame's one animation upload; the CPU positions
         // and generation above are already current, so sorting never sees stale data)
         let bytes = bytemuck::cast_slice(vertices);
@@ -3163,8 +3174,8 @@ impl Renderer {
         diag::mark(&mut self.profiler, "prep-sort-sort");
         let use_sums = CENTROID_DEPTH && !cull;
         let mut cache = m.centroids.borrow_mut();
-        if use_sums && !cache.as_ref().is_some_and(|(g, v)| *g == m.generation && v.len() == tris.len()) {
-            *cache = Some((m.generation, crate::sort_order::centroid_sums(pos, tris)));
+        if use_sums {
+            crate::sort_order::refresh_centroid_cache(&mut cache, m.generation, pos, tris);
         }
         let sums = cache.as_ref().filter(|_| use_sums).map(|(_, v)| v.as_slice());
         crate::sort_order::triangle_order(pos, tris, sums, view, cull, &mut self.sort_scratch, &mut self.sort_indices);
@@ -4935,6 +4946,19 @@ mod stage_submit_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sky_generation_wrap_invalidates_sort_and_centroid_caches() {
+        let mut generation = u64::MAX;
+        let key = crate::sort_cache::SortKey::new(Mat4::IDENTITY, Mat4::IDENTITY, 0, false);
+        let mut meter = crate::sort_cache::SortSkipMeter::default();
+        assert!(!meter.observe(key));
+        let mut centroids = Some((0, vec![Vec3::new(1.0, 2.0, 3.0)]));
+        advance_sky_generation(&mut generation, &mut meter, &mut centroids);
+        assert_eq!(generation, 0);
+        assert_eq!(meter.last_key(), None);
+        assert!(centroids.is_none());
+    }
 
     #[test]
     fn floor_shadow_lazy_mesh_keep_matches_original_predicate() {

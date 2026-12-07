@@ -19,7 +19,7 @@
 //! already in the ledger. `kumite_batch_ab.txt` always forces a run regardless.
 
 /// Bump when a round changes batching and the A/B must re-verify every stage once.
-pub const LEDGER_VERSION: u32 = 58; // rounds 56-58: particle DrawState + app allocations + early-flag scratch — stages re-verify once
+pub const LEDGER_VERSION: u32 = 73; // rounds 59-73 held queue moved to Nachttttxd (Wibu runner limit) — stages re-verify once
 
 /// What the gate decided for one stage load.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

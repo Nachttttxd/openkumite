@@ -350,6 +350,13 @@ impl Debug {
     /// Lines for the enabled overlays (metres, y up).
     pub fn lines(&self, game: &Game) -> Vec<LineVertex> {
         let mut out = Vec::new();
+        self.lines_into(game, &mut out);
+        out
+    }
+
+    /// Append the enabled overlays' lines into `out` (never clears it; the caller
+    /// clears retained scratch before the frame). Exact order/values as [`Self::lines`].
+    pub fn lines_into(&self, game: &Game, out: &mut Vec<LineVertex>) {
         let mut line = |a: Vec3, b: Vec3, c: [f32; 4]| {
             out.push(LineVertex { pos: a.to_array(), color: c });
             out.push(LineVertex { pos: b.to_array(), color: c });
@@ -437,7 +444,6 @@ impl Debug {
                 }
             }
         }
-        out
     }
 
     // ------------------------------------------------------------------ the panel
