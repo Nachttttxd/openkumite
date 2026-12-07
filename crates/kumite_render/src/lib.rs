@@ -2249,6 +2249,16 @@ impl Renderer {
     /// picture is unchanged. Wasm keeps direct writes (`ANIM_CONSOLIDATE`
     /// is false there) but still skips exact repeats.
     pub fn update_bones(&self, model: &SkinnedModel, bones: &[Mat4]) -> BoneWrite {
+        self.update_bones_impl(model, bones, false)
+    }
+
+    /// Background people (round 52 split policy): queued staging by
+    /// default, direct only under `background_bone_per_mesh`.
+    pub fn update_bones_queued(&self, model: &SkinnedModel, bones: &[Mat4]) -> BoneWrite {
+        self.update_bones_impl(model, bones, true)
+    }
+
+    fn update_bones_impl(&self, model: &SkinnedModel, bones: &[Mat4], background: bool) -> BoneWrite {
         let n = bones.len().min(MAX_BONES - 1);
         let (step, k) = self.motion;
         // Materialise the bytes to send: the smooth-motion blend, or the
@@ -2297,7 +2307,7 @@ impl Renderer {
                 return BoneWrite::Direct { bytes: len };
             }
         };
-        if !fresh_or_resized && self.queue_bones(&model.bones, bytes) {
+        if !fresh_or_resized && self.queue_bones(&model.bones, bytes, background) {
             self.count(|c| {
                 c.bone_queued.fetch_add(1, Relaxed);
             });
@@ -2313,10 +2323,12 @@ impl Renderer {
     /// Queue bone `bytes` for `dst` to be copied in when the frame's encoder
     /// is made, as `queue_anim` does for animation writes. False: the caller
     /// writes it now.
-    fn queue_bones(&self, dst: &wgpu::Buffer, bytes: &[u8]) -> bool {
-        // Round 39: direct per-mesh writes are the default (submit-regression
-        // bisect); only `no_bone_per_mesh` re-enables this queue.
-        if !Self::ANIM_CONSOLIDATE || self.toggles.anim_per_mesh || self.toggles.bone_per_mesh {
+    fn queue_bones(&self, dst: &wgpu::Buffer, bytes: &[u8], background: bool) -> bool {
+        // Round 52 split: principals direct by default (`no_bone_per_mesh`
+        // queues them); background people queued by default
+        // (`background_bone_per_mesh` makes them direct).
+        let per_mesh = if background { self.toggles.background_bone_per_mesh } else { self.toggles.bone_per_mesh };
+        if !Self::ANIM_CONSOLIDATE || self.toggles.anim_per_mesh || per_mesh {
             return false;
         }
         let Ok(mut q) = self.bone_anim.lock() else { return false };

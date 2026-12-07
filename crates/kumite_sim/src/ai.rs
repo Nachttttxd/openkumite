@@ -1915,15 +1915,20 @@ impl Ai {
                 self.chain -= 1;
                 self.chain_move = m.id;
                 if cx.escapable() || cx.chance(self.p.throw_escape_prob) {
-                    let list: Vec<Ent> = cx.my_list().into_iter().take(48).collect();
+                    let (mut list, mut list_len) = ([None; 48], 0usize);
+                    for e in cx.my_list().into_iter().take(48) {
+                        list[list_len] = Some(e);
+                        list_len += 1;
+                    }
                     let mut v = 0;
-                    if !list.is_empty() {
-                        let e = list[cx.randint(list.len() as i32) as usize];
-                        v = match e.cond {
-                            0x3A | 0x3C => 1,
-                            0x3B => 2,
-                            _ => e.cmd,
-                        };
+                    if list_len != 0 {
+                        if let Some(e) = list[cx.randint(list_len as i32) as usize] {
+                            v = match e.cond {
+                                0x3A | 0x3C => 1,
+                                0x3B => 2,
+                                _ => e.cmd,
+                            };
+                        }
                     }
                     if v != 0 {
                         self.cmd_to_pad(cx, v, None);
@@ -1935,7 +1940,7 @@ impl Ai {
             }
             // the thrower: the next part of a chain throw, input at its window's start + 1
             if !same && self.chain >= 0 && self.chain < self.p.max_string_length - 1 && cx.chance(self.p.string_continue_prob) {
-                let mut list = Vec::new();
+                let (mut list, mut list_len) = ([None; 6], 0usize);
                 for e in cx.my_list() {
                     if !cx.req_ok(&e) {
                         continue;
@@ -1948,20 +1953,22 @@ impl Ai {
                         cx.data.chain_ok(e.dest, cx.op_moveset, coin)
                     };
                     if ok && (e.cond == 0 || cx.engine_cond(&e)) {
-                        list.push(e);
-                        if list.len() >= 6 {
+                        list[list_len] = Some(e);
+                        list_len += 1;
+                        if list_len >= 6 {
                             break;
                         }
                     }
                 }
-                if list.is_empty() {
+                if list_len == 0 {
                     (self.chain, self.chain_fire, self.chain_entry) = (-1, -1, None);
                 } else {
                     self.chain += 1;
                     self.chain_move = m.id;
-                    let e = list[cx.randint(list.len() as i32) as usize];
-                    self.chain_fire = e.ws + 1;
-                    self.chain_entry = Some(e);
+                    if let Some(e) = list[cx.randint(list_len as i32) as usize] {
+                        self.chain_fire = e.ws + 1;
+                        self.chain_entry = Some(e);
+                    }
                 }
             }
             match self.chain_entry {

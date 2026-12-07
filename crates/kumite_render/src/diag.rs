@@ -182,6 +182,11 @@ pub struct PassToggles {
     /// `no_bone_per_mesh` in the skip list re-enables the round-31 queue
     /// for the A/B pair. `bone_per_mesh` in the list is explicit default.
     pub bone_per_mesh: bool,
+    /// Split bone policy (round 52): background people (`place_people`)
+    /// queue by default (one staging upload); `background_bone_per_mesh`
+    /// in the skip list reverts them to direct writes for the A/B.
+    /// Principals keep `bone_per_mesh` (direct default).
+    pub background_bone_per_mesh: bool,
 }
 
 impl Default for PassToggles {
@@ -205,6 +210,7 @@ impl Default for PassToggles {
             no_strip_batches: false,
             ordered: false,
             bone_per_mesh: true,
+            background_bone_per_mesh: false,
         }
     }
 }
@@ -234,6 +240,7 @@ impl PassToggles {
                 "ordered" => t.ordered = true,
                 "bone_per_mesh" => t.bone_per_mesh = true,
                 "no_bone_per_mesh" => t.bone_per_mesh = false,
+                "background_bone_per_mesh" => t.background_bone_per_mesh = true,
                 other => return Err(format!("unknown pass {other:?}")),
             }
         }
@@ -277,6 +284,7 @@ impl PassToggles {
             ("no_strip_batches", self.no_strip_batches),
             ("ordered", self.ordered),
             ("no_bone_per_mesh", !self.bone_per_mesh),
+            ("background_bone_per_mesh", self.background_bone_per_mesh),
         ];
         all.iter().filter(|(_, on)| *on).map(|(name, _)| *name).collect()
     }

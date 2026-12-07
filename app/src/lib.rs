@@ -1259,7 +1259,7 @@ impl Scene {
             }
             stats.posed += 1;
             self.pose_scratch.skin(ch, place);
-            match r.update_bones(model, &self.pose_scratch.skin) {
+            match r.update_bones_queued(model, &self.pose_scratch.skin) {
                 kumite_render::BoneWrite::Skipped => stats.skipped += 1,
                 kumite_render::BoneWrite::Queued { .. } => stats.queued += 1,
                 kumite_render::BoneWrite::Direct { .. } => stats.direct += 1,
