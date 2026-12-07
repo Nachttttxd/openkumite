@@ -18,6 +18,8 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::Arc;
 use wgpu::util::DeviceExt;
 
+mod gpu_timing;
+
 pub use wgpu;
 
 /// Debug line vertex: world position (metres), RGBA colour. Pairs of vertices form lines.
@@ -35,6 +37,38 @@ pub trait Overlay {
     /// over the window's (the render scale).
     fn draw_under(&mut self, _device: &wgpu::Device, _queue: &wgpu::Queue, _encoder: &mut wgpu::CommandEncoder, _target: &wgpu::TextureView, _size: [u32; 2], _scale: f32) {}
     fn draw(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder, target: &wgpu::TextureView, size: [u32; 2]);
+
+    /// Optional timing-aware counterpart. Existing overlays keep their behavior
+    /// through this default; implementations that own a distinct render pass may
+    /// attach `timestamp_writes` and return true only when they emitted that pass.
+    fn draw_under_timed(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &wgpu::TextureView,
+        size: [u32; 2],
+        scale: f32,
+        timestamp_writes: Option<wgpu::RenderPassTimestampWrites<'_>>,
+    ) -> bool {
+        let _ = timestamp_writes;
+        self.draw_under(device, queue, encoder, target, size, scale);
+        false
+    }
+
+    fn draw_timed(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &wgpu::TextureView,
+        size: [u32; 2],
+        timestamp_writes: Option<wgpu::RenderPassTimestampWrites<'_>>,
+    ) -> bool {
+        let _ = timestamp_writes;
+        self.draw(device, queue, encoder, target, size);
+        false
+    }
 }
 
 /// Per-frame numbers for the debug UI.
@@ -1364,6 +1398,9 @@ pub struct Renderer {
     #[cfg(test)]
     separate_stage_strips_for_test: bool,
     profiler: Option<diag::FrameProfiler>,
+    /// GPU pass timestamps are allocated only when the created device supports them;
+    /// per-frame work is gated by `profiler` and this optional ring.
+    gpu_timestamps: Option<gpu_timing::GpuTimestamps>,
     /// The heartbeat watchdog (round 21): a side thread that names the phase the main thread
     /// is stuck in, so a ~10 s stall shows up in logcat even if Android kills the app. Started
     /// in [`Renderer::init`]; lives as long as the renderer. Wasm: a no-op stub.
@@ -1700,9 +1737,27 @@ impl Renderer {
         // (in a browser, WebGL2's limits so it runs on either WebGPU or WebGL2)
         let base = if cfg!(target_arch = "wasm32") { wgpu::Limits::downlevel_webgl2_defaults() } else { wgpu::Limits::downlevel_defaults() };
         // (2x anti-aliasing, where the adapter has it, needs its own formats' features)
-        let required_features = adapter.features() & wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES;
+        let adapter_features = adapter.features();
+        let mut required_features = adapter_features & wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES;
+        let timestamp_features = wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::TIMESTAMP_QUERY_INSIDE_PASSES;
+        if adapter_features.contains(wgpu::Features::TIMESTAMP_QUERY) && adapter_features.contains(wgpu::Features::TIMESTAMP_QUERY_INSIDE_PASSES) {
+            required_features |= timestamp_features;
+        }
         let (device, queue) =
             adapter.request_device(&wgpu::DeviceDescriptor { label: Some("openkumite"), required_features, required_limits: base.using_resolution(adapter.limits()), ..Default::default() }).await?;
+        let timestamp_period_ns = queue.get_timestamp_period();
+        let device_features = device.features();
+        let timestamp_supported = device_features.contains(timestamp_features) && timestamp_period_ns.is_finite() && timestamp_period_ns > 0.0;
+        log::info!(
+            "GPU timestamp capability: backend={:?} adapter={} adapter_flags={:?} device_flags={:?} period_ns={} enabled={}",
+            info.backend,
+            info.name,
+            adapter_features,
+            device_features,
+            timestamp_period_ns,
+            timestamp_supported
+        );
+        let gpu_timestamps = timestamp_supported.then(|| gpu_timing::GpuTimestamps::new(&device, f64::from(timestamp_period_ns)));
         let max = device.limits().max_texture_dimension_2d;
         let (width, height) = (width.clamp(1, max), height.clamp(1, max));
         let config = match &surface {
@@ -2138,6 +2193,7 @@ impl Renderer {
             #[cfg(test)]
             separate_stage_strips_for_test: false,
             profiler: None,
+            gpu_timestamps,
             watchdog,
             last_calls: diag::CallBreakdown::default(),
             last_would_cull: (0, 0),
@@ -3783,6 +3839,9 @@ impl Renderer {
             })
         };
         let mut enc = self.device.create_command_encoder(&Default::default());
+        let timestamp_slot = if self.profiler.is_some() { self.gpu_timestamps.as_mut().and_then(gpu_timing::GpuTimestamps::reserve) } else { None };
+        let timestamp_queries = timestamp_slot.and_then(|slot| self.gpu_timestamps.as_ref().map(|timestamps| timestamps.query_set(slot).clone()));
+        let timestamp_mask = std::cell::Cell::new(0u16);
         // (round 28: the frame's gathered sky ranges, recorded before any pass reads an
         // index buffer — one write into the staging buffer, then the GPU copies)
         diag::mark(&mut self.profiler, "sky-upload");
@@ -3812,7 +3871,15 @@ impl Renderer {
             let depth = if clear { wgpu::LoadOp::Clear(1.0) } else { wgpu::LoadOp::Load };
             (label, colour, depth, wgpu::StoreOp::Store)
         };
-        let begin = |enc: &mut wgpu::CommandEncoder, (label, colour, depth, depth_store): (&'static str, wgpu::LoadOp<wgpu::Color>, wgpu::LoadOp<f32>, wgpu::StoreOp)| {
+        let begin = |enc: &mut wgpu::CommandEncoder,
+                     (label, colour, depth, depth_store): (&'static str, wgpu::LoadOp<wgpu::Color>, wgpu::LoadOp<f32>, wgpu::StoreOp),
+                     timestamp_pass: Option<gpu_timing::Pass>| {
+            let timestamp_writes = timestamp_pass.and_then(|pass| {
+                timestamp_queries.as_ref().map(|queries| {
+                    timestamp_mask.set(timestamp_mask.get() | pass.mask());
+                    gpu_timing::writes(queries, pass)
+                })
+            });
             enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some(label),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -3822,15 +3889,19 @@ impl Renderer {
                     ops: wgpu::Operations { load: colour, store: wgpu::StoreOp::Store },
                 })],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment { view: &depth_view, depth_ops: Some(wgpu::Operations { load: depth, store: depth_store }), stencil_ops: None }),
-                timestamp_writes: None,
+                timestamp_writes,
                 occlusion_query_set: None,
                 multiview_mask: None,
             })
             .forget_lifetime()
         };
         // the samples resolved into the scene's target
-        let resolve = |enc: &mut wgpu::CommandEncoder| {
+        let resolve = |enc: &mut wgpu::CommandEncoder, timestamp_pass: gpu_timing::Pass| {
             let Some(target) = &resolved else { return };
+            let timestamp_writes = timestamp_queries.as_ref().map(|queries| {
+                timestamp_mask.set(timestamp_mask.get() | timestamp_pass.mask());
+                gpu_timing::writes(queries, timestamp_pass)
+            });
             enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("resolve"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -3843,7 +3914,7 @@ impl Renderer {
                     ops: pass_ops::load_color_discard(),
                 })],
                 depth_stencil_attachment: None,
-                timestamp_writes: None,
+                timestamp_writes,
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
@@ -3908,7 +3979,7 @@ impl Renderer {
         let is_early: &[bool];
         diag::mark(&mut self.profiler, "stage");
         {
-            let mut pass = begin(&mut enc, pass_desc("stage", true));
+            let mut pass = begin(&mut enc, pass_desc("stage", true), Some(gpu_timing::Pass::Main));
             // (round 54, ChatGPT stage-pass: one pass-local DrawState for backdrop,
             // sky-first and the main buckets; strips keep their own fresh state)
             let mut draw_state = crate::draw_state::DrawState::default();
@@ -4214,7 +4285,7 @@ impl Renderer {
                 #[cfg(test)]
                 let strip_probe = if self.separate_stage_strips_for_test {
                     drop(pass);
-                    let mut strips_pass = begin(&mut enc, ("stage strips", wgpu::LoadOp::Load, wgpu::LoadOp::Load, wgpu::StoreOp::Store));
+                    let mut strips_pass = begin(&mut enc, ("stage strips", wgpu::LoadOp::Load, wgpu::LoadOp::Load, wgpu::StoreOp::Store), None);
                     draw_strips(&mut strips_pass)
                 } else {
                     draw_strips(&mut pass)
@@ -4250,20 +4321,26 @@ impl Renderer {
             is_early = fill_early_flags(&mut early_stack, &mut self.early_scratch, models.iter().map(|m| m.early.load(std::sync::atomic::Ordering::Relaxed)));
             diag::mark(&mut self.profiler, "characters");
             if !tog.fighters && is_early.iter().any(|&e| e) {
-                let mut pass = begin(&mut enc, ("early models", wgpu::LoadOp::Load, wgpu::LoadOp::Load, wgpu::StoreOp::Store));
+                let mut pass = begin(&mut enc, ("early models", wgpu::LoadOp::Load, wgpu::LoadOp::Load, wgpu::StoreOp::Store), Some(gpu_timing::Pass::EarlyModels));
                 pass.set_bind_group(0, &self.globals_group, &[]);
                 draw_skinned(&mut pass, is_early, true, &mut stats, &mut calls);
             }
         }
         // the 2D drawn behind the fighters, then the fighters over it
         if let Some(o) = overlay.as_deref_mut() {
-            resolve(&mut enc);
-            match &scene {
-                Some((_, ov, _, size)) => o.draw_under(&self.device, &self.queue, &mut enc, ov, *size, size[0] as f32 / self.config.width as f32),
-                None => o.draw_under(&self.device, &self.queue, &mut enc, &overlay_view()?, [self.config.width, self.config.height], 1.0),
+            resolve(&mut enc, gpu_timing::Pass::ResolveUnder);
+            let pass = gpu_timing::Pass::OverlayUnder;
+            let timestamp_writes = timestamp_queries.as_ref().map(|queries| gpu_timing::writes(queries, pass));
+            let timestamp_enabled = timestamp_writes.is_some();
+            let emitted = match &scene {
+                Some((_, ov, _, size)) => o.draw_under_timed(&self.device, &self.queue, &mut enc, ov, *size, size[0] as f32 / self.config.width as f32, timestamp_writes),
+                None => o.draw_under_timed(&self.device, &self.queue, &mut enc, &overlay_view()?, [self.config.width, self.config.height], 1.0, timestamp_writes),
+            };
+            if timestamp_enabled && emitted {
+                timestamp_mask.set(timestamp_mask.get() | pass.mask());
             }
             if let Some((_, _, group)) = &msaa {
-                let mut pass = begin(&mut enc, ("reload", wgpu::LoadOp::Load, wgpu::LoadOp::Load, wgpu::StoreOp::Store));
+                let mut pass = begin(&mut enc, ("reload", wgpu::LoadOp::Load, wgpu::LoadOp::Load, wgpu::StoreOp::Store), Some(gpu_timing::Pass::Reload));
                 pass.set_pipeline(&pipes.reload);
                 pass.set_bind_group(0, group, &[]);
                 pass.draw(0..3, 0..1);
@@ -4278,6 +4355,11 @@ impl Renderer {
         let redraw_shadow_picture = !tog.shadow_picture && shadow_key.as_ref().is_some_and(|key| self.shadow_picture_key.as_ref() != Some(key));
         if redraw_shadow_picture {
             let view = self.shadow_map.create_view(&Default::default());
+            let timestamp_writes = timestamp_queries.as_ref().map(|queries| {
+                let pass = gpu_timing::Pass::ShadowPicture;
+                timestamp_mask.set(timestamp_mask.get() | pass.mask());
+                gpu_timing::writes(queries, pass)
+            });
             let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("shadow picture"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -4287,7 +4369,7 @@ impl Renderer {
                     ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
                 })],
                 depth_stencil_attachment: None,
-                timestamp_writes: None,
+                timestamp_writes,
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
@@ -4312,7 +4394,7 @@ impl Renderer {
             // (ledger 85, ChatGPT round 92: characters is the last scene-depth user this frame —
             // resolve/glow/blit never read it and the next frame clears it, so discard the tile
             // depth store instead of writing it back)
-            let mut pass = begin(&mut enc, ("characters", wgpu::LoadOp::Load, wgpu::LoadOp::Load, wgpu::StoreOp::Discard));
+            let mut pass = begin(&mut enc, ("characters", wgpu::LoadOp::Load, wgpu::LoadOp::Load, wgpu::StoreOp::Discard), Some(gpu_timing::Pass::Characters));
             pass.set_bind_group(0, &self.globals_group, &[]);
             // the shadows first, on the floor under the fighters (Tekken Tag's after them, below)
             if !tog.fighters && map_shadow.is_none() && active_shadow.is_some() {
@@ -4500,7 +4582,7 @@ impl Renderer {
                 stats.lines = lines.len() as u32 / 2;
             }
         }
-        resolve(&mut enc);
+        resolve(&mut enc, gpu_timing::Pass::ResolveFinal);
         // the glow: the added lights drawn again into its picture at half size (behind the stage and the fighters,
         // drawn first), blurred, added to the scene
         diag::mark(&mut self.profiler, "glow");
@@ -4509,22 +4591,27 @@ impl Renderer {
             // have different lifetimes — the depth pass's colour is cleared again before
             // anything reads it, and the colour pass's depth is never read after it — so
             // the caller passes full ops, and the provably-dead stores are Discard)
-            let target = |enc: &mut wgpu::CommandEncoder, label, view: &wgpu::TextureView, depth: Option<wgpu::Operations<f32>>, colour: wgpu::Operations<wgpu::Color>| {
-                enc.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some(label),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment { view, depth_slice: None, resolve_target: None, ops: colour })],
-                    depth_stencil_attachment: depth.map(|ops| wgpu::RenderPassDepthStencilAttachment { view: &gl.depth, depth_ops: Some(ops), stencil_ops: None }),
-                    timestamp_writes: None,
-                    occlusion_query_set: None,
-                    multiview_mask: None,
-                })
-                .forget_lifetime()
-            };
+            let target =
+                |enc: &mut wgpu::CommandEncoder, label, view: &wgpu::TextureView, depth: Option<wgpu::Operations<f32>>, colour: wgpu::Operations<wgpu::Color>, timestamp_pass: gpu_timing::Pass| {
+                    let timestamp_writes = timestamp_queries.as_ref().map(|queries| {
+                        timestamp_mask.set(timestamp_mask.get() | timestamp_pass.mask());
+                        gpu_timing::writes(queries, timestamp_pass)
+                    });
+                    enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some(label),
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment { view, depth_slice: None, resolve_target: None, ops: colour })],
+                        depth_stencil_attachment: depth.map(|ops| wgpu::RenderPassDepthStencilAttachment { view: &gl.depth, depth_ops: Some(ops), stencil_ops: None }),
+                        timestamp_writes,
+                        occlusion_query_set: None,
+                        multiview_mask: None,
+                    })
+                    .forget_lifetime()
+                };
             {
                 // (the depth pass's colour is discarded: the colour pass clears the same
                 // view first, so nothing ever reads it. Its depth is stored: the colour
                 // pass Loads it for the glow fragments' depth test.)
-                let mut pass = target(&mut enc, "glow depth", &gl.views[0], Some(pass_ops::clear_depth_store()), pass_ops::clear_color_discard(wgpu::Color::BLACK));
+                let mut pass = target(&mut enc, "glow depth", &gl.views[0], Some(pass_ops::clear_depth_store()), pass_ops::clear_color_discard(wgpu::Color::BLACK), gpu_timing::Pass::GlowDepth);
                 let prepared_frame_cull = prepared_effect_cull.unwrap_or_else(|| frame_cull.prepare());
                 pass.set_bind_group(0, &self.globals_group, &[]);
                 pass.set_pipeline(&gp.static_pipeline);
@@ -4607,7 +4694,7 @@ impl Renderer {
                 // (the colour pass's depth is discarded: the blur and the add have no depth
                 // attachment, so nothing reads it after this pass. Its colour is stored:
                 // the blur reads it.)
-                let mut pass = target(&mut enc, "glow", &gl.views[0], Some(pass_ops::load_depth_discard()), pass_ops::clear_color_store(wgpu::Color::BLACK));
+                let mut pass = target(&mut enc, "glow", &gl.views[0], Some(pass_ops::load_depth_discard()), pass_ops::clear_color_store(wgpu::Color::BLACK), gpu_timing::Pass::GlowColour);
                 pass.set_bind_group(0, &self.globals_group, &[]);
                 // (round 20: the layout split — the colour pass's statics draw under `gp.stage_blends`,
                 // the `vs_static` ones on the two-group layout and the sky ones on the three-group
@@ -4667,12 +4754,13 @@ impl Renderer {
                 }
             }
             for (k, pipeline) in self.glow_blur.iter().enumerate() {
-                let mut pass = target(&mut enc, "glow blur", &gl.views[1 - k], None, pass_ops::clear_color_store(wgpu::Color::BLACK));
+                let timestamp_pass = if k == 0 { gpu_timing::Pass::GlowBlur0 } else { gpu_timing::Pass::GlowBlur1 };
+                let mut pass = target(&mut enc, "glow blur", &gl.views[1 - k], None, pass_ops::clear_color_store(wgpu::Color::BLACK), timestamp_pass);
                 pass.set_pipeline(pipeline);
                 pass.set_bind_group(0, &gl.groups[k], &[]);
                 pass.draw(0..3, 0..1);
             }
-            let mut pass = target(&mut enc, "glow add", resolved.as_ref().unwrap_or(&view_tex), None, pass_ops::load_color_store());
+            let mut pass = target(&mut enc, "glow add", resolved.as_ref().unwrap_or(&view_tex), None, pass_ops::load_color_store(), gpu_timing::Pass::GlowAdd);
             pass.set_pipeline(&self.glow_add[usize::from(gamma)]);
             pass.set_bind_group(0, &gl.groups[0], &[]);
             pass.draw(0..3, 0..1);
@@ -4687,6 +4775,11 @@ impl Renderer {
         // the scene to the window
         diag::mark(&mut self.profiler, "blit");
         if let (Some(t), Some(_)) = (self.scene.as_ref(), &scene) {
+            let timestamp_writes = timestamp_queries.as_ref().map(|queries| {
+                let pass = gpu_timing::Pass::Blit;
+                timestamp_mask.set(timestamp_mask.get() | pass.mask());
+                gpu_timing::writes(queries, pass)
+            });
             let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("blit"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -4696,7 +4789,7 @@ impl Renderer {
                     ops: wgpu::Operations { load: wgpu::LoadOp::Clear(self.clear), store: wgpu::StoreOp::Store },
                 })],
                 depth_stencil_attachment: None,
-                timestamp_writes: None,
+                timestamp_writes,
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
@@ -4705,7 +4798,13 @@ impl Renderer {
             pass.draw(0..3, 0..1);
         }
         if let Some(o) = overlay {
-            o.draw(&self.device, &self.queue, &mut enc, &overlay_view()?, [self.config.width, self.config.height]);
+            let pass = gpu_timing::Pass::Overlay;
+            let timestamp_writes = timestamp_queries.as_ref().map(|queries| gpu_timing::writes(queries, pass));
+            let timestamp_enabled = timestamp_writes.is_some();
+            let emitted = o.draw_timed(&self.device, &self.queue, &mut enc, &overlay_view()?, [self.config.width, self.config.height], timestamp_writes);
+            if timestamp_enabled && emitted {
+                timestamp_mask.set(timestamp_mask.get() | pass.mask());
+            }
         }
         let readback = match (&frame, self.capture_next) {
             (Some(f), true) if self.config.usage.contains(wgpu::TextureUsages::COPY_SRC) => Some(self.copy_out(&mut enc, &f.texture)),
@@ -4719,7 +4818,20 @@ impl Renderer {
         diag::mark(&mut self.profiler, "submit");
         let profiling = self.profiler.is_some();
         let t_submit = profiling.then(std::time::Instant::now);
+        let timestamp_mask = timestamp_mask.get();
+        if let (Some(slot), Some(timestamps)) = (timestamp_slot, self.gpu_timestamps.as_ref()) {
+            if timestamp_mask != 0 {
+                timestamps.encode_readback(slot, timestamp_mask, &mut enc);
+            } else {
+                timestamps.cancel(slot);
+            }
+        }
         self.queue.submit([enc.finish()]);
+        if let (Some(slot), Some(timestamps)) = (timestamp_slot, self.gpu_timestamps.as_mut()) {
+            if timestamp_mask != 0 {
+                timestamps.map_submitted(slot, timestamp_mask, &self.device);
+            }
+        }
         if redraw_shadow_picture {
             self.shadow_picture_key = shadow_key;
         }

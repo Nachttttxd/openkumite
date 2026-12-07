@@ -19,7 +19,7 @@
 //! already in the ledger. `kumite_batch_ab.txt` always forces a run regardless.
 
 /// Bump when a round changes batching and the A/B must re-verify every stage once.
-pub const LEDGER_VERSION: u32 = 86; // ledger85 GPU passes + shadow redraw-skip/outside-UV early-out
+pub const LEDGER_VERSION: u32 = 87; // ledger86 + GPU timestamps + clippy fixes
 
 /// What the gate decided for one stage load.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

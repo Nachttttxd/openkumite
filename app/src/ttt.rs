@@ -3074,7 +3074,7 @@ fn draw_select(painter: &egui::Painter, v: &View, art: &Art, d: &Data, roster: &
                     (None, Some(None)) if m == n => (d.picture_ref(&["select", "random_face"]), 128.0, Some(pulse)),
                     _ => (d.picture_ref(&["select", "random_face"]), 128.0, None),
                 };
-                lit(painter, v, art, &file, [x, y, size, size], level);
+                lit(painter, v, art, file, [x, y, size, size], level);
                 for b in fr["bars"].as_array().into_iter().flatten().filter(|_| grey.is_some()) {
                     let g = Color32::from_gray(grey.unwrap_or(0.0) as u8);
                     let [rx, ry, rw, rh] = sv([x + num(&b[0]), y + num(&b[1]), num(&b[2]), num(&b[3])]);
@@ -3106,7 +3106,7 @@ fn draw_select(painter: &egui::Painter, v: &View, art: &Art, d: &Data, roster: &
                 face = d.picture_index_ref(&["select", "faces"], first_body(d, c));
             }
         }
-        lit(painter, v, art, &face, [slot.x, slot.y + dy, size, size], l);
+        lit(painter, v, art, face, [slot.x, slot.y + dy, size, size], l);
     }
     for k in (0..2).filter(|&k| s.sides[k].player.is_some()) {
         let side = &s.sides[k];
@@ -3133,9 +3133,9 @@ fn draw_select(painter: &egui::Painter, v: &View, art: &Art, d: &Data, roster: &
                 };
                 let pt = &q["lines"][k + 2 * m];
                 let (size, y) = (num(&nm["size"]), num(&pt[1]) + if one { num(&q["one_on_one_dy"]) } else { 0.0 });
-                let w = chrome(&painter.with_clip_rect(Rect::NOTHING), v, art, d, &text, 0.0, 0.0, None, size);
+                let w = chrome(&painter.with_clip_rect(Rect::NOTHING), v, art, d, text, 0.0, 0.0, None, size);
                 let x = if k == 0 { num(&pt[0]) - w } else { num(&pt[0]) };
-                chrome(painter, v, art, d, &text, x, y, Some(colour), size);
+                chrome(painter, v, art, d, text, x, y, Some(colour), size);
             }
         }
         let plates = if quick { 0 } else { sel["plates"][k].as_array().map_or(0, Vec::len) };
@@ -3182,7 +3182,7 @@ fn draw_select(painter: &egui::Painter, v: &View, art: &Art, d: &Data, roster: &
         let (x, y) = (slot.x, slot.y + dy);
         lit(painter, v, art, sel["cursors"][k].as_str().unwrap_or_default(), [x + num(&r[0]), y + num(&r[1]), num(&r[2]), num(&r[3])], level);
         let tag = d.picture_index_ref(&["select", "tags"], if player == k { k } else { 6 });
-        sprite(painter, v, art, &tag, x + num(&sel["tag_dx"][k]), y + num(&sel["tag_dy"]), Color32::WHITE);
+        sprite(painter, v, art, tag, x + num(&sel["tag_dx"][k]), y + num(&sel["tag_dy"]), Color32::WHITE);
     }
     // the side nobody plays: INSERT COIN, or the credits, while the frame has `show_mask`'s bits (`select.insert`, from
     // its left at x minus `measure` a letter halved)
@@ -6233,6 +6233,7 @@ struct PrintfChars<'a> {
 
 enum PrintfArgs<'a> {
     Single(Option<u32>),
+    #[allow(dead_code)]
     Slice(&'a [u32]),
 }
 
@@ -6240,6 +6241,7 @@ fn printf_chars(fmt: &str, arg: u32) -> PrintfChars<'_> {
     PrintfChars { rest: fmt, args: PrintfArgs::Single(Some(arg)), arg_at: 0, pending: ['\0'; 18], pending_at: 0, pending_len: 0 }
 }
 
+#[allow(dead_code)]
 fn printf_args_chars<'a>(fmt: &'a str, args: &'a [u32]) -> PrintfChars<'a> {
     PrintfChars { rest: fmt, args: PrintfArgs::Slice(args), arg_at: 0, pending: ['\0'; 18], pending_at: 0, pending_len: 0 }
 }
@@ -6354,7 +6356,7 @@ fn signed_zero_padded(value: i64, width: usize) -> impl Iterator<Item = char> {
     let digits = IntegerChars::unsigned(value.unsigned_abs());
     let digit_count = digits.bytes.len() - digits.at;
     let zeroes = width.saturating_sub(digit_count + usize::from(negative));
-    negative.then_some('-').into_iter().chain(std::iter::repeat('0').take(zeroes)).chain(digits)
+    negative.then_some('-').into_iter().chain(std::iter::repeat_n('0', zeroes)).chain(digits)
 }
 
 fn practice_total_chars(total: i32) -> impl Iterator<Item = char> {
@@ -6570,7 +6572,7 @@ pub fn bowl_results(painter: &egui::Painter, v: &View, art: &Art, d: &Data, scen
             Some(k) if k == p => (bowl_text(scene, "winners", "WINNERS"), 115.0, if frame & 2 != 0 { 2 } else { 11 }),
             Some(_) => (bowl_text(scene, "losers", "LOSERS"), 101.0, 12),
         };
-        bowl_chrome(painter, v, art, d, &word, 472.0 - w, 78.0 + dy, Some(colour), 8.0);
+        bowl_chrome(painter, v, art, d, word, 472.0 - w, 78.0 + dy, Some(colour), 8.0);
         bowl_chrome_chars(painter, v, art, d, &|| printf_chars("%3d", u32::from(card.total())), 415.0, 110.0 + dy, Some(colour), 8.0);
         bowl_card_of(painter, v, art, d, b, p, [36.0, 128.0 + dy], frame);
         if let Some(place) = placed.get(p).copied().flatten().filter(|&k| k < 5 && frame & 0x30 != 0) {
@@ -6631,6 +6633,7 @@ fn exit_start(painter: &egui::Painter, v: &View, art: &Art, d: &Data) {
 /// the cursor lit by the band (0x3F2A38) before the list (0x3F2D00), THE KING OF IRONBOWL above, the help line 109
 /// (or EXIT:START with the help off); `sheet` (the frame): the cursor's record's SCORE SHEET instead of the list.
 #[allow(clippy::too_many_arguments)]
+#[allow(dead_code)]
 pub fn bowl_pause_top(painter: &egui::Painter, v: &View, art: &Art, d: &Data, scene: &kumite_game::bowl::BowlScene, list: &[kumite_game::bowl::Record], cursor: usize, sheet: Option<u64>) {
     bowl_pause_top_body(painter, v, art, d, scene, list, cursor, sheet);
     bowl_pause_top_help(painter, v, art, d, scene, with_progress(|p| p.setting(d, HELP_ROW) != 0));
@@ -6657,7 +6660,7 @@ fn bowl_pause_top_body(painter: &egui::Painter, v: &View, art: &Art, d: &Data, s
     bowl_chrome(painter, v, art, d, bowl_text(scene, "king", "THE KING OF IRONBOWL"), 112.0, 40.0, Some(15), 5.0);
 }
 
-fn bowl_pause_top_help(painter: &egui::Painter, v: &View, art: &Art, d: &Data, scene: &kumite_game::bowl::BowlScene, help: bool) {
+fn bowl_pause_top_help(painter: &egui::Painter, v: &View, art: &Art, d: &Data, _scene: &kumite_game::bowl::BowlScene, help: bool) {
     if help {
         help_line(painter, v, art, d, 109, 0);
     } else {
@@ -8699,6 +8702,7 @@ mod tests {
     /// whose body cannot load — a bare temp assets dir — must return with a pending
     /// request and no poser built; the failure then arrives through the drain, lands in
     /// `failed`, and is not re-requested. A synchronous load would leave nothing pending.)
+    #[test]
     fn practice_damage_character_streams_match_signed_format_bytes() {
         for value in [i32::MIN, -10_000, -100, -10, -1, 0, 1, 9, 10, 99, 100, 999, 1_000, i32::MAX] {
             let old = format!("{value:03}");
@@ -8781,7 +8785,6 @@ mod tests {
         assert_eq!(d.name_ref(99), None);
     }
 
-    #[test]
     #[test]
     fn select_step_on_a_miss_requests_async_and_never_loads_synchronously() {
         let mut d = every();

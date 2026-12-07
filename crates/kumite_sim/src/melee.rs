@@ -552,8 +552,7 @@ impl Melee {
                 kept_count += 1;
             }
         }
-        for p in 0..kept_count {
-            let (i, j) = linking[p];
+        for &(i, j) in linking.iter().take(kept_count) {
             self.on_pair(i, j, |f| f.link(&gd, 0, None));
         }
         // facing, after every actor's logic, against where its opponent is now
@@ -665,8 +664,8 @@ impl Melee {
         let mut active_heap: Vec<usize> = Vec::new();
         let active: &[usize] = if n <= 16 {
             let mut len = 0;
-            for i in 0..n {
-                if !self.actors[i].inactive {
+            for (i, actor) in self.actors.iter().enumerate().take(n) {
+                if !actor.inactive {
                     active_stack[len] = i;
                     len += 1;
                 }
@@ -772,7 +771,7 @@ impl Melee {
                         top = (top.0 + 1, t);
                     }
                 }
-                self.state = MeleeState::TimeUp { winner: (top.0 == 1).then(|| top.1) };
+                self.state = MeleeState::TimeUp { winner: (top.0 == 1).then_some(top.1) };
             }
         }
     }

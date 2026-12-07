@@ -1024,9 +1024,22 @@ fn paint(
     encoder: &mut wgpu::CommandEncoder,
     target: &wgpu::TextureView,
     screen: &egui_wgpu::ScreenDescriptor,
-) {
+) -> bool {
+    paint_timed(renderer, jobs, device, queue, encoder, target, screen, None)
+}
+
+fn paint_timed(
+    renderer: &mut egui_wgpu::Renderer,
+    jobs: &[egui::ClippedPrimitive],
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    encoder: &mut wgpu::CommandEncoder,
+    target: &wgpu::TextureView,
+    screen: &egui_wgpu::ScreenDescriptor,
+    timestamp_writes: Option<wgpu::RenderPassTimestampWrites<'_>>,
+) -> bool {
     if jobs.is_empty() {
-        return;
+        return false;
     }
     let extra = renderer.update_buffers(device, queue, encoder, jobs, screen);
     if !extra.is_empty() {
@@ -1042,12 +1055,13 @@ fn paint(
                 ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
             })],
             depth_stencil_attachment: None,
-            timestamp_writes: None,
+            timestamp_writes,
             occlusion_query_set: None,
             multiview_mask: None,
         })
         .forget_lifetime();
     renderer.render(&mut pass, jobs, screen);
+    true
 }
 
 impl Overlay for EguiFrame<'_> {
@@ -1055,17 +1069,51 @@ impl Overlay for EguiFrame<'_> {
         self.upload(device, queue);
         // into the 3D scene's target: its pixels are the window's times the render scale
         let screen = egui_wgpu::ScreenDescriptor { size_in_pixels: size, pixels_per_point: self.pixels_per_point * scale };
-        paint(self.under_renderer, &self.under, device, queue, encoder, target, &screen);
+        let _ = paint(self.under_renderer, &self.under, device, queue, encoder, target, &screen);
+    }
+
+    fn draw_under_timed(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &wgpu::TextureView,
+        size: [u32; 2],
+        scale: f32,
+        timestamp_writes: Option<wgpu::RenderPassTimestampWrites<'_>>,
+    ) -> bool {
+        self.upload(device, queue);
+        let screen = egui_wgpu::ScreenDescriptor { size_in_pixels: size, pixels_per_point: self.pixels_per_point * scale };
+        paint_timed(self.under_renderer, &self.under, device, queue, encoder, target, &screen, timestamp_writes)
     }
 
     fn draw(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder, target: &wgpu::TextureView, size: [u32; 2]) {
         self.upload(device, queue);
         let screen = egui_wgpu::ScreenDescriptor { size_in_pixels: size, pixels_per_point: self.pixels_per_point };
-        paint(self.renderer, &self.jobs, device, queue, encoder, target, &screen);
+        let _ = paint(self.renderer, &self.jobs, device, queue, encoder, target, &screen);
         for id in std::mem::take(&mut self.textures.free) {
             self.renderer.free_texture(&id);
             self.under_renderer.free_texture(&id);
         }
+    }
+
+    fn draw_timed(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &wgpu::TextureView,
+        size: [u32; 2],
+        timestamp_writes: Option<wgpu::RenderPassTimestampWrites<'_>>,
+    ) -> bool {
+        self.upload(device, queue);
+        let screen = egui_wgpu::ScreenDescriptor { size_in_pixels: size, pixels_per_point: self.pixels_per_point };
+        let emitted = paint_timed(self.renderer, &self.jobs, device, queue, encoder, target, &screen, timestamp_writes);
+        for id in std::mem::take(&mut self.textures.free) {
+            self.renderer.free_texture(&id);
+            self.under_renderer.free_texture(&id);
+        }
+        emitted
     }
 }
 
