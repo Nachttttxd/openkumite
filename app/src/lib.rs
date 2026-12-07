@@ -178,6 +178,8 @@ fn config_file_path(name: &str) -> Option<std::path::PathBuf> {
 
 /// GPU resources for a loaded fight.
 struct Scene {
+    /// Canonical sky mesh storage; frames borrow `MeshList` views instead of keeping
+    /// self-references into this growable vector.
     sky: Vec<StaticMesh>,
     /// The `sky` meshes that move (an arcade stage's carousel, helicopter and flames), and the 60 Hz steps
     /// since the stage was loaded.
@@ -220,6 +222,7 @@ struct Scene {
     floor_shading: Option<kumite_assets::FloorShading>,
     floor_levels: Option<kumite_assets::FloorLevels>,
     fog: Option<([f32; 3], [f32; 2])>,
+    /// Canonical static mesh storage, viewed directly by each frame without a reference-vector cache.
     statics: Vec<StaticMesh>,
     /// The stage's merged statics, when batching is on (round 13: `KUMITE_BATCH` or
     /// `kumite_batch.txt` at stage load): drawn per blend bucket instead of per-mesh.
@@ -391,6 +394,183 @@ impl Person {
     fn body(&self) -> Option<&(usize, Arc<kumite_assets::Character>, SkinnedModel, HashMap<usize, usize>, [glam::Vec3; 2])> {
         let m = self.walker.model();
         self.bodies.iter().find(|b| b.0 == m)
+    }
+}
+
+/// The frame's primary models, represented by their owning source rather than a per-frame
+/// `Vec<&SkinnedModel>`. Each variant reproduces one of the old ordered collection paths.
+enum FrameModelSource<'a, T> {
+    Empty,
+    Direct(&'a [T]),
+    Select { shown: &'a [ttt::Poser], models: &'a HashMap<usize, T> },
+    Pair([Option<&'a T>; 2]),
+    Force { game: &'a Game, models: &'a HashMap<(usize, usize), T> },
+}
+
+impl<'a, T> FrameModelSource<'a, T> {
+    fn iter(&self) -> FramePrimaryIter<'a, T> {
+        match self {
+            Self::Empty => FramePrimaryIter::Empty,
+            Self::Direct(models) => FramePrimaryIter::Direct(models.iter()),
+            Self::Select { shown, models } => FramePrimaryIter::Select(ModelMapIter { keys: PoserRecords { shown: shown.iter() }, models }),
+            Self::Pair(models) => FramePrimaryIter::Pair((*models).into_iter()),
+            Self::Force { game, models } => FramePrimaryIter::Force(ModelPairMapIter { keys: ForceRecords { game, actors: 0..game.fight.actor_count() }, models }),
+        }
+    }
+}
+
+struct PoserRecords<'a> {
+    shown: std::slice::Iter<'a, ttt::Poser>,
+}
+
+impl Iterator for PoserRecords<'_> {
+    type Item = usize;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.shown.next().map(|poser| poser.record)
+    }
+}
+
+struct ModelMapIter<'a, I, T> {
+    keys: I,
+    models: &'a HashMap<usize, T>,
+}
+
+impl<'a, I, T> Iterator for ModelMapIter<'a, I, T>
+where
+    I: Iterator<Item = usize>,
+{
+    type Item = &'a T;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.keys.find_map(|key| self.models.get(&key))
+    }
+}
+
+struct ForceRecords<'a> {
+    game: &'a Game,
+    actors: std::ops::Range<usize>,
+}
+
+impl Iterator for ForceRecords<'_> {
+    type Item = (usize, usize);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        next_actor_model(&mut self.actors, |actor| self.game.body_of(actor).map(|body| body.model_record))
+    }
+}
+
+fn next_actor_model<I, F>(actors: &mut I, mut record_of: F) -> Option<(usize, usize)>
+where
+    I: Iterator<Item = usize>,
+    F: FnMut(usize) -> Option<usize>,
+{
+    actors.find_map(|actor| record_of(actor).map(|record| (actor, record)))
+}
+
+struct ModelPairMapIter<'a, I, T> {
+    keys: I,
+    models: &'a HashMap<(usize, usize), T>,
+}
+
+impl<'a, I, T> Iterator for ModelPairMapIter<'a, I, T>
+where
+    I: Iterator<Item = (usize, usize)>,
+{
+    type Item = &'a T;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.keys.find_map(|key| self.models.get(&key))
+    }
+}
+
+enum FramePrimaryIter<'a, T> {
+    Empty,
+    Direct(std::slice::Iter<'a, T>),
+    Select(ModelMapIter<'a, PoserRecords<'a>, T>),
+    Pair(std::array::IntoIter<Option<&'a T>, 2>),
+    Force(ModelPairMapIter<'a, ForceRecords<'a>, T>),
+}
+
+impl<'a, T> Iterator for FramePrimaryIter<'a, T> {
+    type Item = &'a T;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Empty => None,
+            Self::Direct(models) => models.next(),
+            Self::Select(models) => models.next(),
+            Self::Pair(models) => models.find_map(std::convert::identity),
+            Self::Force(models) => models.next(),
+        }
+    }
+}
+
+/// Repeatable view of the full model sequence for one frame. People follow primary models
+/// only when the caller explicitly attaches them (the original statics-visible condition).
+struct FrameModelList<'a> {
+    primary: FrameModelSource<'a, SkinnedModel>,
+    people: Option<&'a [Person]>,
+}
+
+fn eligible_person_model<'a, T: ?Sized, W, H, M>(has_walker: W, hidden: H, model: M) -> Option<&'a T>
+where
+    W: FnOnce() -> bool,
+    H: FnOnce() -> bool,
+    M: FnOnce() -> Option<&'a T>,
+{
+    if has_walker() && !hidden() {
+        model()
+    } else {
+        None
+    }
+}
+
+impl<'a> FrameModelList<'a> {
+    fn empty() -> Self {
+        Self { primary: FrameModelSource::Empty, people: None }
+    }
+
+    fn direct(models: &'a [SkinnedModel]) -> Self {
+        Self { primary: FrameModelSource::Direct(models), people: None }
+    }
+
+    fn select(shown: &'a [ttt::Poser], models: &'a HashMap<usize, SkinnedModel>) -> Self {
+        Self { primary: FrameModelSource::Select { shown, models }, people: None }
+    }
+
+    fn pair(models: [Option<&'a SkinnedModel>; 2]) -> Self {
+        Self { primary: FrameModelSource::Pair(models), people: None }
+    }
+
+    fn force(game: &'a Game, models: &'a HashMap<(usize, usize), SkinnedModel>) -> Self {
+        Self { primary: FrameModelSource::Force { game, models }, people: None }
+    }
+
+    fn with_people(mut self, people: &'a [Person]) -> Self {
+        self.people = Some(people);
+        self
+    }
+
+    fn iter(&self) -> FrameModelIter<'a> {
+        FrameModelIter { primary: self.primary.iter(), people: self.people.map(<[Person]>::iter) }
+    }
+}
+
+struct FrameModelIter<'a> {
+    primary: FramePrimaryIter<'a, SkinnedModel>,
+    people: Option<std::slice::Iter<'a, Person>>,
+}
+
+impl<'a> Iterator for FrameModelIter<'a> {
+    type Item = &'a SkinnedModel;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if let Some(model) = self.primary.next() {
+            return Some(model);
+        }
+        let people = self.people.as_mut()?;
+        people.find_map(|person| eligible_person_model(|| person.walker.now().is_some(), || person.hidden.get(), || person.body().map(|body| &body.2)))
     }
 }
 
@@ -1072,6 +1252,24 @@ fn log_animation_census(moving: &[Moving], channels: &[(kumite_assets::TextureCh
         seen.len(),
         texels / 1_000_000
     );
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StageMeshVisibility {
+    Full,
+    Hidden,
+    StaticsOnly,
+}
+
+/// Choose a borrowed stage-mesh view for the three list states used by the frame selection:
+/// ordinary full stage, hidden stage, and Force's final round (statics without sky).
+fn frame_mesh_lists<'a, T, M>(sky: &'a [T], statics: &'a [T], visibility: StageMeshVisibility, models: M) -> (kumite_render::MeshList<'a, T>, kumite_render::MeshList<'a, T>, M) {
+    let (sky, statics) = match visibility {
+        StageMeshVisibility::Full => (kumite_render::MeshList::slice(sky), kumite_render::MeshList::slice(statics)),
+        StageMeshVisibility::Hidden => (kumite_render::MeshList::slice(&[]), kumite_render::MeshList::slice(&[])),
+        StageMeshVisibility::StaticsOnly => (kumite_render::MeshList::slice(&[]), kumite_render::MeshList::slice(statics)),
+    };
+    (sky, statics, models)
 }
 
 impl Scene {
@@ -7636,39 +7834,39 @@ impl App {
         if scene_profiling {
             r.mark_phase("scene-lists");
         }
-        let (sky, statics, models): (Vec<_>, Vec<_>, Vec<_>) = match (&self.scene, &self.fight) {
-            (None, None) => (vec![], vec![], self.posers.shown.iter().filter_map(|p| self.poser_models.get(&p.record)).collect()),
-            (Some(s), None) if matches!(self.screen, Some(Screen::Records(_))) => (s.sky.iter().collect(), s.statics.iter().collect(), vec![]),
-            (Some(s), None) if self.tag.is_some() => (s.sky.iter().collect(), s.statics.iter().collect(), s.models.iter().collect()),
-            (Some(s), None) if self.ttt_ending.as_ref().is_some_and(|e| e.scene.is_some()) => {
-                let Some((run, scene)) = self.ttt_ending.as_ref().and_then(|e| Some((e, e.scene.as_ref()?))) else { return };
-                let shown = (0..2).filter_map(|k| scene.pose(k)).filter_map(|p| run.models.get(p.0)).collect();
-                (s.sky.iter().collect(), s.statics.iter().collect(), shown)
-            }
-            (Some(s), None) if self.bowl.is_some() => {
-                let Some(run) = self.bowl.as_ref() else { return };
-                let k = run.scene.bowl.current;
-                let mate = run.scene.partner_pose().and(run.partners.get(k)).and_then(Option::as_ref);
-                (s.sky.iter().collect(), s.statics.iter().collect(), run.models.get(k).into_iter().chain(mate).collect())
-            }
-            (Some(s), None) if self.embu.is_some() => {
-                let Some(run) = self.embu.as_ref() else { return };
-                let shown = (0..2).filter(|&k| run.scene.pose(k).is_some()).filter_map(|k| run.models[k].get(&run.scene.models[k])).collect();
-                (s.sky.iter().collect(), s.statics.iter().collect(), shown)
-            }
-            (Some(s), Some(f)) => match &f.cutscene {
-                Some(cs) if cs.scene.stage_visible => (s.sky.iter().collect(), s.statics.iter().collect(), cs.models.iter().collect()),
-                Some(cs) => (vec![], vec![], cs.models.iter().collect()),
-                None if s.force_models.is_some() => {
-                    let g = &f.bout.game;
-                    let Some(cache) = s.force_models.as_ref() else { return };
-                    let models = (0..g.fight.actor_count()).filter_map(|k| g.body_of(k).and_then(|b| cache.get(&(k, b.model_record)))).collect();
-                    (if force_final { vec![] } else { s.sky.iter().collect() }, s.statics.iter().collect(), models)
+        let (sky, statics, models): (kumite_render::MeshList<'_, kumite_render::StaticMesh>, kumite_render::MeshList<'_, kumite_render::StaticMesh>, FrameModelList<'_>) =
+            match (&self.scene, &self.fight) {
+                (None, None) => (kumite_render::MeshList::slice(&[]), kumite_render::MeshList::slice(&[]), FrameModelList::select(&self.posers.shown, &self.poser_models)),
+                (Some(s), None) if matches!(self.screen, Some(Screen::Records(_))) => frame_mesh_lists(&s.sky, &s.statics, StageMeshVisibility::Full, FrameModelList::empty()),
+                (Some(s), None) if self.tag.is_some() => frame_mesh_lists(&s.sky, &s.statics, StageMeshVisibility::Full, FrameModelList::direct(&s.models)),
+                (Some(s), None) if self.ttt_ending.as_ref().is_some_and(|e| e.scene.is_some()) => {
+                    let Some((run, scene)) = self.ttt_ending.as_ref().and_then(|e| Some((e, e.scene.as_ref()?))) else { return };
+                    let shown = std::array::from_fn(|k| scene.pose(k).and_then(|p| run.models.get(p.0)));
+                    frame_mesh_lists(&s.sky, &s.statics, StageMeshVisibility::Full, FrameModelList::pair(shown))
                 }
-                None => (s.sky.iter().collect(), s.statics.iter().collect(), s.models.iter().collect()),
-            },
-            _ => (vec![], vec![], vec![]),
-        };
+                (Some(s), None) if self.bowl.is_some() => {
+                    let Some(run) = self.bowl.as_ref() else { return };
+                    let k = run.scene.bowl.current;
+                    let mate = run.scene.partner_pose().and(run.partners.get(k)).and_then(Option::as_ref);
+                    frame_mesh_lists(&s.sky, &s.statics, StageMeshVisibility::Full, FrameModelList::pair([run.models.get(k), mate]))
+                }
+                (Some(s), None) if self.embu.is_some() => {
+                    let Some(run) = self.embu.as_ref() else { return };
+                    let shown = std::array::from_fn(|k| run.scene.pose(k).and_then(|_| run.models[k].get(&run.scene.models[k])));
+                    frame_mesh_lists(&s.sky, &s.statics, StageMeshVisibility::Full, FrameModelList::pair(shown))
+                }
+                (Some(s), Some(f)) => match &f.cutscene {
+                    Some(cs) if cs.scene.stage_visible => frame_mesh_lists(&s.sky, &s.statics, StageMeshVisibility::Full, FrameModelList::direct(&cs.models)),
+                    Some(cs) => frame_mesh_lists(&s.sky, &s.statics, StageMeshVisibility::Hidden, FrameModelList::direct(&cs.models)),
+                    None if s.force_models.is_some() => {
+                        let g = &f.bout.game;
+                        let Some(cache) = s.force_models.as_ref() else { return };
+                        frame_mesh_lists(&s.sky, &s.statics, if force_final { StageMeshVisibility::StaticsOnly } else { StageMeshVisibility::Full }, FrameModelList::force(g, cache))
+                    }
+                    None => frame_mesh_lists(&s.sky, &s.statics, StageMeshVisibility::Full, FrameModelList::direct(&s.models)),
+                },
+                _ => (kumite_render::MeshList::slice(&[]), kumite_render::MeshList::slice(&[]), FrameModelList::empty()),
+            };
         if scene_profiling {
             r.mark_phase("scene-strips");
         }
@@ -7691,11 +7889,13 @@ impl App {
             r.mark_phase("scene-people");
         }
         // the arena's background characters wherever it is drawn
-        let mut models = models;
-        let models_before_people = models.len();
-        if let (Some(s), false) = (self.scene.as_ref(), statics.is_empty()) {
-            models.extend(s.people.iter().filter(|p| p.walker.now().is_some() && !p.hidden.get()).filter_map(|p| p.body().map(|b| &b.2)));
-        }
+        let models_before_people = if scene_profiling { models.iter().count() } else { 0 };
+        let models = match (self.scene.as_ref(), statics.is_empty()) {
+            (Some(s), false) => models.with_people(&s.people),
+            _ => models,
+        };
+        let models_after_people = if scene_profiling { models.iter().count() } else { 0 };
+        let model_view = kumite_render::ModelListView::new(move || models.iter());
         if scene_profiling {
             r.mark_phase("scene-flare");
         }
@@ -7844,7 +8044,7 @@ impl App {
             counts.statics += statics.len() as u64;
             counts.models += models_before_people as u64;
             counts.strips += strips.len() as u64;
-            counts.people += (models.len() - models_before_people) as u64;
+            counts.people += models_after_people.saturating_sub(models_before_people) as u64;
             counts.people_total += people_stats.total;
             counts.people_no_walker_body += people_stats.no_walker_body;
             counts.people_hidden += people_stats.hidden;
@@ -7990,11 +8190,11 @@ impl App {
                 // (round 30: the statics in batch-plan order for the isolation
                 // chain's C0 render — only when this frame draws the whole scene's
                 // statics, so the permutation indexes the same list)
-                let ordered: Vec<&kumite_render::StaticMesh> = match self.scene.as_ref() {
-                    Some(s) if s.batch_order.len() == statics.len() && s.statics.len() == statics.len() => s.batch_order.iter().filter_map(|&i| statics.get(i).copied()).collect(),
-                    _ => statics.clone(),
+                let ordered = match self.scene.as_ref() {
+                    Some(s) if s.batch_order.len() == statics.len() && s.statics.len() == statics.len() => kumite_render::MeshList::ordered(&s.statics, &s.batch_order).unwrap_or(statics),
+                    _ => statics,
                 };
-                ab_msg = Some(kumite_render::watchdog::scope("batch-ab", || batch_ab_once(r, &cam, &sky, &statics, &ordered, strips, bs, &models, particles.as_ref(), &lines)));
+                ab_msg = Some(kumite_render::watchdog::scope("batch-ab", || batch_ab_once(r, &cam, sky, statics, ordered, strips, bs, &model_view, particles.as_ref(), &lines)));
             }
         }
         let result = match self.egui.as_mut() {
@@ -8358,9 +8558,9 @@ impl App {
                     self.game_data |= game_data;
                 }
                 self.debug.ui_ms = t.elapsed().as_secs_f32() * 1000.0;
-                r.render_with(&cam, &sky, &statics, strips, batched, &models, particles.as_ref(), &lines, Some(&mut frame))
+                r.render_with_mesh_lists_and_models(&cam, sky, statics, strips, batched, &model_view, particles.as_ref(), &lines, Some(&mut frame))
             }
-            None => r.render_with(&cam, &sky, &statics, strips, batched, &models, particles.as_ref(), &lines, None),
+            None => r.render_with_mesh_lists_and_models(&cam, sky, statics, strips, batched, &model_view, particles.as_ref(), &lines, None),
         };
         if ab_ran {
             if let Some(s) = self.scene.as_mut() {
@@ -8703,18 +8903,22 @@ fn project_point(cam: &Camera, size: [u32; 2], window: egui::Rect, view: &art::S
 /// produced the same pixels. It still does NOT prove the centroid safe: the centroid only
 /// changes the sort key, and a key change that leaves this frame's pixels identical is
 /// still a different key.)
-fn batch_ab_once(
+fn batch_ab_once<'a, F, I>(
     r: &mut kumite_render::Renderer,
     cam: &kumite_render::Camera,
-    sky: &[&kumite_render::StaticMesh],
-    statics: &[&kumite_render::StaticMesh],
-    ordered: &[&kumite_render::StaticMesh],
+    sky: kumite_render::MeshList<'_, kumite_render::StaticMesh>,
+    statics: kumite_render::MeshList<'_, kumite_render::StaticMesh>,
+    ordered: kumite_render::MeshList<'_, kumite_render::StaticMesh>,
     strips: &[(usize, bool, usize)],
     batched: &kumite_render::batched_statics::BatchedStatics,
-    models: &[&kumite_render::SkinnedModel],
+    models: &kumite_render::ModelListView<F, I>,
     particles: Option<&kumite_render::Particles>,
     lines: &[kumite_render::LineVertex],
-) -> (String, bool) {
+) -> (String, bool)
+where
+    F: Fn() -> I,
+    I: Iterator<Item = &'a kumite_render::SkinnedModel>,
+{
     // (round 20: three captures — per-mesh twice, then batched. The control (the two per-mesh
     // renders) says whether the harness is deterministic; without it a 0 diff could be luck and
     // a non-zero diff a false alarm. One more offscreen render at stage load; the A/B renders
@@ -8722,11 +8926,11 @@ fn batch_ab_once(
     // (round 21: the draw-call counts of the A and B renders — the 0-diff line is trivial when
     // the batched render quietly used the per-mesh path, so the verdict now says whether
     // batching actually drew fewer calls.)
-    let calls_per_mesh = r.render_offscreen_with(cam, sky, statics, strips, None, models, particles, lines).map(|s| s.draw_calls).unwrap_or(0);
+    let calls_per_mesh = r.render_offscreen_with_mesh_lists_and_models(cam, sky, statics, strips, None, models, particles, lines).map(|s| s.draw_calls).unwrap_or(0);
     let a1 = r.capture();
-    let _ = r.render_offscreen_with(cam, sky, statics, strips, None, models, particles, lines);
+    let _ = r.render_offscreen_with_mesh_lists_and_models(cam, sky, statics, strips, None, models, particles, lines);
     let a2 = r.capture();
-    let calls_batched = r.render_offscreen_with(cam, sky, statics, strips, Some(batched), models, particles, lines).map(|s| s.draw_calls).unwrap_or(0);
+    let calls_batched = r.render_offscreen_with_mesh_lists_and_models(cam, sky, statics, strips, Some(batched), models, particles, lines).map(|s| s.draw_calls).unwrap_or(0);
     let b = r.capture();
     let (a1, a2, b) = match (a1, a2, b) {
         (Ok(a1), Ok(a2), Ok(b)) if a1.width == b.width && a1.height == b.height && a2.width == b.width && a2.height == b.height => (a1, a2, b),
@@ -8778,20 +8982,24 @@ fn batch_ab_once(
 /// One isolation render: set `toggles`, render offscreen without strips, capture,
 /// and restore the renderer's toggles on every path. `batched` None is per-mesh.
 #[allow(clippy::too_many_arguments)]
-fn ab_render(
+fn ab_render<'a, F, I>(
     r: &mut kumite_render::Renderer,
     cam: &kumite_render::Camera,
-    sky: &[&kumite_render::StaticMesh],
-    statics: &[&kumite_render::StaticMesh],
+    sky: kumite_render::MeshList<'_, kumite_render::StaticMesh>,
+    statics: kumite_render::MeshList<'_, kumite_render::StaticMesh>,
     batched: Option<&kumite_render::batched_statics::BatchedStatics>,
-    models: &[&kumite_render::SkinnedModel],
+    models: &kumite_render::ModelListView<F, I>,
     particles: Option<&kumite_render::Particles>,
     lines: &[kumite_render::LineVertex],
     toggles: kumite_render::diag::PassToggles,
-) -> Option<kumite_render::Image> {
+) -> Option<kumite_render::Image>
+where
+    F: Fn() -> I,
+    I: Iterator<Item = &'a kumite_render::SkinnedModel>,
+{
     let saved = r.toggles();
     r.set_toggles(toggles);
-    let rendered = r.render_offscreen_with(cam, sky, statics, &[], batched, models, particles, lines);
+    let rendered = r.render_offscreen_with_mesh_lists_and_models(cam, sky, statics, &[], batched, models, particles, lines);
     let captured = rendered.ok().and_then(|_| r.capture().ok());
     r.set_toggles(saved);
     captured
@@ -8800,23 +9008,28 @@ fn ab_render(
 /// The round-30 isolation chain (see `batch_ab_once`): returns the culprit summary
 /// to append to the A/B log line. `original` is the with-strips diff that armed it.
 #[allow(clippy::too_many_arguments)]
-fn ab_isolation(
+fn ab_isolation<'a, F, I>(
     r: &mut kumite_render::Renderer,
     cam: &kumite_render::Camera,
-    sky: &[&kumite_render::StaticMesh],
-    statics: &[&kumite_render::StaticMesh],
-    ordered: &[&kumite_render::StaticMesh],
+    sky: kumite_render::MeshList<'_, kumite_render::StaticMesh>,
+    statics: kumite_render::MeshList<'_, kumite_render::StaticMesh>,
+    ordered: kumite_render::MeshList<'_, kumite_render::StaticMesh>,
     batched: &kumite_render::batched_statics::BatchedStatics,
-    models: &[&kumite_render::SkinnedModel],
+    models: &kumite_render::ModelListView<F, I>,
     particles: Option<&kumite_render::Particles>,
     lines: &[kumite_render::LineVertex],
     original: usize,
-) -> String {
+) -> String
+where
+    F: Fn() -> I,
+    I: Iterator<Item = &'a kumite_render::SkinnedModel>,
+{
     use kumite_render::diag::PassToggles;
     let base = r.toggles();
-    let shot = |r: &mut kumite_render::Renderer, statics: &[&kumite_render::StaticMesh], batched: Option<&kumite_render::batched_statics::BatchedStatics>, toggles: PassToggles| {
-        ab_render(r, cam, sky, statics, batched, models, particles, lines, toggles)
-    };
+    let shot = |r: &mut kumite_render::Renderer,
+                statics: kumite_render::MeshList<'_, kumite_render::StaticMesh>,
+                batched: Option<&kumite_render::batched_statics::BatchedStatics>,
+                toggles: PassToggles| { ab_render(r, cam, sky, statics, batched, models, particles, lines, toggles) };
     let (Some(a0), Some(c0), Some(d0), Some(e0)) =
         (shot(r, statics, None, base), shot(r, ordered, None, base), shot(r, statics, Some(batched), PassToggles { no_cell_cull: true, ..base }), shot(r, statics, Some(batched), base))
     else {
@@ -11658,6 +11871,25 @@ fn run(data: std::path::PathBuf, root: std::path::PathBuf, args: Vec<String>) ->
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn frame_stage_mesh_visibility_matches_full_hidden_and_force_final_cases() {
+        let sky = ["sky-a", "sky-b"];
+        let statics = ["static-a", "static-b", "static-c"];
+
+        let (visible_sky, visible_statics, models) = super::frame_mesh_lists(&sky, &statics, super::StageMeshVisibility::Full, 7);
+        assert_eq!(visible_sky.iter().copied().collect::<Vec<_>>(), sky);
+        assert_eq!(visible_statics.iter().copied().collect::<Vec<_>>(), statics);
+        assert_eq!(models, 7);
+
+        let (hidden_sky, hidden_statics, _) = super::frame_mesh_lists(&sky, &statics, super::StageMeshVisibility::Hidden, ());
+        assert!(hidden_sky.is_empty());
+        assert!(hidden_statics.is_empty());
+
+        let (final_sky, final_statics, _) = super::frame_mesh_lists(&sky, &statics, super::StageMeshVisibility::StaticsOnly, ());
+        assert!(final_sky.is_empty());
+        assert_eq!(final_statics.iter().copied().collect::<Vec<_>>(), statics);
+    }
+
     /// The scene advances its own walkers once; Tag's game-owned copies are advanced elsewhere.
     #[test]
     fn arena_walker_stepping_respects_scene_ownership() {

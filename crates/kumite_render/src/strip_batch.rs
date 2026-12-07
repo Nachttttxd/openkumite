@@ -5,7 +5,7 @@
 //! pipeline and texture, preserving triangle/index order. A run is used at draw time only
 //! when every member passes the original per-mesh culls.
 
-use crate::{StaticMesh, StaticVertex, Texture};
+use crate::{MeshList, StaticMesh, StaticVertex, Texture};
 use std::collections::HashMap;
 use std::sync::Arc;
 use wgpu::util::DeviceExt as _;
@@ -29,6 +29,11 @@ impl StripBatch {
     /// The descriptors still identify this exact consecutive list after the sky prefix grows
     /// (e.g. an ending adds late props). Refuse stale runs rather than risk drawing wrong data.
     pub fn matches(&self, strips: &[(usize, bool, usize)], statics: &[&StaticMesh]) -> bool {
+        self.matches_view(strips, MeshList::refs(statics))
+    }
+
+    /// Same matching predicate as `matches`, without requiring a temporary reference slice.
+    pub(crate) fn matches_view(&self, strips: &[(usize, bool, usize)], statics: MeshList<'_, StaticMesh>) -> bool {
         let Some(entries) = strips.get(self.start..self.start.saturating_add(self.len)) else { return false };
         if entries.len() != self.len || self.members.len() != self.len || self.mesh_keys.len() != self.len {
             return false;

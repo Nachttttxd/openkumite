@@ -94,6 +94,20 @@ pub enum BoneWrite {
 
 /// The exact-bytes skip test: bit equality, so `-0.0` against `0.0` is a
 /// change and a length change is never skippable.
+/// Round 55 (DeepSeek): the from..to index range for blend pipeline `k` of a skinned
+/// model. Semantics match the pre-round-55 expression exactly:
+/// range = [blend_from, layers[0], layers[1], count]; from = range[k/2],
+/// to = range[k/2+1]; skip when from >= to or k/2 is outside the pair list.
+#[inline]
+fn blend_range(blend_from: u32, layers: [u32; 2], count: u32, k: usize) -> Option<(u32, u32)> {
+    let pairs = [(blend_from, layers[0]), (layers[0], layers[1]), (layers[1], count)];
+    let &(from, to) = pairs.get(k / 2)?;
+    if from >= to {
+        return None;
+    }
+    Some((from, to))
+}
+
 fn bones_unchanged(last: Option<&[u8]>, bytes: &[u8]) -> bool {
     last.is_some_and(|l| l == bytes)
 }
@@ -591,6 +605,167 @@ pub struct StaticMesh {
     batched: bool,
 }
 
+/// A non-owning mesh sequence. `Slice` views the owner's contiguous mesh storage directly;
+/// `Ordered` applies a validated in-range index sequence without materializing references. `Refs`
+/// keeps compatibility with callers that already have a reference slice. No variant clones
+/// or owns meshes, so mutations to a mesh remain visible to the renderer.
+pub struct MeshList<'a, T> {
+    source: MeshListSource<'a, T>,
+}
+
+enum MeshListSource<'a, T> {
+    Slice(&'a [T]),
+    Refs(&'a [&'a T]),
+    Ordered(&'a [T], &'a [usize]),
+}
+
+impl<T> Copy for MeshListSource<'_, T> {}
+impl<T> Clone for MeshListSource<'_, T> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<T> Copy for MeshList<'_, T> {}
+impl<T> Clone for MeshList<'_, T> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<'a, T> MeshList<'a, T> {
+    /// View every item in a contiguous owner slice, in its original order.
+    pub fn slice(items: &'a [T]) -> Self {
+        Self { source: MeshListSource::Slice(items) }
+    }
+
+    /// View an existing list of references without copying it.
+    pub fn refs(items: &'a [&'a T]) -> Self {
+        Self { source: MeshListSource::Refs(items) }
+    }
+
+    /// View `items` in the given index sequence. Repeated or omitted indices are preserved;
+    /// callers that require a permutation must establish that invariant themselves. Returns
+    /// `None` if any index is out of range. The diagnostic A/B caller supplies `Scene.batch_order`,
+    /// which is built as a permutation; indices are checked once, not during rendering.
+    pub fn ordered(items: &'a [T], order: &'a [usize]) -> Option<Self> {
+        order.iter().all(|&i| i < items.len()).then_some(Self { source: MeshListSource::Ordered(items, order) })
+    }
+
+    pub fn len(self) -> usize {
+        match self.source {
+            MeshListSource::Slice(items) => items.len(),
+            MeshListSource::Refs(items) => items.len(),
+            MeshListSource::Ordered(_, order) => order.len(),
+        }
+    }
+
+    pub fn is_empty(self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn get(self, index: usize) -> Option<&'a T> {
+        match self.source {
+            MeshListSource::Slice(items) => items.get(index),
+            MeshListSource::Refs(items) => items.get(index).copied(),
+            MeshListSource::Ordered(items, order) => order.get(index).and_then(|&i| items.get(i)),
+        }
+    }
+
+    pub fn iter(self) -> MeshListIter<'a, T> {
+        let source = match self.source {
+            MeshListSource::Slice(items) => MeshListIterSource::Slice(items.iter()),
+            MeshListSource::Refs(items) => MeshListIterSource::Refs(items.iter().copied()),
+            MeshListSource::Ordered(items, order) => MeshListIterSource::Ordered(items, order.iter()),
+        };
+        MeshListIter { source }
+    }
+
+    /// An identity component for ordered views, used to keep visibility-cache keys distinct.
+    fn order_identity(self) -> usize {
+        match self.source {
+            MeshListSource::Ordered(_, order) => order.as_ptr() as usize,
+            _ => 0,
+        }
+    }
+}
+
+enum MeshListIterSource<'a, T> {
+    Slice(std::slice::Iter<'a, T>),
+    Refs(std::iter::Copied<std::slice::Iter<'a, &'a T>>),
+    Ordered(&'a [T], std::slice::Iter<'a, usize>),
+}
+
+/// Iterator returned by [`MeshList::iter`].
+pub struct MeshListIter<'a, T> {
+    source: MeshListIterSource<'a, T>,
+}
+
+impl<'a, T> Iterator for MeshListIter<'a, T> {
+    type Item = &'a T;
+    fn next(&mut self) -> Option<Self::Item> {
+        match &mut self.source {
+            MeshListIterSource::Slice(items) => items.next(),
+            MeshListIterSource::Refs(items) => items.next(),
+            MeshListIterSource::Ordered(items, order) => order.next().map(|&i| &items[i]),
+        }
+    }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let len = match &self.source {
+            MeshListIterSource::Slice(items) => items.len(),
+            MeshListIterSource::Refs(items) => items.len(),
+            MeshListIterSource::Ordered(_, order) => order.len(),
+        };
+        (len, Some(len))
+    }
+}
+
+impl<T> ExactSizeIterator for MeshListIter<'_, T> {}
+
+impl<'a, T> IntoIterator for MeshList<'a, T> {
+    type Item = &'a T;
+    type IntoIter = MeshListIter<'a, T>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
+/// A repeatable borrowed view of the frame's skinned models (round 55, Manus): the
+/// factory supplies a fresh ordered iterator per traversal, so no per-frame
+/// `Vec<&SkinnedModel>` is collected. Stored inline; no heap allocation.
+pub struct ModelListView<F, I> {
+    factory: F,
+    _iterator: std::marker::PhantomData<fn() -> I>,
+}
+
+impl<F, I> ModelListView<F, I> {
+    pub fn new(factory: F) -> Self {
+        Self { factory, _iterator: std::marker::PhantomData }
+    }
+}
+
+impl<F, I> ModelListView<F, I>
+where
+    F: Fn() -> I,
+{
+    /// Start a fresh traversal in the sequence's original order.
+    pub fn iter(&self) -> I {
+        (self.factory)()
+    }
+}
+
+impl<'model, F, I> IntoIterator for &ModelListView<F, I>
+where
+    F: Fn() -> I,
+    I: Iterator<Item = &'model SkinnedModel>,
+{
+    type Item = &'model SkinnedModel;
+    type IntoIter = I;
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
 /// A sky mesh's rigid transform for this frame: the matrix, and the uniform buffer + bind group carrying it
 /// to `vs_sky` (made on the first [`Renderer::spin_mesh`] call, so a mesh that never moves has none).
 struct Spin {
@@ -781,6 +956,16 @@ fn off_screen_with_clip([lo, hi]: [Vec3; 2], m: Mat4, guard: f32) -> bool {
     all_behind || all_out != 0
 }
 
+/// (Round 54, ChatGPT floor-shadow+glow job.) The floor-shadow per-mesh keep test,
+/// lazy: an invisible non-cell mesh cannot draw whatever the shadow picture says, so
+/// its eight-corner shadow test is skipped; cell meshes and `no_shadow_cull` keep
+/// their original early exits. Result identical to
+/// `no_shadow_cull || has_cells || (!shadow_off && screen_visible)`.
+#[inline]
+fn floor_shadow_mesh_keep(no_shadow_cull: bool, has_cells: bool, screen_visible: impl FnOnce() -> bool, shadow_off: impl FnOnce() -> bool) -> bool {
+    no_shadow_cull || has_cells || (screen_visible() && !shadow_off())
+}
+
 /// Whether each static is drawn this frame: its floor-cell exemption, or its bounds on screen.
 /// The predicate the main, strips, floor-shadow and glow passes all share (each tests the same
 /// bounds through the same `floor` and `view_proj`), computed once per frame into `out` — one
@@ -799,8 +984,9 @@ fn statics_visible<'a>(meshes: impl Iterator<Item = (&'a [Vec3; 2], bool)>, floo
 /// static is a floor-cell mesh, `statics_visible` yields all-true regardless of camera —
 /// yet walking 5616 large `StaticMesh` values to learn that cost 2.13 ms/frame on Tag.
 /// This caches the all-cells verdict for one statics list identity (first/last mesh
-/// address + length; the scene's statics are one contiguous list, so the identity is
-/// stable across frames) and the frame then fills `visible` with one resize. A different
+/// address + length, plus the index-sequence address for ordered views; the scene's
+/// canonical statics are contiguous and stable across frames) and the frame then fills
+/// `visible` with one resize. A different
 /// list recomputes through the exact generic path and re-caches; stage load also calls
 /// `Renderer::invalidate_visible_cache`, so a reloaded stage at a reused address with the
 /// same length can never inherit the old verdict. Mixed lists never take the fast path.
@@ -809,19 +995,32 @@ struct StaticsVisibleCache {
     first: usize,
     last: usize,
     len: usize,
+    order: usize,
     all_cells: bool,
 }
 
 impl StaticsVisibleCache {
-    fn key(statics: &[&StaticMesh]) -> (usize, usize, usize) {
-        (statics.first().map_or(0, |m| std::ptr::from_ref(*m) as usize), statics.last().map_or(0, |m| std::ptr::from_ref(*m) as usize), statics.len())
+    fn key(statics: MeshList<'_, StaticMesh>) -> (usize, usize, usize, usize) {
+        let len = statics.len();
+        let first = statics.get(0).map_or(0, |m| std::ptr::from_ref(m) as usize);
+        let last = len.checked_sub(1).and_then(|i| statics.get(i)).map_or(0, |m| std::ptr::from_ref(m) as usize);
+        (first, last, len, statics.order_identity())
     }
-    fn of(statics: &[&StaticMesh]) -> Self {
-        let (first, last, len) = Self::key(statics);
-        Self { first, last, len, all_cells: statics.iter().all(|m| m.cells) }
+    fn of(statics: MeshList<'_, StaticMesh>) -> Self {
+        let (first, last, len, order) = Self::key(statics);
+        Self { first, last, len, order, all_cells: statics.iter().all(|m| m.cells) }
     }
-    fn fast_path(cache: Option<Self>, statics: &[&StaticMesh]) -> bool {
-        cache.is_some_and(|c| c.all_cells && (c.first, c.last, c.len) == Self::key(statics))
+    fn fast_path(cache: Option<Self>, statics: MeshList<'_, StaticMesh>) -> bool {
+        cache.is_some_and(|c| c.all_cells && (c.first, c.last, c.len, c.order) == Self::key(statics))
+    }
+    /// (Round 54, DeepSeek prep-visible job, adapted to the real cache.) Whether the
+    /// verdict must be recomputed for `statics`: only a different list identity does.
+    /// A mixed list previously re-walked every mesh's `cells` flag through `of` on
+    /// EVERY frame (the generic branch unconditionally re-cached), a second full
+    /// walk beside `statics_visible` itself; the same list's verdict cannot change
+    /// without a stage reload, which invalidates the cache.
+    fn stale(cache: Option<Self>, statics: MeshList<'_, StaticMesh>) -> bool {
+        !cache.is_some_and(|c| (c.first, c.last, c.len, c.order) == Self::key(statics))
     }
 }
 
@@ -858,6 +1057,42 @@ pub fn build_strips(statics: &[StaticMesh], sky: &[StaticMesh], strips: &mut Vec
 /// below (enabled round 27) and the `no_strip_cell_cull` A/B toggle.
 fn strip_cell_culled(m: &StaticMesh, cull: &cell_cull::PreparedFrameCull) -> bool {
     cull.off(m.bounds, m.cell_span)
+}
+
+/// (Round 54, ChatGPT strips-pass job.) Find a strip batch beginning at `strip_index`
+/// using the batches' strictly increasing start indices (`strip_batch::build` flushes
+/// disjoint runs in ascending strip order). `cursor` advances past batches the strip
+/// loop has passed and consumes a batch when its start is reached — including a
+/// rejected candidate, exactly as the old per-strip `binary_search_by_key` considered
+/// each batch only at its start. Equivalent for strictly increasing starts; tested
+/// against binary search below, including accepted-batch jumps.
+fn next_strip_batch_index<T>(batches: &[T], cursor: &mut usize, strip_index: usize, start: impl Fn(&T) -> usize) -> Option<usize> {
+    while let Some(batch) = batches.get(*cursor) {
+        let batch_start = start(batch);
+        if batch_start < strip_index {
+            *cursor += 1;
+        } else if batch_start == strip_index {
+            let found = *cursor;
+            *cursor += 1;
+            return Some(found);
+        } else {
+            return None;
+        }
+    }
+    None
+}
+
+/// (Round 54.) A non-cell mesh that is `visible` after the normal prep-visible
+/// computation has already passed the ordinary bounds cull (`cells || !off_screen`
+/// with `cells == false`), and its strip cell-cull cannot then return true: a
+/// non-cell mesh's `cell_span` is `None` (the same bounds test, same place/view_proj/
+/// guard) or `UNBOUNDED` (never culled), never a finite span — `summarize_static_vertices`
+/// only builds a finite span from cell vertices, which would set `cells`. The proof
+/// fails when `visible` was all-filled (`no_cull` or the all-cells cache fast path),
+/// so the caller passes that as `plain_bounds_were_tested`.
+#[inline]
+fn plain_strip_cell_cull_is_redundant(plain_bounds_were_tested: bool, cells: bool) -> bool {
+    plain_bounds_were_tested && !cells
 }
 
 /// (Round 27: enabled — the round-26 probe showed 73–89% of static strips would be culled
@@ -1113,6 +1348,8 @@ pub struct Renderer {
     /// but the batch cull IS enabled in the main pass (round 27), so `last_would_cull_batches`
     /// counts what it drops.
     last_would_cull: (u32, u32),
+    submit_split: SubmitSplit,
+    prep_visible_split: PrepVisibleSplit,
     /// How many of this frame's main-pass batches (blend 0 or 4) the cell cull dropped:
     /// (culled, total). Logged with the profiler report (round 27).
     last_would_cull_batches: (u32, u32),
@@ -1223,6 +1460,147 @@ pub struct Renderer {
 /// every `set_pipeline`, because a pipeline switch can drop the binding. (Round 11: only worth
 /// it where one pipeline draws many meshes — the first-sky loop and the order loop. The strips
 /// and glow loops switch pipeline per mesh, so there is nothing to dedup there.)
+/// A visibility hint is meaningful only in static-mesh index space (round 54).
+/// `None` means this is a sky mesh or the index is unavailable; only `Some(false)`
+/// may reject a static early — `Some(true)` is never proof bounds were tested.
+#[inline]
+fn stage_visibility_hint(visible: &[bool], is_statics: bool, index: usize) -> Option<bool> {
+    if is_statics {
+        visible.get(index).copied()
+    } else {
+        None
+    }
+}
+
+/// Round 54 (DeepSeek submit-split, adapted: std Instant, real CurrentSurfaceTexture
+/// arms): CPU timings for acquire / finish+submit / bookkeeping / present, so the next
+/// device log names which bound dominates the submit phase. Zero cost when profiler off.
+#[derive(Default, Debug)]
+struct SubmitSplit {
+    acquire_us: u64,
+    acquire_calls: u64,
+    acquire_occluded: u64,
+    acquire_other: u64,
+    submit_us: u64,
+    submit_calls: u64,
+    bookkeeping_us: u64,
+    bookkeeping_calls: u64,
+    present_us: u64,
+    present_calls: u64,
+    since: Option<std::time::Instant>,
+}
+impl SubmitSplit {
+    fn record_acquire(&mut self, us: u64, occluded: bool, other: bool) {
+        self.acquire_us += us;
+        self.acquire_calls += 1;
+        self.acquire_occluded += u64::from(occluded);
+        self.acquire_other += u64::from(other);
+    }
+    fn total_calls(&self) -> u64 {
+        self.acquire_calls + self.submit_calls + self.bookkeeping_calls + self.present_calls
+    }
+    fn check_flush(&mut self, now: std::time::Instant) -> Option<String> {
+        let Some(prev) = self.since else {
+            if self.total_calls() > 0 {
+                self.since = Some(now);
+            }
+            return None;
+        };
+        let elapsed = now.duration_since(prev);
+        if elapsed.as_secs() < 1 {
+            return None;
+        }
+        let secs = elapsed.as_secs_f64().max(1.0);
+        let per = |us: u64, n: u64| if n == 0 { 0.0 } else { us as f64 / 1000.0 / n as f64 };
+        let line = (self.total_calls() > 0).then(|| format!(
+            "submit-split: acquire {:.2} ms x{:.1}/s ({} occluded, {} other), submit {:.2} ms x{:.1}/s, bookkeeping {:.2} ms x{:.1}/s, present {:.2} ms x{:.1}/s; totals acquire {:.1} submit {:.1} present {:.1} ms/s",
+            per(self.acquire_us, self.acquire_calls), self.acquire_calls as f64 / secs,
+            self.acquire_occluded, self.acquire_other,
+            per(self.submit_us, self.submit_calls), self.submit_calls as f64 / secs,
+            per(self.bookkeeping_us, self.bookkeeping_calls), self.bookkeeping_calls as f64 / secs,
+            per(self.present_us, self.present_calls), self.present_calls as f64 / secs,
+            self.acquire_us as f64 / 1000.0 / secs,
+            self.submit_us as f64 / 1000.0 / secs,
+            self.present_us as f64 / 1000.0 / secs));
+        *self = SubmitSplit { since: Some(now), ..Default::default() };
+        line
+    }
+}
+/// Round 54 (DeepSeek prep-visible job, adapted: std Instant — `web_time` is not a
+/// dependency — and the real `StaticsVisibleCache` paths): which prep-visible fill
+/// fired and what it cost, so the next device log names whether the phase time is
+/// the all-cells fast fill, the mixed generic walk, the `no_cull` fill, or empty.
+/// Zero cost when the profiler is off.
+#[derive(Default, Debug)]
+struct PrepVisibleSplit {
+    fast_us: u64,
+    fast_calls: u64,
+    mixed_us: u64,
+    mixed_calls: u64,
+    no_cull_us: u64,
+    no_cull_calls: u64,
+    empty_us: u64,
+    empty_calls: u64,
+    since: Option<std::time::Instant>,
+}
+impl PrepVisibleSplit {
+    fn record(&mut self, path: PrepVisiblePath, us: u64) {
+        let (total, calls) = match path {
+            PrepVisiblePath::Fast => (&mut self.fast_us, &mut self.fast_calls),
+            PrepVisiblePath::Mixed => (&mut self.mixed_us, &mut self.mixed_calls),
+            PrepVisiblePath::NoCull => (&mut self.no_cull_us, &mut self.no_cull_calls),
+            PrepVisiblePath::Empty => (&mut self.empty_us, &mut self.empty_calls),
+        };
+        *total += us;
+        *calls += 1;
+    }
+    fn total_calls(&self) -> u64 {
+        self.fast_calls + self.mixed_calls + self.no_cull_calls + self.empty_calls
+    }
+    fn check_flush(&mut self, now: std::time::Instant) -> Option<String> {
+        let Some(prev) = self.since else {
+            if self.total_calls() > 0 {
+                self.since = Some(now);
+            }
+            return None;
+        };
+        let elapsed = now.duration_since(prev);
+        if elapsed.as_secs() < 1 {
+            return None;
+        }
+        let secs = elapsed.as_secs_f64().max(1.0);
+        let per = |us: u64, n: u64| if n == 0 { 0.0 } else { us as f64 / n as f64 };
+        let total_us = self.fast_us + self.mixed_us + self.no_cull_us + self.empty_us;
+        let line = (self.total_calls() > 0).then(|| {
+            format!(
+                "prep-visible-split: total {:.3} ms/s [fast {}x{:.1}us, mixed {}x{:.1}us, no_cull {}x{:.1}us, empty {}x{:.1}us]",
+                total_us as f64 / 1000.0 / secs,
+                self.fast_calls,
+                per(self.fast_us, self.fast_calls),
+                self.mixed_calls,
+                per(self.mixed_us, self.mixed_calls),
+                self.no_cull_calls,
+                per(self.no_cull_us, self.no_cull_calls),
+                self.empty_calls,
+                per(self.empty_us, self.empty_calls)
+            )
+        });
+        *self = PrepVisibleSplit { since: Some(now), ..Default::default() };
+        line
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum PrepVisiblePath {
+    Fast,
+    Mixed,
+    NoCull,
+    Empty,
+}
+#[inline]
+fn nanos_to_us(d: std::time::Duration) -> u64 {
+    (d.as_nanos() / 1000) as u64
+}
+
 struct SpinBinder {
     last: *const wgpu::BindGroup,
 }
@@ -1726,6 +2104,8 @@ impl Renderer {
             watchdog,
             last_calls: diag::CallBreakdown::default(),
             last_would_cull: (0, 0),
+            submit_split: SubmitSplit::default(),
+            prep_visible_split: PrepVisibleSplit::default(),
             last_would_cull_batches: (0, 0),
             last_floor_shadow_batches: (0, 0),
             scene: None,
@@ -2861,6 +3241,47 @@ impl Renderer {
         lines: &[LineVertex],
         overlay: Option<&mut dyn Overlay>,
     ) -> Result<RenderStats> {
+        self.render_with_mesh_lists(cam, MeshList::refs(sky), MeshList::refs(statics), strips, batched, models, particles, lines, overlay)
+    }
+
+    /// Draw a frame from borrowed mesh-list views. Use this when the meshes are already stored
+    /// contiguously or in an index order, avoiding a per-frame `Vec<&StaticMesh>` conversion.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_with_mesh_lists(
+        &mut self,
+        cam: &Camera,
+        sky: MeshList<'_, StaticMesh>,
+        statics: MeshList<'_, StaticMesh>,
+        strips: &[(usize, bool, usize)],
+        batched: Option<&batched_statics::BatchedStatics>,
+        models: &[&SkinnedModel],
+        particles: Option<&Particles>,
+        lines: &[LineVertex],
+        overlay: Option<&mut dyn Overlay>,
+    ) -> Result<RenderStats> {
+        let model_list = ModelListView::new(|| models.iter().copied());
+        self.render_with_mesh_lists_and_models(cam, sky, statics, strips, batched, &model_list, particles, lines, overlay)
+    }
+
+    /// Borrowed-model counterpart to [`Renderer::render_with_mesh_lists`]. The factory
+    /// supplies a fresh ordered iterator for every pass through the model sequence.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_with_mesh_lists_and_models<'a, F, I>(
+        &mut self,
+        cam: &Camera,
+        sky: MeshList<'_, StaticMesh>,
+        statics: MeshList<'_, StaticMesh>,
+        strips: &[(usize, bool, usize)],
+        batched: Option<&batched_statics::BatchedStatics>,
+        models: &ModelListView<F, I>,
+        particles: Option<&Particles>,
+        lines: &[LineVertex],
+        overlay: Option<&mut dyn Overlay>,
+    ) -> Result<RenderStats>
+    where
+        F: Fn() -> I,
+        I: Iterator<Item = &'a SkinnedModel>,
+    {
         self.render_with_target(cam, sky, statics, strips, batched, models, particles, lines, overlay, false)
     }
 
@@ -2880,28 +3301,70 @@ impl Renderer {
         particles: Option<&Particles>,
         lines: &[LineVertex],
     ) -> Result<RenderStats> {
+        self.render_offscreen_with_mesh_lists(cam, MeshList::refs(sky), MeshList::refs(statics), strips, batched, models, particles, lines)
+    }
+
+    /// Offscreen counterpart to [`Renderer::render_with_mesh_lists`], used by the A/B harness.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_offscreen_with_mesh_lists(
+        &mut self,
+        cam: &Camera,
+        sky: MeshList<'_, StaticMesh>,
+        statics: MeshList<'_, StaticMesh>,
+        strips: &[(usize, bool, usize)],
+        batched: Option<&batched_statics::BatchedStatics>,
+        models: &[&SkinnedModel],
+        particles: Option<&Particles>,
+        lines: &[LineVertex],
+    ) -> Result<RenderStats> {
+        let model_list = ModelListView::new(|| models.iter().copied());
+        self.render_offscreen_with_mesh_lists_and_models(cam, sky, statics, strips, batched, &model_list, particles, lines)
+    }
+
+    /// Offscreen counterpart to [`Renderer::render_with_mesh_lists_and_models`], used by
+    /// the A/B harness.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_offscreen_with_mesh_lists_and_models<'a, F, I>(
+        &mut self,
+        cam: &Camera,
+        sky: MeshList<'_, StaticMesh>,
+        statics: MeshList<'_, StaticMesh>,
+        strips: &[(usize, bool, usize)],
+        batched: Option<&batched_statics::BatchedStatics>,
+        models: &ModelListView<F, I>,
+        particles: Option<&Particles>,
+        lines: &[LineVertex],
+    ) -> Result<RenderStats>
+    where
+        F: Fn() -> I,
+        I: Iterator<Item = &'a SkinnedModel>,
+    {
         self.render_with_target(cam, sky, statics, strips, batched, models, particles, lines, None, true)
     }
 
     /// The shared frame implementation behind `render_with` and `render_offscreen_with`.
     /// `offscreen` draws into the offscreen texture instead of the window surface.
     #[allow(clippy::too_many_arguments)] // one frame's independent parts
-    fn render_with_target(
+    fn render_with_target<'a, F, I>(
         &mut self,
         cam: &Camera,
-        sky: &[&StaticMesh],
-        statics: &[&StaticMesh],
+        sky: MeshList<'_, StaticMesh>,
+        statics: MeshList<'_, StaticMesh>,
         // the stage's strips, built once at stage load and cached on the scene (round 25):
         // (the pipeline's base, whether the mesh is one of the sky's, its index in its list)
         strips: &[(usize, bool, usize)],
         // the stage's merged statics, when batching is on (None: every static draws per-mesh)
         batched: Option<&batched_statics::BatchedStatics>,
-        models: &[&SkinnedModel],
+        models: &ModelListView<F, I>,
         particles: Option<&Particles>,
         lines: &[LineVertex],
         mut overlay: Option<&mut dyn Overlay>,
         offscreen: bool,
-    ) -> Result<RenderStats> {
+    ) -> Result<RenderStats>
+    where
+        F: Fn() -> I,
+        I: Iterator<Item = &'a SkinnedModel>,
+    {
         let mut stats = RenderStats::default();
         // (round 21: the per-pass draw-call breakdown — what the frame's call count is made of.
         // Stored in `self.last_calls` at the end of the frame and logged with the profiler report.)
@@ -2980,14 +3443,34 @@ impl Renderer {
         // static per frame instead of one per pass; `no_cull` marks every static visible, so the
         // passes all draw it — the culling A/B)
         diag::mark(&mut self.profiler, "prep-visible");
-        if tog.no_cull || StaticsVisibleCache::fast_path(self.visible_cache.get(), statics) {
+        let prep_path = if statics.is_empty() {
+            PrepVisiblePath::Empty
+        } else if tog.no_cull {
+            PrepVisiblePath::NoCull
+        } else if StaticsVisibleCache::fast_path(self.visible_cache.get(), statics) {
+            PrepVisiblePath::Fast
+        } else {
+            PrepVisiblePath::Mixed
+        };
+        let prep_t0 = self.profiler.is_some().then(std::time::Instant::now);
+        if tog.no_cull || prep_path == PrepVisiblePath::Fast {
             // no_cull, or (round 53) every static is a cell mesh so the generic predicate is
             // all-true anyway: one fill instead of walking every StaticMesh.
             self.visible.clear();
             self.visible.resize(statics.len(), true);
         } else {
             statics_visible(statics.iter().map(|m| (&m.bounds, m.cells)), cam.floor, view_proj, &mut self.visible);
-            self.visible_cache.set(Some(StaticsVisibleCache::of(statics)));
+            // (round 54: only a different list recomputes the verdict — a mixed list
+            // no longer re-walks every `cells` flag each frame just to re-cache false)
+            if StaticsVisibleCache::stale(self.visible_cache.get(), statics) {
+                self.visible_cache.set(Some(StaticsVisibleCache::of(statics)));
+            }
+        }
+        if let Some(t0) = prep_t0 {
+            self.prep_visible_split.record(prep_path, nanos_to_us(t0.elapsed()));
+            if let Some(line) = self.prep_visible_split.check_flush(std::time::Instant::now()) {
+                log::info!("{line}");
+            }
         }
         // Tekken Tag's shadows: their darkening, when there are some to draw
         let map_shadow = cam.shadow.filter(|s| s.toward.y > 0.01).and_then(|s| s.alpha);
@@ -3090,15 +3573,28 @@ impl Renderer {
             None
         } else {
             match &self.surface {
-                Some(surface) => match surface.get_current_texture() {
-                    wgpu::CurrentSurfaceTexture::Success(f) | wgpu::CurrentSurfaceTexture::Suboptimal(f) => Some(f),
-                    wgpu::CurrentSurfaceTexture::Occluded => return Ok(RenderStats { skipped: 1, ..stats }), // window hidden: skip the frame
-                    other => {
-                        log::warn!("surface: {other:?}; reconfiguring");
-                        surface.configure(&self.device, &self.config);
-                        return Ok(stats);
+                Some(surface) => {
+                    let t_acquire = self.profiler.is_some().then(std::time::Instant::now);
+                    let tex = surface.get_current_texture();
+                    if let Some(t) = t_acquire {
+                        let us = nanos_to_us(t.elapsed());
+                        let (occ, other) = match &tex {
+                            wgpu::CurrentSurfaceTexture::Occluded => (true, false),
+                            wgpu::CurrentSurfaceTexture::Success(_) | wgpu::CurrentSurfaceTexture::Suboptimal(_) => (false, false),
+                            _ => (false, true),
+                        };
+                        self.submit_split.record_acquire(us, occ, other);
                     }
-                },
+                    match tex {
+                        wgpu::CurrentSurfaceTexture::Success(f) | wgpu::CurrentSurfaceTexture::Suboptimal(f) => Some(f),
+                        wgpu::CurrentSurfaceTexture::Occluded => return Ok(RenderStats { skipped: 1, ..stats }), // window hidden: skip the frame
+                        other => {
+                            log::warn!("surface: {other:?}; reconfiguring");
+                            surface.configure(&self.device, &self.config);
+                            return Ok(stats);
+                        }
+                    }
+                }
                 None => None,
             }
         };
@@ -3157,6 +3653,10 @@ impl Renderer {
             let size = scene.as_ref().map_or([self.config.width, self.config.height], |s| s.3).map(|d| (d / 2).max(1));
             self.glow_target(size);
         }
+        // (round 54, ChatGPT floor-shadow+glow: one prepared frame cull shared by the
+        // floor-shadow and glow-depth batch tests, built only when either can run;
+        // equivalence with `FrameCull::off` is cell_cull's differential tests)
+        let prepared_effect_cull = ((!tog.floor_shadow && map_shadow.is_some()) || glows).then(|| frame_cull.prepare());
         let pipes = &self.pipes[usize::from(gamma)];
         let view_tex = match &scene {
             Some(s) if gamma => s.1.clone(),
@@ -3293,28 +3793,31 @@ impl Renderer {
         diag::mark(&mut self.profiler, "stage");
         {
             let mut pass = begin(&mut enc, pass_desc("stage", true));
+            // (round 54, ChatGPT stage-pass: one pass-local DrawState for backdrop,
+            // sky-first and the main buckets; strips keep their own fresh state)
+            let mut draw_state = crate::draw_state::DrawState::default();
             pass.set_bind_group(0, &self.globals_group, &[]);
             // the 2D pictures behind everything, their 4:3 picture's x brought to the window's
             let squeeze = (4.0 / 3.0) / self.aspect();
             for (texture, vertices) in &self.backdrop {
                 let vertices: Vec<StaticVertex> = vertices.iter().map(|v| StaticVertex { pos: [v.pos[0] * squeeze, v.pos[1], 0.0], ..*v }).collect();
                 let vbuf = self.stage(bytemuck::cast_slice(&vertices));
-                pass.set_pipeline(&pipes.backdrop_pipeline);
-                pass.set_bind_group(1, texture.group(smooth), &[]);
+                draw_state.pipeline(&mut pass, &pipes.backdrop_pipeline);
+                draw_state.group(&mut pass, 1, texture.group(smooth));
                 pass.set_vertex_buffer(0, vbuf.slice(..));
                 pass.draw(0..vertices.len() as u32, 0..1);
                 stats.draw_calls += 1;
             }
-            pass.set_pipeline(&pipes.sky_pipeline);
+            draw_state.pipeline(&mut pass, &pipes.sky_pipeline);
             let mut binder = SpinBinder::new();
             for m in sky.iter().filter(|m| m.first) {
-                pass.set_bind_group(1, m.texture.group(smooth), &[]);
+                draw_state.group(&mut pass, 1, m.texture.group(smooth));
                 let g = self.spin_group(m);
                 if binder.needs(g) {
                     pass.set_bind_group(2, g, &[]);
                 }
-                pass.set_vertex_buffer(0, m.vbuf.slice(..));
-                pass.set_index_buffer(m.ibuf.slice(..), wgpu::IndexFormat::Uint32);
+                draw_state.vertex0(&mut pass, &m.vbuf, 0..m.vbuf.size());
+                draw_state.index(&mut pass, &m.ibuf, 0..m.ibuf.size(), wgpu::IndexFormat::Uint32);
                 let kept = m.kept.get();
                 pass.draw_indexed(0..kept, 0, 0..1);
                 stats.draw_calls += 1;
@@ -3332,9 +3835,12 @@ impl Renderer {
                 // floor-cell mesh, whose vertices the shader moves by whole windows, and never the drum's
                 // meshes, which are placed by the sky, not the floor)
                 let is_statics = std::ptr::eq(pipeline, &pipes.static_pipeline);
+                let ordered = if is_statics && !tog.statics { batched.and_then(|bs| bs.ordered()) } else { None };
+                let batch_cull = (!(tog.no_cull || tog.no_cell_cull)).then_some(&frame_cull);
                 for (blend, pipeline) in [(0, pipeline), (5, pipeline), (4, full)] {
-                    pass.set_pipeline(pipeline);
+                    draw_state.pipeline(&mut pass, pipeline);
                     binder.reset();
+                    let previous_group = if blend == 5 { self.previous.as_ref().map(|p| &p.1) } else { None };
                     // (round 32, DeepSeek ordered-planner job: with the ordered plan
                     // built, this bucket's batches and loose statics draw interleaved
                     // in static index order — the per-mesh order — with the same keep
@@ -3342,8 +3848,8 @@ impl Renderer {
                     // bucket is loose-only, exactly as per-mesh. Sky meshes never take
                     // this path: the batches are statics only.)
                     if is_statics && !tog.statics {
-                        if let Some(order) = batched.and_then(|bs| bs.ordered()) {
-                            let cull = (!(tog.no_cull || tog.no_cell_cull)).then_some(&frame_cull);
+                        if let Some(order) = ordered {
+                            let cull = batch_cull;
                             for item in order {
                                 match item {
                                     static_batch::DrawItem::Batch(bid) => {
@@ -3351,26 +3857,31 @@ impl Renderer {
                                         if b.blend != blend || cull.is_some_and(|c| b.off(c)) {
                                             continue;
                                         }
-                                        pass.set_bind_group(1, b.texture.group(smooth), &[]);
-                                        pass.set_vertex_buffer(0, b.vbuf.slice(..));
-                                        pass.set_index_buffer(b.ibuf.slice(..), b.format);
+                                        draw_state.group(&mut pass, 1, b.texture.group(smooth));
+                                        draw_state.vertex0(&mut pass, &b.vbuf, 0..b.vbuf.size());
+                                        draw_state.index(&mut pass, &b.ibuf, 0..b.ibuf.size(), b.format);
                                         pass.draw_indexed(0..b.count, 0, 0..1);
                                         stats.draw_calls += 1;
                                         calls.main_batches += 1;
                                     }
                                     static_batch::DrawItem::Loose(i) => {
-                                        let Some(m) = statics.get(*i) else { continue };
-                                        if m.blend != blend || m.late || m.first || !visible[*i] {
+                                        let hint = stage_visibility_hint(visible, true, *i);
+                                        if hint == Some(false) {
                                             continue;
                                         }
-                                        let group = match (m.blend, &self.previous) {
-                                            (5, Some(p)) => &p.1,
-                                            (5, None) => continue,
-                                            _ => m.texture.group(smooth),
+                                        let Some(m) = statics.get(*i) else { continue };
+                                        if m.blend != blend || m.late || m.first || (hint != Some(true) && !visible[*i]) {
+                                            continue;
+                                        }
+                                        let group = if blend == 5 {
+                                            let Some(group) = previous_group else { continue };
+                                            group
+                                        } else {
+                                            m.texture.group(smooth)
                                         };
-                                        pass.set_bind_group(1, group, &[]);
-                                        pass.set_vertex_buffer(0, m.vbuf.slice(..));
-                                        pass.set_index_buffer(m.ibuf.slice(..), wgpu::IndexFormat::Uint32);
+                                        draw_state.group(&mut pass, 1, group);
+                                        draw_state.vertex0(&mut pass, &m.vbuf, 0..m.vbuf.size());
+                                        draw_state.index(&mut pass, &m.ibuf, 0..m.ibuf.size(), wgpu::IndexFormat::Uint32);
                                         pass.draw_indexed(0..m.count, 0, 0..1);
                                         stats.draw_calls += 1;
                                         calls.main_meshes += 1;
@@ -3391,25 +3902,30 @@ impl Renderer {
                             // (round 20: the layout split — the static pipeline's layout is the
                             // two-group one now, so no group-2 binding is passed. Round 27: the
                             // batches are culled by the frame's cell cull, unless `no_cull`.)
-                            let c = bs.draw(&mut pass, blend, (!(tog.no_cull || tog.no_cell_cull)).then_some(&frame_cull), None, |t| t.group(smooth));
+                            let c = bs.draw(&mut pass, blend, batch_cull, None, |t| t.group(smooth));
                             stats.draw_calls += c.drawn;
                             calls.main_batches += c.drawn;
+                            if c.drawn != 0 {
+                                draw_state.forget_bindings();
+                            }
                         }
                     }
-                    for (_, m) in meshes
-                        .iter()
-                        .enumerate()
-                        .filter(|(i, m)| m.blend == blend && !m.late && !m.first && (!m.batched || batched.is_none()) && (!tog.statics || !is_statics) && (!is_statics || visible[*i]))
-                    {
-                        // (sky meshes are never culled, so the `visible` index is only ever read for
-                        // a static — the `!is_statics` short-circuit keeps it from touching the bitset
-                        // for a sky index)
-                        let group = match (m.blend, &self.previous) {
-                            (5, Some(p)) => &p.1,
-                            (5, None) => continue,
-                            _ => m.texture.group(smooth),
+                    for i in 0..meshes.len() {
+                        let hint = stage_visibility_hint(visible, is_statics && !tog.statics, i);
+                        if hint == Some(false) {
+                            continue;
+                        }
+                        let Some(m) = meshes.get(i) else { continue };
+                        if m.blend != blend || m.late || m.first || (m.batched && batched.is_some()) || (tog.statics && is_statics) || (is_statics && hint != Some(true) && !visible[i]) {
+                            continue;
+                        }
+                        let group = if blend == 5 {
+                            let Some(group) = previous_group else { continue };
+                            group
+                        } else {
+                            m.texture.group(smooth)
                         };
-                        pass.set_bind_group(1, group, &[]);
+                        draw_state.group(&mut pass, 1, group);
                         // (a sky mesh's turn: its own matrix, or the identity when it never moves)
                         if !is_statics {
                             let g = self.spin_group(m);
@@ -3417,8 +3933,8 @@ impl Renderer {
                                 pass.set_bind_group(2, g, &[]);
                             }
                         }
-                        pass.set_vertex_buffer(0, m.vbuf.slice(..));
-                        pass.set_index_buffer(m.ibuf.slice(..), wgpu::IndexFormat::Uint32);
+                        draw_state.vertex0(&mut pass, &m.vbuf, 0..m.vbuf.size());
+                        draw_state.index(&mut pass, &m.ibuf, 0..m.ibuf.size(), wgpu::IndexFormat::Uint32);
                         let draw_count = if is_statics { m.count } else { m.kept.get() };
                         pass.draw_indexed(0..draw_count, 0, 0..1);
                         stats.draw_calls += 1;
@@ -3441,6 +3957,11 @@ impl Renderer {
                 // check in this pass, merged members and individual strips alike)
                 let cull_prepare_t0 = measure_strip_cull.then(std::time::Instant::now);
                 let strip_cull = cell_cull::FrameCull { view_proj, place: cam.floor, window: cell_window, grass_lattice }.prepare();
+                // (round 54: `visible[i]` proves a plain mesh passed its bounds cull only
+                // when prep-visible ran the generic predicate — not on the no_cull fill or
+                // the all-cells cache fill. Checked after prep-visible; a stale all-cells
+                // identity hit conservatively disables the skip.)
+                let plain_bounds_were_tested = !tog.no_cull && !StaticsVisibleCache::fast_path(self.visible_cache.get(), statics);
                 let mut strip_cull_probe = (0usize, 0usize, cull_prepare_t0.map_or(std::time::Duration::ZERO, |t0| t0.elapsed())); // (culled, static_strips, predicate CPU)
                 let mut draw_strips = |pass: &mut wgpu::RenderPass<'static>| {
                     pass.set_bind_group(0, &self.globals_group, &[]);
@@ -3450,11 +3971,17 @@ impl Renderer {
                     // groups because the new layout may require a fresh binding.)
                     let mut state = crate::draw_state::DrawState::default();
                     let strip_batches = self.strip_batches.borrow();
+                    // (round 54: pass invariants hoisted; batch starts strictly increase, so
+                    // one monotonic cursor replaces a binary search per strip)
+                    let use_strip_batches = !tog.no_strip_batches && !strip_batches.is_empty();
+                    let apply_strip_cell_cull = STRIP_CELL_CULL && !tog.no_strip_cell_cull;
+                    let opaque = if sky_depth { &pipes.sky_depth_pipeline } else { &pipes.sky_pipeline };
+                    let mut batch_cursor = 0usize;
                     let mut strip_index = 0;
                     while strip_index < strips.len() {
-                        if let Ok(batch_index) = if tog.no_strip_batches { Err(0) } else { strip_batches.binary_search_by_key(&strip_index, |batch| batch.start) } {
+                        if let Some(batch_index) = if use_strip_batches { next_strip_batch_index(strip_batches.as_slice(), &mut batch_cursor, strip_index, |batch| batch.start) } else { None } {
                             let batch = &strip_batches[batch_index];
-                            if batch.matches(strips, statics) {
+                            if batch.matches_view(strips, statics) {
                                 let mut all_visible = true;
                                 let mut would_cull = 0usize;
                                 for &member in &batch.members {
@@ -3462,24 +3989,30 @@ impl Renderer {
                                         all_visible = false;
                                         break;
                                     }
-                                    let m = &statics[member];
-                                    let cull_t0 = measure_strip_cull.then(std::time::Instant::now);
-                                    let culled = strip_cell_culled(m, &strip_cull);
-                                    if let Some(t0) = cull_t0 {
-                                        strip_cull_probe.2 += t0.elapsed();
-                                    }
-                                    if culled {
-                                        would_cull += 1;
-                                        if STRIP_CELL_CULL && !tog.no_strip_cell_cull {
-                                            all_visible = false;
-                                            break;
+                                    let Some(m) = statics.get(member) else {
+                                        all_visible = false;
+                                        break;
+                                    };
+                                    // (round 54: a visible plain member cannot be cell-culled —
+                                    // prep-visible already proved it; would_cull unchanged)
+                                    if !plain_strip_cell_cull_is_redundant(plain_bounds_were_tested, m.cells) {
+                                        let cull_t0 = measure_strip_cull.then(std::time::Instant::now);
+                                        let culled = strip_cell_culled(m, &strip_cull);
+                                        if let Some(t0) = cull_t0 {
+                                            strip_cull_probe.2 += t0.elapsed();
+                                        }
+                                        if culled {
+                                            would_cull += 1;
+                                            if apply_strip_cell_cull {
+                                                all_visible = false;
+                                                break;
+                                            }
                                         }
                                     }
                                 }
                                 if all_visible {
-                                    let m = &statics[batch.members[0]];
                                     let pipeline = if batch.blend == 4 { Some(&pipes.static_fringe_pipeline) } else { pipes.stage_blends.get(usize::from(batch.blend) - 1) };
-                                    if let Some(pipeline) = pipeline {
+                                    if let (Some(m), Some(pipeline)) = (batch.members.first().and_then(|&first| statics.get(first)), pipeline) {
                                         strip_cull_probe.0 += would_cull;
                                         strip_cull_probe.1 += batch.members.len();
                                         state.pipeline(pass, pipeline);
@@ -3497,32 +4030,39 @@ impl Renderer {
                             }
                         }
                         let &(base, is_sky, i) = &strips[strip_index];
-                        let m = if is_sky { &sky[i] } else { &statics[i] };
                         // (a stage strip the camera cannot see is not drawn either: base 0 is the stage's meshes,
-                        // and `visible[i]` is that mesh's bit — base 0 is always a static, so `i` is its index)
+                        // and `visible[i]` is that mesh's bit — base 0 is always a static, so `i` is its index;
+                        // round 54: test it before acquiring the mesh reference)
                         if base == 0 && !visible[i] {
                             strip_index += 1;
                             continue;
                         }
+                        let Some(m) = (if is_sky { sky.get(i) } else { statics.get(i) }) else {
+                            strip_index += 1;
+                            continue;
+                        };
                         // (round 26, DeepSeek reply #2: the probe — `visible[i]` only guards statics
                         // (base == 0), so the count below is the static strips only; sky blend-4 strips
                         // are skipped by the pipeline match below and are never passed here.)
                         if base == 0 {
+                            // (the denominator counts every visible static strip, even when
+                            // the redundant plain-mesh cull below is skipped)
                             strip_cull_probe.1 += 1;
-                            let cull_t0 = measure_strip_cull.then(std::time::Instant::now);
-                            let culled = strip_cell_culled(m, &strip_cull);
-                            if let Some(t0) = cull_t0 {
-                                strip_cull_probe.2 += t0.elapsed();
-                            }
-                            if culled {
-                                strip_cull_probe.0 += 1;
-                                if STRIP_CELL_CULL && !tog.no_strip_cell_cull {
-                                    strip_index += 1;
-                                    continue;
+                            if !plain_strip_cell_cull_is_redundant(plain_bounds_were_tested, m.cells) {
+                                let cull_t0 = measure_strip_cull.then(std::time::Instant::now);
+                                let culled = strip_cell_culled(m, &strip_cull);
+                                if let Some(t0) = cull_t0 {
+                                    strip_cull_probe.2 += t0.elapsed();
+                                }
+                                if culled {
+                                    strip_cull_probe.0 += 1;
+                                    if apply_strip_cell_cull {
+                                        strip_index += 1;
+                                        continue;
+                                    }
                                 }
                             }
                         }
-                        let opaque = if sky_depth { &pipes.sky_depth_pipeline } else { &pipes.sky_pipeline };
                         let pipeline = match (base, m.blend) {
                             (usize::MAX, _) => Some(opaque),
                             // the grass's other texels (a sky mesh's were cut with the drum)
@@ -3538,7 +4078,11 @@ impl Renderer {
                         state.group(pass, 1, m.texture.group(smooth));
                         // (a sky strip's turn: its own matrix, or the identity when it never moves)
                         if is_sky {
-                            pass.set_bind_group(2, self.spin_group(m), &[]);
+                            // (round 54: group 2 through the same DrawState cache as group 1 —
+                            // consecutive non-spinning sky strips share the identity group;
+                            // a pipeline change invalidates the cache, so the first bind and
+                            // every post-pipeline-change bind are still emitted)
+                            state.group(pass, 2, self.spin_group(m));
                         }
                         pass.set_vertex_buffer(0, m.vbuf.slice(..));
                         pass.set_index_buffer(m.ibuf.slice(..), wgpu::IndexFormat::Uint32);
@@ -3571,17 +4115,27 @@ impl Renderer {
             }
         }
         // the characters' opaque primitives, then their blended layers
-        let draw_skinned = |pass: &mut wgpu::RenderPass<'static>, models: &[&SkinnedModel], stats: &mut RenderStats, calls: &mut crate::diag::CallBreakdown| {
-            pass.set_pipeline(&pipes.skinned_pipeline);
-            for m in models {
+        // (round 55, DeepSeek adapted to the Manus model view: draws through DrawState,
+        // pipeline set lazily on first draw per slot so empty blend pipelines cost no
+        // wgpu call; one early/front classification snapshot shared by both passes
+        // instead of two Vec<&SkinnedModel> partitions per frame. Groups/buffers rebind
+        // per model — distinct resources, nothing exact to dedupe beyond pipeline sets
+        // and the single-model buffer repeat DrawState already handles.)
+        let draw_skinned = |pass: &mut wgpu::RenderPass<'static>, is_early: &[bool], want_early: bool, stats: &mut RenderStats, calls: &mut crate::diag::CallBreakdown| {
+            let mut state = crate::draw_state::DrawState::default();
+            for (i, m) in models.iter().enumerate() {
+                if is_early.get(i).copied().unwrap_or(false) != want_early {
+                    continue;
+                }
                 // (round 36, Manus submit-audit2: a model whose primitives are all blended has an
                 // empty opaque range — skip its setters and draw; triangles still count, the
                 // blended layers below draw them)
                 if m.blend_from > 0 {
-                    pass.set_bind_group(1, m.texture.group(smooth), &[]);
-                    pass.set_bind_group(2, &m.bones_group, &[]);
-                    pass.set_vertex_buffer(0, m.vbuf.slice(..));
-                    pass.set_index_buffer(m.ibuf.slice(..), wgpu::IndexFormat::Uint32);
+                    state.pipeline(pass, &pipes.skinned_pipeline);
+                    state.group(pass, 1, m.texture.group(smooth));
+                    state.group(pass, 2, &m.bones_group);
+                    state.vertex0(pass, &m.vbuf, 0..m.vbuf.size());
+                    state.index(pass, &m.ibuf, 0..m.ibuf.size(), wgpu::IndexFormat::Uint32);
                     pass.draw_indexed(0..m.blend_from, 0, 0..1);
                     stats.draw_calls += 1;
                     calls.fighters += 1;
@@ -3590,29 +4144,47 @@ impl Renderer {
             }
             // (Law's satin: the environment-mapped opaque layer, multiplied by the next one's alpha, the third added)
             for (k, pipe) in pipes.skinned_blend_pipelines.iter().enumerate() {
-                pass.set_pipeline(pipe);
-                for m in models {
-                    let range = [m.blend_from, m.layers[0], m.layers[1], m.count];
-                    let (Some(&from), Some(&to)) = (range.get(k / 2), range.get(k / 2 + 1)) else { continue };
-                    if from >= to {
+                for (i, m) in models.iter().enumerate() {
+                    if is_early.get(i).copied().unwrap_or(false) != want_early {
                         continue;
                     }
-                    pass.set_bind_group(1, m.texture.group(smooth), &[]);
-                    pass.set_bind_group(2, &m.bones_group, &[]);
-                    pass.set_vertex_buffer(0, m.vbuf.slice(..));
-                    pass.set_index_buffer(m.ibuf.slice(..), wgpu::IndexFormat::Uint32);
+                    let Some((from, to)) = blend_range(m.blend_from, m.layers, m.count, k) else { continue };
+                    state.pipeline(pass, pipe);
+                    state.group(pass, 1, m.texture.group(smooth));
+                    state.group(pass, 2, &m.bones_group);
+                    state.vertex0(pass, &m.vbuf, 0..m.vbuf.size());
+                    state.index(pass, &m.ibuf, 0..m.ibuf.size(), wgpu::IndexFormat::Uint32);
                     pass.draw_indexed(from..to, 0, 0..1);
                     stats.draw_calls += 1;
                     calls.fighters += 1;
                 }
             }
         };
-        let (early, front): (Vec<&SkinnedModel>, Vec<&SkinnedModel>) = models.iter().partition(|m| m.early.load(std::sync::atomic::Ordering::Relaxed));
+        // (round 55: single early/front classification, one atomic read per model per
+        // frame at the same point the partition read them; stack for the common case,
+        // heap fallback past the cap)
+        const EARLY_STACK_CAP: usize = 64;
+        let mut early_stack = [false; EARLY_STACK_CAP];
+        let mut early_heap: Vec<bool> = Vec::new();
+        let mut n_models = 0usize;
+        for m in models.iter() {
+            let early = m.early.load(std::sync::atomic::Ordering::Relaxed);
+            if n_models < EARLY_STACK_CAP {
+                early_stack[n_models] = early;
+            } else {
+                if early_heap.is_empty() {
+                    early_heap.extend_from_slice(&early_stack);
+                }
+                early_heap.push(early);
+            }
+            n_models += 1;
+        }
+        let is_early: &[bool] = if early_heap.is_empty() { &early_stack[..n_models] } else { &early_heap };
         diag::mark(&mut self.profiler, "characters");
-        if !tog.fighters && !early.is_empty() {
+        if !tog.fighters && is_early.iter().any(|&e| e) {
             let mut pass = begin(&mut enc, ("early models", wgpu::LoadOp::Load, wgpu::LoadOp::Load));
             pass.set_bind_group(0, &self.globals_group, &[]);
-            draw_skinned(&mut pass, &early, &mut stats, &mut calls);
+            draw_skinned(&mut pass, is_early, true, &mut stats, &mut calls);
         }
         // the 2D drawn behind the fighters, then the fighters over it
         if let Some(o) = overlay.as_deref_mut() {
@@ -3645,14 +4217,18 @@ impl Renderer {
                 multiview_mask: None,
             });
             pass.set_bind_group(0, &self.globals_group, &[]);
-            // (four fighters at most: the tag brawl's)
-            for (m, pipeline) in models.iter().filter(|m| m.shadow.is_some()).zip(&self.shadow_map_pipelines) {
-                let Some((vbuf, ibuf, count)) = &m.shadow else { continue };
-                pass.set_pipeline(pipeline);
-                pass.set_bind_group(1, m.texture.group(smooth), &[]);
-                pass.set_bind_group(2, &m.bones_group, &[]);
-                pass.set_vertex_buffer(0, vbuf.slice(..));
-                pass.set_index_buffer(ibuf.slice(..), wgpu::IndexFormat::Uint32);
+            // (four fighters at most: the tag brawl's. Round 55, ChatGPT: all four mask
+            // pipelines share the exact skinned_layout, so bind-group state survives
+            // their switches; filter_map extracts each shadow once, preserving order
+            // and zip truncation to the four channels. Clear/store unchanged.)
+            let mut shadow_state = crate::draw_state::DrawState::default();
+            for ((m, shadow), pipeline) in models.iter().filter_map(|m| m.shadow.as_ref().map(|shadow| (m, shadow))).zip(&self.shadow_map_pipelines) {
+                let (vbuf, ibuf, count) = shadow;
+                shadow_state.pipeline_same_layout(&mut pass, pipeline);
+                shadow_state.group(&mut pass, 1, m.texture.group(smooth));
+                shadow_state.group(&mut pass, 2, &m.bones_group);
+                shadow_state.vertex0(&mut pass, vbuf, 0..vbuf.size());
+                shadow_state.index(&mut pass, ibuf, 0..ibuf.size(), wgpu::IndexFormat::Uint32);
                 pass.draw_indexed(0..*count, 0, 0..1);
                 stats.draw_calls += 1;
             }
@@ -3663,12 +4239,13 @@ impl Renderer {
             // the shadows first, on the floor under the fighters (Tekken Tag's after them, below)
             if !tog.fighters && map_shadow.is_none() && cam.shadow.is_some_and(|s| s.toward.y > 0.01) {
                 pass.set_pipeline(&pipes.shadow_pipeline);
+                let mut state = crate::draw_state::DrawState::default();
                 for m in models {
                     let Some((vbuf, ibuf, count)) = &m.shadow else { continue };
-                    pass.set_bind_group(1, m.texture.group(smooth), &[]);
-                    pass.set_bind_group(2, &m.bones_group, &[]);
-                    pass.set_vertex_buffer(0, vbuf.slice(..));
-                    pass.set_index_buffer(ibuf.slice(..), wgpu::IndexFormat::Uint32);
+                    state.group(&mut pass, 1, m.texture.group(smooth));
+                    state.group(&mut pass, 2, &m.bones_group);
+                    state.vertex0(&mut pass, vbuf, 0..vbuf.size());
+                    state.index(&mut pass, ibuf, 0..ibuf.size(), wgpu::IndexFormat::Uint32);
                     pass.draw_indexed(0..*count, 0, 0..1);
                     stats.draw_calls += 1;
                 }
@@ -3681,7 +4258,7 @@ impl Renderer {
                 stats.draw_calls += 1;
             }
             if !tog.fighters {
-                draw_skinned(&mut pass, &front, &mut stats, &mut calls);
+                draw_skinned(&mut pass, is_early, false, &mut stats, &mut calls);
             }
             // Tekken Tag's: the floor darkened under the shadow picture, after the fighters: its depth, a hair nearer
             // than the floor's, would hide their feet where they meet it
@@ -3703,6 +4280,8 @@ impl Renderer {
                 // one predicate; the per-mesh loop still keeps cell meshes outright,
                 // so the batched-vs-per-mesh A/B proves the cull picture-identical.)
                 let shadow_picture = shadow_cull.picture_view_proj();
+                let prepared_frame_cull = prepared_effect_cull.unwrap_or_else(|| frame_cull.prepare());
+                let shadow_screen_cull = OffScreenTransform::new(Mat4::IDENTITY, view_proj);
                 let floor_shadow_keep = |b: &batched_statics::GpuBatch| -> bool {
                     if tog.no_shadow_cull {
                         return true;
@@ -3716,9 +4295,9 @@ impl Renderer {
                         if shadow_cull.off_cell(b.bounds, b.cell_span, &win, shadow_picture) {
                             return false;
                         }
-                        tog.no_cull || !frame_cull.off(b.bounds, b.cell_span)
+                        tog.no_cull || !prepared_frame_cull.off(b.bounds, b.cell_span)
                     } else {
-                        !shadow_cull.off(b.bounds) && (tog.no_cull || !off_screen(b.bounds, Mat4::IDENTITY, view_proj))
+                        !shadow_cull.off(b.bounds) && (tog.no_cull || !shadow_screen_cull.off_screen(b.bounds, CULL_GUARD))
                     }
                 };
                 if self.profiler.is_some() {
@@ -3736,7 +4315,8 @@ impl Renderer {
                 // (round 32: the ordered plan interleaves batches and loose statics in
                 // index order here too, with the same keep tests as the default loops;
                 // group 1 stays the shadow map — neither side binds a texture)
-                if let Some(order) = batched.and_then(|bs| bs.ordered()) {
+                let ordered = batched.and_then(|bs| bs.ordered());
+                if let Some(order) = ordered {
                     for item in order {
                         match item {
                             static_batch::DrawItem::Batch(bid) => {
@@ -3753,7 +4333,7 @@ impl Renderer {
                             }
                             static_batch::DrawItem::Loose(i) => {
                                 let Some(m) = statics.get(*i) else { continue };
-                                if !(tog.no_shadow_cull || m.cells || (!shadow_cull.off(m.bounds) && visible[*i])) {
+                                if !floor_shadow_mesh_keep(tog.no_shadow_cull, m.cells, || visible[*i], || shadow_cull.off(m.bounds)) {
                                     continue;
                                 }
                                 pass.set_vertex_buffer(0, m.vbuf.slice(..));
@@ -3775,21 +4355,22 @@ impl Renderer {
                 }
                 // (a mesh wholly off the picture would only be multiplied by 1: #418, 5616 meshes on stage 0;
                 // and one the camera cannot see darkens nothing on screen — its `visible` bit)
-                for (_, m) in statics.iter().enumerate().filter(|(i, m)| {
-                    // (round 32: the ordered branch above already drew the loose statics)
-                    batched.and_then(|bs| bs.ordered()).is_none()
-                        // (round 31: keep cell meshes, mirroring the batched side's
-                    // `has_cells` keep — the predicate mismatch Claude's round-30
-                    // isolation convicted for stage 14's 158,224 px diff. A cell
-                    // mesh's bounds do not say where the shader draws it.)
-                        && (!m.batched || batched.is_none())
-                        && (tog.no_shadow_cull || m.cells || (!shadow_cull.off(m.bounds) && visible[*i]))
-                }) {
-                    pass.set_vertex_buffer(0, m.vbuf.slice(..));
-                    pass.set_index_buffer(m.ibuf.slice(..), wgpu::IndexFormat::Uint32);
-                    pass.draw_indexed(0..m.count, 0, 0..1);
-                    stats.draw_calls += 1;
-                    calls.floor_shadow_meshes += 1;
+                // (round 32: the ordered branch above already drew the loose statics;
+                // round 31: keep cell meshes, mirroring the batched side's `has_cells`
+                // keep — the predicate mismatch Claude's round-30 isolation convicted
+                // for stage 14's 158,224 px diff. A cell mesh's bounds do not say
+                // where the shader draws it.)
+                if ordered.is_none() {
+                    for (i, m) in statics.iter().enumerate() {
+                        if (batched.is_some() && m.batched) || !floor_shadow_mesh_keep(tog.no_shadow_cull, m.cells, || visible[i], || shadow_cull.off(m.bounds)) {
+                            continue;
+                        }
+                        pass.set_vertex_buffer(0, m.vbuf.slice(..));
+                        pass.set_index_buffer(m.ibuf.slice(..), wgpu::IndexFormat::Uint32);
+                        pass.draw_indexed(0..m.count, 0, 0..1);
+                        stats.draw_calls += 1;
+                        calls.floor_shadow_meshes += 1;
+                    }
                 }
             }
             if let (false, Some(white)) = (flat_bufs.is_empty(), self.white.as_ref()) {
@@ -3854,6 +4435,7 @@ impl Renderer {
                 // view first, so nothing ever reads it. Its depth is stored: the colour
                 // pass Loads it for the glow fragments' depth test.)
                 let mut pass = target(&mut enc, "glow depth", &gl.views[0], Some(pass_ops::clear_depth_store()), pass_ops::clear_color_discard(wgpu::Color::BLACK));
+                let prepared_frame_cull = prepared_effect_cull.unwrap_or_else(|| frame_cull.prepare());
                 pass.set_bind_group(0, &self.globals_group, &[]);
                 pass.set_pipeline(&gp.static_pipeline);
                 // (a mesh the camera cannot see writes depth no on-screen glow fragment tests
@@ -3867,28 +4449,33 @@ impl Renderer {
                 // (pre-existing — the glow passes don't increment it), but the breakdown counts
                 // them, so an engaged batcher does not make `glow` read 0.)
                 // (round 32: the ordered plan interleaves here too, same keep tests)
-                if let Some(order) = batched.and_then(|bs| bs.ordered()) {
+                let ordered = batched.and_then(|bs| bs.ordered());
+                if let Some(order) = ordered {
+                    let mut state = crate::draw_state::DrawState::default();
                     for item in order {
                         match item {
                             static_batch::DrawItem::Batch(bid) => {
                                 let Some(b) = batched.and_then(|bs| bs.batches.get(*bid)) else { continue };
-                                if !(tog.no_cull || tog.no_cell_cull || !b.off(&frame_cull)) {
+                                if !(tog.no_cull || tog.no_cell_cull || !prepared_frame_cull.off(b.bounds, b.cell_span)) {
                                     continue;
                                 }
-                                pass.set_bind_group(1, b.texture.group(smooth), &[]);
-                                pass.set_vertex_buffer(0, b.vbuf.slice(..));
-                                pass.set_index_buffer(b.ibuf.slice(..), b.format);
+                                state.group(&mut pass, 1, b.texture.group(smooth));
+                                state.vertex0(&mut pass, &b.vbuf, 0..b.vbuf.size());
+                                state.index(&mut pass, &b.ibuf, 0..b.ibuf.size(), b.format);
                                 pass.draw_indexed(0..b.count, 0, 0..1);
                                 calls.glow += 1;
                             }
                             static_batch::DrawItem::Loose(i) => {
-                                let Some(m) = statics.get(*i) else { continue };
-                                if !matches!(m.blend, 0 | 4) || !visible[*i] {
+                                if !visible.get(*i).copied().unwrap_or(false) {
                                     continue;
                                 }
-                                pass.set_bind_group(1, m.texture.group(smooth), &[]);
-                                pass.set_vertex_buffer(0, m.vbuf.slice(..));
-                                pass.set_index_buffer(m.ibuf.slice(..), wgpu::IndexFormat::Uint32);
+                                let Some(m) = statics.get(*i) else { continue };
+                                if !matches!(m.blend, 0 | 4) {
+                                    continue;
+                                }
+                                state.group(&mut pass, 1, m.texture.group(smooth));
+                                state.vertex0(&mut pass, &m.vbuf, 0..m.vbuf.size());
+                                state.index(&mut pass, &m.ibuf, 0..m.ibuf.size(), wgpu::IndexFormat::Uint32);
                                 pass.draw_indexed(0..m.count, 0, 0..1);
                                 calls.glow += 1;
                             }
@@ -3897,22 +4484,31 @@ impl Renderer {
                 } else if let Some(bs) = batched {
                     // (round 27: the glow depth pass uses `vs_static` with the same view_proj
                     // as the main pass, so the frame's cell cull applies here too.)
-                    calls.glow += bs.draw_with(&mut pass, |b| b == 0 || b == 4, |b| tog.no_cull || tog.no_cell_cull || !b.off(&frame_cull), Some(&|t: &Texture| t.group(smooth))).drawn;
+                    calls.glow += bs
+                        .draw_with(&mut pass, |b| b == 0 || b == 4, |b| tog.no_cull || tog.no_cell_cull || !prepared_frame_cull.off(b.bounds, b.cell_span), Some(&|t: &Texture| t.group(smooth)))
+                        .drawn;
                 }
-                for (_, m) in statics.iter().enumerate().filter(|(i, m)| batched.and_then(|bs| bs.ordered()).is_none() && (!m.batched || batched.is_none()) && matches!(m.blend, 0 | 4) && visible[*i])
-                {
-                    pass.set_bind_group(1, m.texture.group(smooth), &[]);
-                    pass.set_vertex_buffer(0, m.vbuf.slice(..));
-                    pass.set_index_buffer(m.ibuf.slice(..), wgpu::IndexFormat::Uint32);
-                    pass.draw_indexed(0..m.count, 0, 0..1);
-                    calls.glow += 1;
+                if ordered.is_none() {
+                    // (fresh state: the batch helper above uses its own DrawState)
+                    let mut state = crate::draw_state::DrawState::default();
+                    for (i, m) in statics.iter().enumerate() {
+                        if !visible[i] || !matches!(m.blend, 0 | 4) || (batched.is_some() && m.batched) {
+                            continue;
+                        }
+                        state.group(&mut pass, 1, m.texture.group(smooth));
+                        state.vertex0(&mut pass, &m.vbuf, 0..m.vbuf.size());
+                        state.index(&mut pass, &m.ibuf, 0..m.ibuf.size(), wgpu::IndexFormat::Uint32);
+                        pass.draw_indexed(0..m.count, 0, 0..1);
+                        calls.glow += 1;
+                    }
                 }
                 pass.set_pipeline(&gp.skinned_pipeline);
+                let mut skinned_state = crate::draw_state::DrawState::default();
                 for m in models.iter().filter(|m| m.blend_from > 0) {
-                    pass.set_bind_group(1, m.texture.group(smooth), &[]);
-                    pass.set_bind_group(2, &m.bones_group, &[]);
-                    pass.set_vertex_buffer(0, m.vbuf.slice(..));
-                    pass.set_index_buffer(m.ibuf.slice(..), wgpu::IndexFormat::Uint32);
+                    skinned_state.group(&mut pass, 1, m.texture.group(smooth));
+                    skinned_state.group(&mut pass, 2, &m.bones_group);
+                    skinned_state.vertex0(&mut pass, &m.vbuf, 0..m.vbuf.size());
+                    skinned_state.index(&mut pass, &m.ibuf, 0..m.ibuf.size(), wgpu::IndexFormat::Uint32);
                     pass.draw_indexed(0..m.blend_from, 0, 0..1);
                     calls.glow += 1;
                 }
@@ -3933,7 +4529,7 @@ impl Renderer {
                 // are still set raw every mesh, so only the pipeline cache is used.)
                 let mut state = crate::draw_state::DrawState::default();
                 for (base, m) in
-                    statics.iter().enumerate().filter(|(i, m)| m.blend == 1 && !m.flat && visible[*i]).map(|(_, m)| (0, *m)).chain(sky.iter().filter(|m| m.blend == 1 && !m.flat).map(|m| (3, *m)))
+                    statics.iter().enumerate().filter(|(i, m)| m.blend == 1 && !m.flat && visible[*i]).map(|(_, m)| (0, m)).chain(sky.iter().filter(|m| m.blend == 1 && !m.flat).map(|m| (3, m)))
                 {
                     // (a blend-1 mesh the camera cannot see draws no fragment for the blur to
                     // spread — vs_static moves no vertex past its bounds — so the colour pass
@@ -3942,25 +4538,29 @@ impl Renderer {
                     // static bounds)
                     let Some(pipeline) = gp.stage_blends.get(base) else { continue };
                     state.pipeline(&mut pass, pipeline);
-                    pass.set_bind_group(1, m.texture.group(smooth), &[]);
+                    state.group(&mut pass, 1, m.texture.group(smooth));
                     // (a sky strip's turn in the glow, as in the stage strips)
                     if base == 3 {
-                        pass.set_bind_group(2, self.spin_group(m), &[]);
+                        state.group(&mut pass, 2, self.spin_group(m));
                     }
-                    pass.set_vertex_buffer(0, m.vbuf.slice(..));
-                    pass.set_index_buffer(m.ibuf.slice(..), wgpu::IndexFormat::Uint32);
+                    state.vertex0(&mut pass, &m.vbuf, 0..m.vbuf.size());
+                    state.index(&mut pass, &m.ibuf, 0..m.ibuf.size(), wgpu::IndexFormat::Uint32);
                     let draw_count = if base == 3 { m.kept.get() } else { m.count };
                     pass.draw_indexed(0..draw_count, 0, 0..1);
                     calls.glow += 1;
                 }
                 // (the particles' added kinds, in the glow's pipelines)
                 let added = |pipe: &wgpu::RenderPipeline| [(&pipes.particle_add, &gp.particle_add), (&pipes.soft_add, &gp.soft_add)].into_iter().find(|(p, _)| std::ptr::eq(*p, pipe)).map(|(_, g)| g);
+                // (group 1 is bound raw below, outside the cache: forget cached bindings
+                // so no later state.group could skip a needed rebind; pipeline/vertex
+                // dedupe stays valid across the raw group binds)
+                state.forget_bindings();
                 if let Some(white) = self.white.as_ref() {
                     pass.set_bind_group(1, &white.bind_group, &[]);
                     for (pipe, buf, n) in &flat_bufs {
                         let Some(g) = added(pipe) else { continue };
-                        pass.set_pipeline(g);
-                        pass.set_vertex_buffer(0, buf.slice(..));
+                        state.pipeline(&mut pass, g);
+                        state.vertex0(&mut pass, buf, 0..buf.size());
                         pass.draw(0..*n, 0..1);
                         calls.glow += 1;
                     }
@@ -3969,8 +4569,8 @@ impl Renderer {
                     pass.set_bind_group(1, &texture.bind_group, &[]);
                     for (pipe, buf, n) in bufs {
                         let Some(g) = added(pipe) else { continue };
-                        pass.set_pipeline(g);
-                        pass.set_vertex_buffer(0, buf.slice(..));
+                        state.pipeline(&mut pass, g);
+                        state.vertex0(&mut pass, buf, 0..buf.size());
                         pass.draw(0..*n, 0..1);
                         calls.glow += 1;
                     }
@@ -4027,13 +4627,32 @@ impl Renderer {
         };
         self.capture_next = false;
         diag::mark(&mut self.profiler, "submit");
+        let profiling = self.profiler.is_some();
+        let t_submit = profiling.then(std::time::Instant::now);
         self.queue.submit([enc.finish()]);
+        let t_book = profiling.then(std::time::Instant::now);
         self.sky_unsubmitted = false;
         self.anim_submitted();
         self.bone_submitted();
+        let t_present = profiling.then(std::time::Instant::now);
+        let had_frame = frame.is_some();
         // (shown before the readback: a failed capture does not drop the frame)
         if let Some(f) = frame {
             self.queue.present(f);
+        }
+        if let (Some(t0), Some(t1), Some(t2)) = (t_submit, t_book, t_present) {
+            let t_end = std::time::Instant::now();
+            self.submit_split.submit_us += nanos_to_us(t1 - t0);
+            self.submit_split.submit_calls += 1;
+            self.submit_split.bookkeeping_us += nanos_to_us(t2 - t1);
+            self.submit_split.bookkeeping_calls += 1;
+            if had_frame {
+                self.submit_split.present_us += nanos_to_us(t_end - t2);
+                self.submit_split.present_calls += 1;
+            }
+            if let Some(line) = self.submit_split.check_flush(t_end) {
+                log::info!("{line}");
+            }
         }
         // (round 28: the probe's second slot — after the submit+present block, before
         // end_frame; present is conditional, so this is the first point that is always
@@ -4209,6 +4828,38 @@ mod test_gpu;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn floor_shadow_lazy_mesh_keep_matches_original_predicate() {
+        use std::cell::Cell;
+        for no_shadow_cull in [false, true] {
+            for has_cells in [false, true] {
+                for screen_visible in [false, true] {
+                    for shadow_off in [false, true] {
+                        let visibility_calls = Cell::new(0usize);
+                        let shadow_calls = Cell::new(0usize);
+                        let expected = no_shadow_cull || has_cells || (!shadow_off && screen_visible);
+                        let actual = floor_shadow_mesh_keep(
+                            no_shadow_cull,
+                            has_cells,
+                            || {
+                                visibility_calls.set(visibility_calls.get() + 1);
+                                screen_visible
+                            },
+                            || {
+                                shadow_calls.set(shadow_calls.get() + 1);
+                                shadow_off
+                            },
+                        );
+                        assert_eq!(actual, expected, "nsc={no_shadow_cull}, cells={has_cells}, visible={screen_visible}, off={shadow_off}");
+                        let should_read_visibility = !no_shadow_cull && !has_cells;
+                        assert_eq!(visibility_calls.get(), usize::from(should_read_visibility));
+                        assert_eq!(shadow_calls.get(), usize::from(should_read_visibility && screen_visible));
+                    }
+                }
+            }
+        }
+    }
 
     fn metadata_test_vertex(pos: [f32; 3], cell: [f32; 4]) -> StaticVertex {
         StaticVertex { pos, uv: [0.0; 2], color: [0.0; 4], cell, normal: [0.0; 4] }
@@ -4433,10 +5084,39 @@ mod tests {
     }
 
     #[test]
+    fn mesh_list_views_preserve_full_empty_and_ordered_sequences() {
+        let meshes = [10, 20, 30, 40];
+        let full = MeshList::slice(&meshes);
+        let old_full: Vec<_> = meshes.iter().collect();
+        assert_eq!(full.iter().collect::<Vec<_>>(), old_full);
+        assert_eq!(full.len(), meshes.len());
+
+        let empty = MeshList::<i32>::slice(&[]);
+        assert!(empty.is_empty());
+        assert_eq!(empty.iter().count(), 0);
+
+        let refs: Vec<_> = meshes.iter().collect();
+        assert_eq!(MeshList::refs(&refs).iter().copied().collect::<Vec<_>>(), meshes);
+
+        let order = [2, 0, 3];
+        let ordered = MeshList::ordered(&meshes, &order).expect("in-range order gives a view");
+        let old_ordered: Vec<_> = order.iter().filter_map(|&i| meshes.get(i)).collect();
+        assert_eq!(ordered.len(), order.len());
+        assert_eq!(ordered.get(1), Some(&10));
+        assert_eq!(ordered.iter().collect::<Vec<_>>(), old_ordered);
+        assert_eq!(ordered.iter().copied().collect::<Vec<_>>(), [30, 10, 40]);
+        let repeated_order = [2, 0, 2];
+        let repeated = MeshList::ordered(&meshes, &repeated_order).expect("repeated in-range indices are valid");
+        let old_repeated: Vec<_> = repeated_order.iter().filter_map(|&i| meshes.get(i)).collect();
+        assert_eq!(repeated.iter().collect::<Vec<_>>(), old_repeated);
+        assert!(MeshList::ordered(&meshes, &[4]).is_none(), "invalid indices must not enter the renderer");
+    }
+
+    #[test]
     fn the_all_cells_visible_cache_only_fires_for_the_same_list() {
         // (round 53: the fast fill is exactly the generic all-true result, but only for the
         // list the verdict was computed on — a mixed list or a different list recomputes)
-        let empty: &[&super::StaticMesh] = &[];
+        let empty: MeshList<'_, super::StaticMesh> = MeshList::slice(&[]);
         let cache = super::StaticsVisibleCache::of(empty);
         assert!(cache.all_cells, "empty is all-cells by vacuity");
         assert!(super::StaticsVisibleCache::fast_path(Some(cache), empty));
@@ -4445,6 +5125,111 @@ mod tests {
         assert!(!super::StaticsVisibleCache::fast_path(Some(mixed), empty));
         let other_len = super::StaticsVisibleCache { len: 3, ..cache };
         assert!(!super::StaticsVisibleCache::fast_path(Some(other_len), empty));
+        // (round 54: the same list never recomputes its verdict, mixed or not; a
+        // different list or no cache does)
+        assert!(!super::StaticsVisibleCache::stale(Some(cache), empty));
+        assert!(!super::StaticsVisibleCache::stale(Some(mixed), empty), "mixed verdict is cached, not re-walked per frame");
+        assert!(super::StaticsVisibleCache::stale(Some(other_len), empty));
+        assert!(super::StaticsVisibleCache::stale(None, empty));
+    }
+
+    #[test]
+    fn strip_batch_cursor_matches_binary_search() {
+        // (round 54: the monotonic cursor must return exactly what the old per-strip
+        // binary_search_by_key returned, for every strip index)
+        let cases: &[&[usize]] = &[&[], &[0], &[2], &[0, 3], &[2, 5, 11], &[0, 1, 4, 9, 15]];
+        for starts in cases {
+            assert!(starts.windows(2).all(|w| w[0] < w[1]), "batch starts must be strictly increasing");
+            let mut cursor = 0usize;
+            for strip_index in 0..24 {
+                let expected = starts.binary_search_by_key(&strip_index, |start| *start).ok();
+                let actual = super::next_strip_batch_index(starts, &mut cursor, strip_index, |start| *start);
+                assert_eq!(actual, expected, "strip index {strip_index}, starts {starts:?}");
+            }
+            assert_eq!(cursor, starts.len());
+        }
+    }
+
+    #[test]
+    fn strip_batch_cursor_matches_when_batches_are_skipped_or_rejected() {
+        // (round 54: an accepted batch jumps strip_index over its members; a rejected
+        // candidate falls back per-strip — the cursor must match binary search either way)
+        let starts = [1usize, 5, 10];
+        let lengths = [2usize, 3, 2];
+        for mask in 0u8..8 {
+            let mut strip_index = 0usize;
+            let mut cursor = 0usize;
+            while strip_index < 16 {
+                let expected = starts.binary_search_by_key(&strip_index, |start| *start).ok();
+                let actual = super::next_strip_batch_index(&starts, &mut cursor, strip_index, |start| *start);
+                assert_eq!(actual, expected, "mask={mask}, strip={strip_index}");
+                if let Some(k) = expected {
+                    if mask & (1 << k) != 0 {
+                        strip_index += lengths[k];
+                        continue;
+                    }
+                }
+                strip_index += 1;
+            }
+            assert_eq!(cursor, starts.len());
+        }
+        let batches: [usize; 0] = [];
+        let mut cursor = 0;
+        for strip_index in 0..16 {
+            assert_eq!(super::next_strip_batch_index(&batches, &mut cursor, strip_index, |start| *start), None);
+        }
+        assert_eq!(cursor, 0);
+    }
+
+    #[test]
+    fn plain_bounds_visibility_proves_the_strip_cull_false() {
+        // (round 54: for a non-cell mesh, a visible bit from the generic prep-visible
+        // predicate means the later strip cell-cull — None span or UNBOUNDED — is false)
+        let bounds_cases = [[Vec3::new(-0.5, -0.5, 0.2), Vec3::new(0.5, 0.5, 0.8)], [Vec3::new(4.0, -0.5, 0.2), Vec3::new(5.0, 0.5, 0.8)], [Vec3::splat(f32::NAN), Vec3::splat(f32::NAN)]];
+        let transforms = [
+            (Mat4::IDENTITY, Mat4::IDENTITY),
+            (Mat4::from_translation(Vec3::new(0.25, 0.0, 0.0)), Mat4::IDENTITY),
+            (Mat4::IDENTITY, Mat4::from_scale(Vec3::new(0.5, 0.75, 1.0))),
+            (Mat4::IDENTITY, Mat4::from_scale(Vec3::splat(f32::NAN))),
+        ];
+        for active in [false, true] {
+            for (place, view_proj) in transforms {
+                let frame =
+                    cell_cull::FrameCull { view_proj, place, window: cell_cull::CellWindow { active, span: [10.0, 10.0], centre: [0.0, 0.0], reach: 100.0, grass_pad: 0.0 }, grass_lattice: Some(2.0) };
+                let prepared = frame.prepare();
+                for bounds in bounds_cases {
+                    let mut visible = Vec::new();
+                    super::statics_visible(std::iter::once((&bounds, false)), place, view_proj, &mut visible);
+                    let original_bounds_cull = super::off_screen(bounds, place, view_proj);
+                    assert_eq!(visible, [!original_bounds_cull]);
+                    let original_strip_cull = prepared.off(bounds, None);
+                    assert_eq!(original_strip_cull, original_bounds_cull);
+                    if visible[0] {
+                        assert!(!original_strip_cull);
+                        assert!(!prepared.off(bounds, Some(cell_cull::CellSpan::UNBOUNDED)));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn plain_strip_cull_skip_requires_both_proofs() {
+        assert!(super::plain_strip_cell_cull_is_redundant(true, false));
+        assert!(!super::plain_strip_cell_cull_is_redundant(false, false), "no proof prep-visible ran: retain culling");
+        assert!(!super::plain_strip_cell_cull_is_redundant(true, true), "floor-cell meshes still need the cell cull");
+        assert!(!super::plain_strip_cell_cull_is_redundant(false, true));
+    }
+
+    #[test]
+    fn non_cell_metadata_has_no_finite_cell_span() {
+        // (round 54: the metadata construction the plain-skip proof rests on)
+        let ordinary = super::summarize_static_vertices(&[metadata_test_vertex([0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0])]);
+        assert!(!ordinary.cells);
+        assert_eq!(ordinary.cell_span, None);
+        let unmodelable = super::summarize_static_vertices(&[metadata_test_vertex([0.0, 0.0, 0.0], [f32::NAN, 0.0, 0.0, 0.0])]);
+        assert!(!unmodelable.cells);
+        assert_eq!(unmodelable.cell_span, Some(cell_cull::CellSpan::UNBOUNDED));
     }
 
     #[test]
@@ -4636,5 +5421,90 @@ mod tests {
         let update_end = (super::MAX_BONES - 1) * std::mem::size_of::<Mat4>();
         let fill_at = (super::MAX_BONES - 1) * 64;
         assert_eq!(update_end, fill_at, "update range ends exactly where the fill bone begins");
+    }
+}
+
+#[cfg(test)]
+mod stage_submit_tests {
+    use super::{nanos_to_us, stage_visibility_hint, PrepVisiblePath, PrepVisibleSplit, SubmitSplit};
+    use std::time::Duration;
+
+    #[test]
+    fn visibility_hint_only_rejects_false_statics() {
+        let visible = [false, true, false];
+        assert_eq!(stage_visibility_hint(&visible, true, 0), Some(false));
+        assert_eq!(stage_visibility_hint(&visible, true, 1), Some(true));
+        assert_eq!(stage_visibility_hint(&[false], false, 0), None);
+        assert_eq!(stage_visibility_hint(&[], true, 0), None);
+    }
+
+    #[test]
+    fn submit_split_flush_emits_and_resets() {
+        let mut s = SubmitSplit::default();
+        let t0 = std::time::Instant::now();
+        s.record_acquire(1000, false, false);
+        s.record_acquire(200, true, false);
+        s.submit_us = 2000;
+        s.submit_calls = 1;
+        s.bookkeeping_us = 50;
+        s.bookkeeping_calls = 1;
+        s.present_us = 300;
+        s.present_calls = 1;
+        assert!(s.check_flush(t0).is_none());
+        assert!(s.check_flush(t0 + Duration::from_millis(500)).is_none());
+        let line = s.check_flush(t0 + Duration::from_millis(1000)).expect("flush");
+        assert!(line.starts_with("submit-split:"), "{line}");
+        assert!(line.contains("1 occluded, 0 other"), "{line}");
+        assert!(line.contains("submit 2.00 ms"), "{line}");
+        assert_eq!(s.acquire_calls, 0);
+        assert_eq!(nanos_to_us(Duration::from_nanos(1500)), 1);
+    }
+
+    #[test]
+    fn prep_visible_split_flush_emits_and_resets() {
+        // (round 54, DeepSeek prep-visible job adapted)
+        let mut s = PrepVisibleSplit::default();
+        let t0 = std::time::Instant::now();
+        s.record(PrepVisiblePath::Fast, 100);
+        s.record(PrepVisiblePath::Mixed, 2000);
+        s.record(PrepVisiblePath::NoCull, 50);
+        s.record(PrepVisiblePath::Empty, 5);
+        assert!(s.check_flush(t0).is_none(), "first flush only opens the window");
+        assert!(s.check_flush(t0 + Duration::from_millis(500)).is_none());
+        let line = s.check_flush(t0 + Duration::from_millis(1000)).expect("flush");
+        assert!(line.starts_with("prep-visible-split:"), "{line}");
+        assert!(line.contains("fast 1x100.0us"), "{line}");
+        assert!(line.contains("mixed 1x2000.0us"), "{line}");
+        assert!(line.contains("no_cull 1x50.0us"), "{line}");
+        assert!(line.contains("empty 1x5.0us"), "{line}");
+        assert_eq!(s.total_calls(), 0);
+    }
+
+    #[test]
+    fn blend_range_matches_original_range_array_expression() {
+        // (round 55, DeepSeek)
+        let configs: &[(u32, [u32; 2], u32)] = &[(0, [5, 10], 20), (0, [0, 0], 5), (3, [5, 5], 10), (10, [3, 7], 15), (100, [0, 0], 100), (0, [20, 20], 20)];
+        for &(bf, layers, count) in configs {
+            for k in 0..8 {
+                let range = [bf, layers[0], layers[1], count];
+                let expected = match (range.get(k / 2), range.get(k / 2 + 1)) {
+                    (Some(&from), Some(&to)) if from < to => Some((from, to)),
+                    _ => None,
+                };
+                assert_eq!(super::blend_range(bf, layers, count, k), expected, "bf={bf} layers={layers:?} count={count} k={k}");
+            }
+        }
+        assert_eq!(super::blend_range(0, [5, 10], 20, 100), None);
+    }
+
+    #[test]
+    fn shadow_picture_models_keep_order_and_zip_caps_at_four_channels() {
+        // (round 55, ChatGPT: a model without a shadow consumes no mask channel)
+        let models = [(0usize, Some(100usize)), (1, None), (2, Some(102)), (3, Some(103)), (4, Some(104)), (5, Some(105))];
+        let pipelines = [0usize, 1, 2, 3];
+        let actual: Vec<_> = models.iter().filter_map(|(model, shadow)| shadow.as_ref().map(|shadow| (*model, *shadow))).zip(pipelines.iter().copied()).collect();
+        assert_eq!(actual, vec![((0, 100), 0), ((2, 102), 1), ((3, 103), 2), ((4, 104), 3)]);
+        let none: [(usize, Option<usize>); 3] = [(0, None), (1, None), (2, None)];
+        assert_eq!(none.iter().filter_map(|(m, sh)| sh.as_ref().map(|sh| (*m, *sh))).zip(pipelines.iter().copied()).count(), 0);
     }
 }

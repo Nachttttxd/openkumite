@@ -61,8 +61,32 @@ impl DrawState {
         }
     }
 
+    /// Forget bindings changed by a draw helper with its own DrawState (round 54:
+    /// BatchedStatics::draw). The pipeline remains the caller's current pipeline.
+    pub fn forget_bindings(&mut self) {
+        self.forget_groups();
+        self.vertex0.forget();
+        self.index.forget();
+    }
+
     pub fn pipeline(&mut self, pass: &mut wgpu::RenderPass<'_>, p: &wgpu::RenderPipeline) {
         if self.pipeline_changed(std::ptr::from_ref(p) as usize) {
+            pass.set_pipeline(p);
+        }
+    }
+
+    fn pipeline_same_layout_changed(&mut self, key: usize) -> bool {
+        self.pipeline.changed(key)
+    }
+
+    /// Set a pipeline whose layout is the exact same `PipelineLayout` object as the
+    /// currently tracked pipeline (round 55, ChatGPT: the four shadow-picture mask
+    /// pipelines share `skinned_layout`), preserving cached bind groups — wgpu
+    /// guarantees resources need not be rebound across same-layout pipelines.
+    /// Unlike `pipeline()`, this does not invalidate group state. Only use where
+    /// the shared layout is proven at pipeline creation.
+    pub fn pipeline_same_layout(&mut self, pass: &mut wgpu::RenderPass<'_>, p: &wgpu::RenderPipeline) {
+        if self.pipeline_same_layout_changed(std::ptr::from_ref(p) as usize) {
             pass.set_pipeline(p);
         }
     }
@@ -128,6 +152,47 @@ mod tests {
     }
 
     #[test]
+    fn group_two_skips_repeated_spin_group_and_rebinds_after_pipeline_change() {
+        // (round 54: the strips pass now binds the sky spin group through this cache)
+        let mut state = DrawState::default();
+        assert!(state.pipeline_changed(10));
+        assert!(state.group_changed(2, 100));
+        assert!(!state.group_changed(2, 100));
+        assert!(!state.group_changed(2, 100));
+        assert!(state.pipeline_changed(11), "pipeline change invalidates group caches");
+        assert!(state.group_changed(2, 100));
+        assert!(state.group_changed(2, 200), "a different spin group must bind");
+        assert!(!state.group_changed(2, 200));
+    }
+
+    #[test]
+    fn forget_bindings_preserves_pipeline_and_forgets_resources() {
+        let mut state = DrawState::default();
+        assert!(state.pipeline_changed(10));
+        assert!(state.group_changed(1, 20));
+        assert!(state.group_changed(2, 30));
+        assert!(state.vertex0.changed((40, 0, 64)));
+        assert!(state.index.changed((50, 0, 128, true)));
+        state.forget_bindings();
+        assert!(!state.pipeline_changed(10));
+        assert!(state.group_changed(1, 20));
+        assert!(state.group_changed(2, 30));
+        assert!(state.vertex0.changed((40, 0, 64)));
+        assert!(state.index.changed((50, 0, 128, true)));
+    }
+
+    #[test]
+    fn repeated_buffer_bindings_are_deduplicated() {
+        let mut state = DrawState::default();
+        assert!(state.vertex0.changed((10, 0, 64)));
+        assert!(!state.vertex0.changed((10, 0, 64)));
+        assert!(state.index.changed((20, 0, 128, true)));
+        assert!(!state.index.changed((20, 0, 128, true)));
+        assert!(state.vertex0.changed((10, 0, 32)));
+        assert!(state.index.changed((20, 0, 64, true)));
+    }
+
+    #[test]
     fn each_render_pass_starts_with_empty_group_cache() {
         let mut first_pass = DrawState::default();
         assert!(first_pass.group_changed(1, 10));
@@ -135,5 +200,30 @@ mod tests {
 
         let mut next_pass = DrawState::default();
         assert!(next_pass.group_changed(1, 10));
+    }
+
+    #[test]
+    fn same_layout_pipeline_switch_preserves_group_cache() {
+        let mut state = DrawState::default();
+        assert!(state.pipeline_same_layout_changed(10));
+        assert!(state.group_changed(1, 20));
+        assert!(state.group_changed(2, 30));
+        assert!(state.pipeline_same_layout_changed(11));
+        assert!(!state.group_changed(1, 20));
+        assert!(!state.group_changed(2, 30));
+        assert!(!state.pipeline_same_layout_changed(11));
+        assert!(state.group_changed(1, 21));
+        assert!(!state.group_changed(2, 30));
+    }
+
+    #[test]
+    fn ordinary_pipeline_switch_still_invalidates_groups_after_compatible_switch() {
+        let mut state = DrawState::default();
+        assert!(state.pipeline_same_layout_changed(10));
+        assert!(state.group_changed(1, 20));
+        assert!(state.group_changed(2, 30));
+        assert!(state.pipeline_changed(99));
+        assert!(state.group_changed(1, 20));
+        assert!(state.group_changed(2, 30));
     }
 }
