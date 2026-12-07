@@ -1,6 +1,8 @@
 //! Bad files found by fuzzing (`fuzz/`) and review: errors, never panics. A panic is caught natively (`from_glb`
 //! turns it into an error), but not on the web: so any panic here fails the test, whatever `from_glb` returns.
 
+#![allow(clippy::unwrap_used)] // tests: a failure stops them
+
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -86,6 +88,58 @@ fn model() -> (serde_json::Value, Vec<u8>) {
     (json, bin)
 }
 
+fn append_f32_attribute(json: &mut serde_json::Value, bin: &mut Vec<u8>, semantic: &str, ty: &str, values: &[f32], count: usize) {
+    let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let view = json["bufferViews"].as_array().unwrap().len();
+    let accessor = json["accessors"].as_array().unwrap().len();
+    json["bufferViews"].as_array_mut().unwrap().push(serde_json::json!({"buffer": 0, "byteOffset": bin.len(), "byteLength": bytes.len()}));
+    bin.extend_from_slice(&bytes);
+    bin.resize(bin.len().next_multiple_of(4), 0);
+    json["accessors"].as_array_mut().unwrap().push(serde_json::json!({"bufferView": view, "componentType": 5126, "count": count, "type": ty}));
+    json["meshes"][0]["primitives"][0]["attributes"][semantic] = accessor.into();
+    json["buffers"][0]["byteLength"] = bin.len().into();
+}
+
+fn collected_skin_vertices(bytes: &[u8]) -> Vec<kumite_assets::SkinVertex> {
+    let (doc, buffers, _) = gltf::import_slice(bytes).unwrap();
+    let get = |b: gltf::Buffer| Some(&buffers.get(b.index())?.0[..]);
+    let joints: Vec<usize> = doc.skins().next().unwrap().joints().map(|j| j.index()).collect();
+    let mut vertices = Vec::new();
+    for prim in doc.meshes().next().unwrap().primitives() {
+        let r = prim.reader(get);
+        let pos: Vec<[f32; 3]> = r.read_positions().unwrap().collect();
+        let uv: Vec<[f32; 2]> = r.read_tex_coords(0).unwrap().into_f32().collect();
+        let jo: Vec<[u16; 4]> = r.read_joints(0).unwrap().into_u16().collect();
+        let we: Vec<[f32; 4]> = r.read_weights(0).unwrap().into_f32().collect();
+        let nm: Vec<[f32; 3]> = r.read_normals().map(|n| n.collect()).unwrap_or_default();
+        let look = |k| -> Vec<[f32; 2]> { r.read_tex_coords(k).map(|t| t.into_f32().collect()).unwrap_or_default() };
+        let (l1, l2) = (look(1), look(2));
+        assert!(uv.len() >= pos.len() && jo.len() >= pos.len() && we.len() >= pos.len());
+        assert!(!jo.iter().flatten().any(|&j| j as usize >= joints.len()));
+        for (i, (((&pos, &uv), &joints), &weights)) in pos.iter().zip(&uv).zip(&jo).zip(&we).enumerate() {
+            let ([a, b], [c, d]) = (l1.get(i).copied().unwrap_or_default(), l2.get(i).copied().unwrap_or_default());
+            vertices.push(kumite_assets::SkinVertex { pos, uv, joints, weights, normal: nm.get(i).copied().unwrap_or_default(), look: [a, b, c, d] });
+        }
+    }
+    vertices
+}
+
+fn model_with_normals_and_looks() -> (serde_json::Value, Vec<u8>) {
+    let (mut json, mut bin) = model();
+    append_f32_attribute(&mut json, &mut bin, "NORMAL", "VEC3", &[0., 0., 1., 0., 1., 0., 1., 0., 0.], 3);
+    append_f32_attribute(&mut json, &mut bin, "TEXCOORD_1", "VEC2", &[0.125, 0.25, 0.5, 0.75, 1., 0.], 3);
+    append_f32_attribute(&mut json, &mut bin, "TEXCOORD_2", "VEC2", &[0.75, 0.5, 0.25, 0.125, 0.875, 1.], 3);
+    (json, bin)
+}
+
+fn model_with_short_normals_and_looks() -> (serde_json::Value, Vec<u8>) {
+    let (mut json, mut bin) = model();
+    append_f32_attribute(&mut json, &mut bin, "NORMAL", "VEC3", &[0., 0., 1., 0., 1., 0.], 2);
+    append_f32_attribute(&mut json, &mut bin, "TEXCOORD_1", "VEC2", &[0.125, 0.25, 0.5, 0.75], 2);
+    append_f32_attribute(&mut json, &mut bin, "TEXCOORD_2", "VEC2", &[0.75, 0.5, 0.25, 0.125], 2);
+    (json, bin)
+}
+
 #[test]
 fn a_bad_glb_is_an_error_without_a_panic() {
     let (json, bin) = model();
@@ -146,6 +200,48 @@ fn a_bad_glb_is_an_error_without_a_panic() {
         });
         assert!(!PANICKED.load(Ordering::SeqCst), "{name} panicked (an abort on the web)");
     }
+}
+
+#[test]
+fn character_streamed_vertices_match_the_collected_reference() {
+    let (missing, missing_bin) = model();
+    let (present, present_bin) = model_with_normals_and_looks();
+    let (short, short_bin) = model_with_short_normals_and_looks();
+    for bytes in [glb(&missing, &missing_bin), glb(&present, &present_bin), glb(&short, &short_bin)] {
+        let expected = collected_skin_vertices(&bytes);
+        let actual = kumite_assets::Character::from_glb(&bytes).unwrap().vertices;
+        assert_eq!(actual.len(), expected.len());
+        for (i, (actual, expected)) in actual.iter().zip(&expected).enumerate() {
+            assert_eq!(actual.pos, expected.pos, "vertex {i} position");
+            assert_eq!(actual.uv, expected.uv, "vertex {i} uv");
+            assert_eq!(actual.joints, expected.joints, "vertex {i} joints");
+            assert_eq!(actual.weights, expected.weights, "vertex {i} weights");
+            assert_eq!(actual.normal, expected.normal, "vertex {i} normal");
+            assert_eq!(actual.look, expected.look, "vertex {i} look");
+        }
+    }
+}
+
+#[test]
+fn character_streaming_preserves_attribute_and_index_rejections() {
+    for accessor in [2, 3] {
+        let (mut json, bin) = model();
+        json["accessors"][accessor]["count"] = 2.into();
+        let error = kumite_assets::Character::from_glb(&glb(&json, &bin)).err().expect("short required stream must fail");
+        assert!(error.to_string().contains("a primitive's attributes disagree"), "{error:#}");
+    }
+
+    let (json, mut bin) = model();
+    let joints_at = json["bufferViews"][2]["byteOffset"].as_u64().unwrap() as usize;
+    bin[joints_at..joints_at + 2].copy_from_slice(&1u16.to_le_bytes());
+    let error = kumite_assets::Character::from_glb(&glb(&json, &bin)).err().expect("out-of-range joint must fail");
+    assert!(error.to_string().contains("a primitive's attributes disagree"), "{error:#}");
+
+    let (json, mut bin) = model();
+    let indices_at = json["bufferViews"][4]["byteOffset"].as_u64().unwrap() as usize;
+    bin[indices_at + 4..indices_at + 6].copy_from_slice(&3u16.to_le_bytes());
+    let error = kumite_assets::Character::from_glb(&glb(&json, &bin)).err().expect("out-of-range index must fail");
+    assert!(error.to_string().contains("an index past the vertices"), "{error:#}");
 }
 
 /// Every converted model passes the checks (they refuse what the converter never writes, nothing it does).

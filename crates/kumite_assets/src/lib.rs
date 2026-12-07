@@ -298,22 +298,23 @@ impl Character {
         for prim in mesh.iter().flat_map(|m| m.primitives()) {
             let r = prim.reader(get);
             let base = vertices.len() as u32;
-            let pos: Vec<[f32; 3]> = r.read_positions().context("positions")?.collect();
-            let uv: Vec<[f32; 2]> = r.read_tex_coords(0).context("uv")?.into_f32().collect();
-            let jo: Vec<[u16; 4]> = r.read_joints(0).context("joints")?.into_u16().collect();
-            let we: Vec<[f32; 4]> = r.read_weights(0).context("weights")?.into_f32().collect();
-            let nm: Vec<[f32; 3]> = r.read_normals().map(|n| n.collect()).unwrap_or_default();
-            let look = |k| -> Vec<[f32; 2]> { r.read_tex_coords(k).map(|t| t.into_f32().collect()).unwrap_or_default() };
-            let (l1, l2) = (look(1), look(2));
-            if uv.len() < pos.len() || jo.len() < pos.len() || we.len() < pos.len() || jo.iter().flatten().any(|&j| j as usize >= joints.len()) {
+            let pos = r.read_positions().context("positions")?;
+            let uv = r.read_tex_coords(0).context("uv")?.into_f32();
+            let jo = r.read_joints(0).context("joints")?.into_u16();
+            let we = r.read_weights(0).context("weights")?.into_f32();
+            let mut nm = r.read_normals();
+            let mut l1 = r.read_tex_coords(1).map(|t| t.into_f32());
+            let mut l2 = r.read_tex_coords(2).map(|t| t.into_f32());
+            let pos_len = pos.len();
+            if uv.len() < pos_len || jo.len() < pos_len || we.len() < pos_len || jo.clone().flatten().any(|j| j as usize >= joints.len()) {
                 bail!("a primitive's attributes disagree");
             }
-            for (i, (((&pos, &uv), &joints), &weights)) in pos.iter().zip(&uv).zip(&jo).zip(&we).enumerate() {
-                let ([a, b], [c, d]) = (l1.get(i).copied().unwrap_or_default(), l2.get(i).copied().unwrap_or_default());
-                vertices.push(SkinVertex { pos, uv, joints, weights, normal: nm.get(i).copied().unwrap_or_default(), look: [a, b, c, d] });
+            for (((pos, uv), joints), weights) in pos.zip(uv).zip(jo).zip(we) {
+                let ([a, b], [c, d]) = (l1.as_mut().and_then(|n| n.next()).unwrap_or_default(), l2.as_mut().and_then(|n| n.next()).unwrap_or_default());
+                vertices.push(SkinVertex { pos, uv, joints, weights, normal: nm.as_mut().and_then(|n| n.next()).unwrap_or_default(), look: [a, b, c, d] });
             }
             let prim_indices: Vec<u32> = r.read_indices().context("indices")?.into_u32().collect();
-            if prim_indices.iter().any(|&i| i as usize >= pos.len()) {
+            if prim_indices.iter().any(|&i| i as usize >= pos_len) {
                 bail!("an index past the vertices");
             }
             let to = match (prim.material().alpha_mode(), prim.material().name()) {
