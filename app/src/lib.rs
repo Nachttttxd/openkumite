@@ -573,6 +573,75 @@ impl<'a> Iterator for FrameModelIter<'a> {
         people.find_map(|person| eligible_person_model(|| person.walker.now().is_some(), || person.hidden.get(), || person.body().map(|body| &body.2)))
     }
 }
+/// A short-lived, stack-first list of arena positions. The normal fight shape fits inline;
+/// the spill preserves correctness if a future mode supplies more positions.
+struct InlinePositions<const N: usize> {
+    inline: [glam::Vec3; N],
+    len: usize,
+    spill: Vec<glam::Vec3>,
+}
+
+impl<const N: usize> InlinePositions<N> {
+    fn new() -> Self {
+        Self { inline: [glam::Vec3::ZERO; N], len: 0, spill: Vec::new() }
+    }
+
+    fn push(&mut self, position: glam::Vec3) {
+        if !self.spill.is_empty() {
+            self.spill.push(position);
+        } else if self.len < N {
+            self.inline[self.len] = position;
+            self.len += 1;
+        } else {
+            self.spill.extend_from_slice(&self.inline[..self.len]);
+            self.spill.push(position);
+        }
+    }
+
+    fn as_slice(&self) -> &[glam::Vec3] {
+        if self.spill.is_empty() {
+            &self.inline[..self.len]
+        } else {
+            &self.spill
+        }
+    }
+}
+
+struct InlineTargetMarks {
+    inline: [(usize, glam::Vec3, bool); 4],
+    len: usize,
+    spill: Vec<(usize, glam::Vec3, bool)>,
+}
+
+impl InlineTargetMarks {
+    fn new() -> Self {
+        Self { inline: [(0, glam::Vec3::ZERO, false); 4], len: 0, spill: Vec::new() }
+    }
+
+    fn push(&mut self, mark: (usize, glam::Vec3, bool)) {
+        if !self.spill.is_empty() {
+            self.spill.push(mark);
+        } else if self.len < self.inline.len() {
+            self.inline[self.len] = mark;
+            self.len += 1;
+        } else {
+            self.spill.extend_from_slice(&self.inline[..self.len]);
+            self.spill.push(mark);
+        }
+    }
+
+    fn as_slice(&self) -> &[(usize, glam::Vec3, bool)] {
+        if self.spill.is_empty() {
+            &self.inline[..self.len]
+        } else {
+            &self.spill
+        }
+    }
+}
+
+fn tag_window_title(health: [i32; 4], clock: u32, phase: &kumite_game::tag::TagPhase) -> String {
+    format!("OpenKumite — TAG BRAWL — {} {} | {:>2}s | {} {}  {:?}", health[0], health[1], clock / 60, health[2], health[3], phase)
+}
 
 /// Advance the arena's scene-owned walkers in their existing order (Tag-owned copies are stepped by the game).
 fn step_owned_walkers<'a>(walkers: impl Iterator<Item = &'a mut kumite_game::crowd::Walker>, own: bool) {
@@ -2860,18 +2929,35 @@ impl App {
             }
         }
         // (the fighters and the last frame's landings, for the arena's leaves)
-        let fighters: Vec<glam::Vec3> = match (self.fight.as_ref(), self.tag.as_ref()) {
-            (Some(fight), _) => fight.bout.game.fight.fighters.iter().map(|a| a.root() / kumite_game::UNITS).collect(),
-            (None, Some(t)) => t.game.melee.actors.iter().map(|a| a.root() / kumite_game::UNITS).collect(),
-            _ => vec![],
-        };
+        // A Fight has two primary fighters; Tag has four actors. Keep the old Fight-first
+        // precedence and sequence, with a spill path for any future larger mode.
+        let mut fighters = InlinePositions::<4>::new();
+        if let Some(fight) = self.fight.as_ref() {
+            for actor in &fight.bout.game.fight.fighters {
+                fighters.push(actor.root() / kumite_game::UNITS);
+            }
+        } else if let Some(tag) = self.tag.as_ref() {
+            for actor in &tag.game.melee.actors {
+                fighters.push(actor.root() / kumite_game::UNITS);
+            }
+        }
         // (the landings the effects take from the same move effects, `Vfx::step_actors`)
-        let landed = |a: &&kumite_sim::Fighter| a.effects.iter().any(|e| matches!(e, kumite_sim::MoveEffect::GroundImpact | kumite_sim::MoveEffect::LandingImpact));
-        let landings: Vec<glam::Vec3> = match (self.fight.as_ref(), self.tag.as_ref()) {
-            (Some(fight), _) => fight.bout.game.fight.fighters.iter().chain(fight.bout.game.fight.partner.as_deref()).filter(landed).map(|a| a.root() / kumite_game::UNITS).collect(),
-            (None, Some(t)) => t.game.melee.actors.iter().filter(landed).map(|a| a.root() / kumite_game::UNITS).collect(),
-            _ => vec![],
-        };
+        let landed = |a: &kumite_sim::Fighter| a.effects.iter().any(|e| matches!(e, kumite_sim::MoveEffect::GroundImpact | kumite_sim::MoveEffect::LandingImpact));
+        let mut landings = InlinePositions::<4>::new();
+        if let Some(fight) = self.fight.as_ref() {
+            let state = &fight.bout.game.fight;
+            for actor in state.fighters.iter().chain(state.partner.as_deref()) {
+                if landed(actor) {
+                    landings.push(actor.root() / kumite_game::UNITS);
+                }
+            }
+        } else if let Some(tag) = self.tag.as_ref() {
+            for actor in &tag.game.melee.actors {
+                if landed(actor) {
+                    landings.push(actor.root() / kumite_game::UNITS);
+                }
+            }
+        }
         // (and where the arena is drawn: about what the camera frames, `stage_view`)
         let arena = match (self.fight.as_ref(), self.tag.as_ref()) {
             (Some(fight), _) => {
@@ -2924,7 +3010,7 @@ impl App {
                 thunder = std::mem::take(&mut w.sounds);
             }
             if let Some(m) = s.objects.as_mut() {
-                m.step(s.eye, s.view_proj, &fighters, &landings);
+                m.step(s.eye, s.view_proj, fighters.as_slice(), landings.as_slice());
             }
             step_owned_walkers(s.people.iter_mut().map(|p| &mut p.walker), own);
         }
@@ -6276,21 +6362,25 @@ impl App {
 
     /// TARGET's markers (more than two on the stage, while the round is fought): each human player (0..3), the point
     /// over the head of the foe it fights (metres), and whether it is locked on.
-    fn target_marks(&self) -> Vec<(usize, glam::Vec3, bool)> {
+    fn target_marks(&self) -> InlineTargetMarks {
         // (at a fixed height over the floor: steady through jumps, throws and bows)
         let over = |f: &kumite_sim::Fighter| (!f.inactive && f.health > 0).then(|| glam::Vec3::new(f.root().x / kumite_game::UNITS, 2.0, f.root().z / kumite_game::UNITS));
+        let mut marks = InlineTargetMarks::new();
         if let Some(t) = self.tag.as_ref().filter(|t| t.game.phase == kumite_game::tag::TagPhase::Fight) {
             let (m, slots) = (&t.game.melee, t.setup.match_slots());
-            return (0..m.actors.len()).filter_map(|i| Some((slots.get(i)?.player?, over(&m.actors[m.facing(i)])?, m.locked[i]))).collect();
+            for i in 0..m.actors.len() {
+                if let Some(player) = slots.get(i).and_then(|s| s.player) {
+                    if let Some(point) = over(&m.actors[m.facing(i)]) {
+                        marks.push((player, point, m.locked[i]));
+                    }
+                }
+            }
+            return marks;
         }
-        let Some(f) = self.fight.as_ref().filter(|f| f.bout.phase == Phase::Fight) else { return Vec::new() };
+        let Some(f) = self.fight.as_ref().filter(|f| f.bout.phase == Phase::Fight) else { return marks };
         let (b, g) = (&f.bout, &f.bout.game.fight);
-        // (actor, player): Ball 2 ON 2's by its seats, Force's players in the fight (1P..4P: actors 0, 3, 4, 5)
-        let players: Vec<(usize, usize)> = match f.seats {
-            Some(s) => (0..4).filter_map(|k| Some((k, s[k]?))).collect(),
-            None if self.force_fight() => b.game.players().into_iter().filter_map(|k| Some((k, [0, 3, 4, 5].iter().position(|&a| a == k)?))).collect(),
-            None => return Vec::new(),
-        };
+        // (actor, player): Ball 2 ON 2's by their four seats; Force's active players are
+        // exactly actors 0, 3, 4, 5, in Game::players() order.
         let human = |k: usize| match k {
             0 | 1 => b.cpu[k].is_none(),
             2 => b.extra_cpu.is_none(),
@@ -6298,19 +6388,44 @@ impl App {
             _ => b.more_cpu.get(k - 4).is_some_and(Option::is_none),
         };
         let lone = self.force.as_ref().and_then(|r| r.stage.as_ref()).is_some_and(|s| s.locked);
-        players
-            .into_iter()
-            .filter(|&(k, _)| human(k))
-            .filter_map(|(k, p)| {
-                // (no co-op melee: Force's one player, its target in position 1)
-                let (o, locked) = match &g.coop {
-                    Some(m) => (m.facing(k), m.locked.get(k).copied().unwrap_or(false)),
-                    None if k == 0 && self.force_fight() => (1, lone),
-                    None => return None,
-                };
-                Some((p, over(g.actor(o)?)?, locked))
-            })
-            .collect()
+        let mut add_player = |k: usize, player: usize| {
+            if !human(k) {
+                return;
+            }
+            // (no co-op melee: Force's one player, its target in position 1)
+            let (opponent, locked) = match &g.coop {
+                Some(m) => (m.facing(k), m.locked.get(k).copied().unwrap_or(false)),
+                None if k == 0 && self.force_fight() => (1, lone),
+                None => return,
+            };
+            if let Some(point) = g.actor(opponent).and_then(over) {
+                marks.push((player, point, locked));
+            }
+        };
+        match f.seats {
+            Some(seats) => {
+                for (actor, player) in seats.into_iter().enumerate() {
+                    if let Some(player) = player {
+                        add_player(actor, player);
+                    }
+                }
+            }
+            None if self.force_fight() => {
+                // Exact equivalent of Game::players(): actor 0 always, then actor 3
+                // when its partner body and fighter exist, then actors 4 and 5.
+                add_player(0, 0);
+                if b.game.partner_body.is_some() && g.partner.is_some() {
+                    add_player(3, 1);
+                }
+                for (offset, actor) in [4, 5].into_iter().enumerate() {
+                    if b.game.more_body.get(offset).is_some_and(Option::is_some) {
+                        add_player(actor, offset + 2);
+                    }
+                }
+            }
+            None => {}
+        }
+        marks
     }
 
     /// The fight on is a Force stage.
@@ -6757,8 +6872,8 @@ impl App {
             }
         }
         if let Some(sound) = &self.sound {
-            let banks: Vec<&str> = t.banks.iter().map(String::as_str).collect();
-            let models: Vec<usize> = g.bodies.iter().map(|b| b.model_record).collect();
+            let banks = t.banks.each_ref().map(String::as_str);
+            let models: [usize; 4] = std::array::from_fn(|i| g.bodies[i].model_record);
             let mut sounds = sound.step_melee(&g.melee, &models, &mut t.sound, &banks, &t.characters);
             sounds.extend(g.events.iter().filter_map(|&e| {
                 let (e, humans) = t.announcement(e);
@@ -6782,8 +6897,8 @@ impl App {
         }
         self.steps += 1;
         if let Some(w) = &self.window {
-            let hp: Vec<String> = g.melee.actors.iter().map(|f| (f.health / kumite_sim::ONE).to_string()).collect();
-            w.set_title(&format!("OpenKumite — TAG BRAWL — {} | {:>2}s | {}  {:?}", hp[..2].join(" "), g.melee.clock / 60, hp[2..].join(" "), g.phase));
+            let hp = std::array::from_fn(|i| g.melee.actors[i].health / kumite_sim::ONE);
+            w.set_title(&tag_window_title(hp, g.melee.clock, &g.phase));
         }
         // TAG ARCADE: the continue count, then GAME OVER, then the setup
         if let Some(c) = t.cont.as_mut() {
@@ -8343,7 +8458,7 @@ impl App {
                             (true, None) => t.hud.draw(ctx, art, &hud.data, &t.game, &t.info, wide_hud),
                         }
                         if replay_view.as_ref().is_none_or(|v| v.hud) {
-                            draw_target_marks(ctx, &cam, size, &marks);
+                            draw_target_marks(ctx, &cam, size, marks.as_slice());
                         }
                         if let Some((c, player)) = t.pause {
                             draw_pause(ctx, art, &hud.data.pause_items, &[0, 2], c, player, frames, false);
@@ -8375,7 +8490,7 @@ impl App {
                         if replay_view.as_ref().is_none_or(|v| v.hud) {
                             let quiet = f.challenger.map(|_| HudInfo { quiet: true, ..f.info.clone() });
                             hud.draw_with(ctx, art, &f.bout, quiet.as_ref().unwrap_or(&f.info), wide_hud, &pickups);
-                            draw_target_marks(ctx, &cam, size, &marks);
+                            draw_target_marks(ctx, &cam, size, marks.as_slice());
                         }
                         // A NEW CHALLENGER, blinking with the count (its step's: Tekken 3's from 8 up, colour 7 in the
                         // big font at (8, 288), a line of 42 (0x80022710); Tekken Tag's from 82 down, 0x35B228)
@@ -11871,6 +11986,44 @@ fn run(data: std::path::PathBuf, root: std::path::PathBuf, args: Vec<String>) ->
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn inline_arena_positions_match_collect_order_with_and_without_spill() {
+        let values = [glam::Vec3::X, glam::Vec3::Y, glam::Vec3::Z, glam::Vec3::ONE, glam::Vec3::splat(2.0)];
+        let collected: Vec<_> = values.to_vec();
+        let mut inline = super::InlinePositions::<4>::new();
+        for value in values[..4].iter().copied() {
+            inline.push(value);
+        }
+        assert_eq!(inline.as_slice(), &collected[..4]);
+        assert!(inline.spill.is_empty(), "the ordinary four-actor case stays on stack");
+        inline.push(values[4]);
+        assert_eq!(inline.as_slice(), collected);
+        assert_eq!(inline.as_slice().last(), Some(&values[4]));
+    }
+
+    #[test]
+    fn inline_target_marks_match_collect_order_with_and_without_spill() {
+        let marks = [(0, glam::Vec3::X, true), (2, glam::Vec3::Y, false), (3, glam::Vec3::Z, true), (1, glam::Vec3::ONE, false), (0, glam::Vec3::splat(2.0), true)];
+        let collected: Vec<_> = marks.to_vec();
+        let mut inline = super::InlineTargetMarks::new();
+        for mark in marks[..4].iter().copied() {
+            inline.push(mark);
+        }
+        assert_eq!(inline.as_slice(), &collected[..4]);
+        assert!(inline.spill.is_empty(), "all supported marker lists fit on stack");
+        inline.push(marks[4]);
+        assert_eq!(inline.as_slice(), collected);
+    }
+
+    #[test]
+    fn tag_title_matches_the_previous_health_string_joins() {
+        let health = [1, 20, -3, 400];
+        let legacy_hp: Vec<String> = health.iter().map(i32::to_string).collect();
+        let phase = kumite_game::tag::TagPhase::Fight;
+        let expected = format!("OpenKumite — TAG BRAWL — {} | {:>2}s | {}  {:?}", legacy_hp[..2].join(" "), 61, legacy_hp[2..].join(" "), phase);
+        assert_eq!(super::tag_window_title(health, 61 * 60 + 59, &phase), expected);
+    }
+
     #[test]
     fn frame_stage_mesh_visibility_matches_full_hidden_and_force_final_cases() {
         let sky = ["sky-a", "sky-b"];

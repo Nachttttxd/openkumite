@@ -217,6 +217,23 @@ mod tests {
     }
 
     #[test]
+    fn particle_family_sequence_dedupes_adjacent_only() {
+        // (round 56: flat alpha/add on white, textured soft on a sheet, negative on
+        // white again — same-layout switches keep the group cache, nonadjacent
+        // repeats rebind)
+        let mut state = DrawState::default();
+        assert!(state.group_changed(1, 20)); // white
+        assert!(state.pipeline_same_layout_changed(10)); // particle alpha
+        assert!(state.pipeline_same_layout_changed(11)); // particle add
+        assert!(!state.group_changed(1, 20));
+        assert!(state.group_changed(1, 21)); // sheet texture
+        assert!(state.pipeline_same_layout_changed(12)); // soft alpha
+        assert!(!state.pipeline_same_layout_changed(12));
+        assert!(state.pipeline_same_layout_changed(13)); // negative
+        assert!(state.group_changed(1, 20)); // white again: nonadjacent, rebinds
+    }
+
+    #[test]
     fn ordinary_pipeline_switch_still_invalidates_groups_after_compatible_switch() {
         let mut state = DrawState::default();
         assert!(state.pipeline_same_layout_changed(10));

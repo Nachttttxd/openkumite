@@ -1426,6 +1426,8 @@ pub struct Renderer {
     /// `render_with` instead of once per pass (round 13: 3-4 evaluations per static per frame
     /// before). Indexed by the statics list's position, never by a sky mesh's.
     visible: Vec<bool>,
+    /// Retained overflow for early/front classification past 64 models (round 58, ChatGPT).
+    early_scratch: Vec<bool>,
     /// Round 53: the all-cells verdict for the current statics list (see `StaticsVisibleCache`).
     visible_cache: std::cell::Cell<Option<StaticsVisibleCache>>,
     /// The frame's transient vertices (lines, blob shadows, particles, backdrop, the negative triangle):
@@ -2133,6 +2135,7 @@ impl Renderer {
             #[cfg(not(target_arch = "wasm32"))]
             sort_skip_log: None,
             visible: Vec::new(),
+            early_scratch: Vec::new(),
             visible_cache: std::cell::Cell::new(None),
             scratch: Default::default(),
             backdrop: Vec::new(),
@@ -4163,23 +4166,8 @@ impl Renderer {
         // (round 55: single early/front classification, one atomic read per model per
         // frame at the same point the partition read them; stack for the common case,
         // heap fallback past the cap)
-        const EARLY_STACK_CAP: usize = 64;
         let mut early_stack = [false; EARLY_STACK_CAP];
-        let mut early_heap: Vec<bool> = Vec::new();
-        let mut n_models = 0usize;
-        for m in models.iter() {
-            let early = m.early.load(std::sync::atomic::Ordering::Relaxed);
-            if n_models < EARLY_STACK_CAP {
-                early_stack[n_models] = early;
-            } else {
-                if early_heap.is_empty() {
-                    early_heap.extend_from_slice(&early_stack);
-                }
-                early_heap.push(early);
-            }
-            n_models += 1;
-        }
-        let is_early: &[bool] = if early_heap.is_empty() { &early_stack[..n_models] } else { &early_heap };
+        let is_early = fill_early_flags(&mut early_stack, &mut self.early_scratch, models.iter().map(|m| m.early.load(std::sync::atomic::Ordering::Relaxed)));
         diag::mark(&mut self.profiler, "characters");
         if !tog.fighters && is_early.iter().any(|&e| e) {
             let mut pass = begin(&mut enc, ("early models", wgpu::LoadOp::Load, wgpu::LoadOp::Load));
@@ -4373,10 +4361,19 @@ impl Renderer {
                     }
                 }
             }
+            // (round 56, ChatGPT setters + DeepSeek particles, adopted once in real form:
+            // the four particle pipelines and the negative pipeline are all created with
+            // the exact same static_layout, so one pass-local DrawState may dedupe
+            // adjacent pipeline/group-1 setters across the flat, textured and negative
+            // draws without reordering blending. Empty lists were already filtered when
+            // the buffers were staged; a texture with no buffers now binds nothing.
+            // Vertex buffers are distinct stage() scratch slots, so they still bind
+            // per draw. The fallback shadow loop above already used DrawState.)
+            let mut particle_state = crate::draw_state::DrawState::default();
             if let (false, Some(white)) = (flat_bufs.is_empty(), self.white.as_ref()) {
-                pass.set_bind_group(1, &white.bind_group, &[]);
+                particle_state.group(&mut pass, 1, &white.bind_group);
                 for (pipe, buf, n) in &flat_bufs {
-                    pass.set_pipeline(pipe);
+                    particle_state.pipeline_same_layout(&mut pass, pipe);
                     pass.set_vertex_buffer(0, buf.slice(..));
                     pass.draw(0..*n, 0..1);
                     stats.draw_calls += 1;
@@ -4384,9 +4381,12 @@ impl Renderer {
                 }
             }
             for (texture, bufs) in &particle_bufs {
-                pass.set_bind_group(1, &texture.bind_group, &[]);
+                if bufs.is_empty() {
+                    continue;
+                }
+                particle_state.group(&mut pass, 1, &texture.bind_group);
                 for (pipe, buf, n) in bufs {
-                    pass.set_pipeline(pipe);
+                    particle_state.pipeline_same_layout(&mut pass, pipe);
                     pass.set_vertex_buffer(0, buf.slice(..));
                     pass.draw(0..*n, 0..1);
                     stats.draw_calls += 1;
@@ -4396,8 +4396,8 @@ impl Renderer {
             if let (Some(c), Some(white)) = (self.negative, self.white.as_ref()) {
                 let v = |x: f32, y: f32| StaticVertex { pos: [x, y, 0.0], uv: [0.0; 2], color: [c[0], c[1], c[2], 1.0], cell: [0.0; 4], normal: [0.0; 4] };
                 let vbuf = self.stage(bytemuck::cast_slice(&[v(-1.0, -1.0), v(3.0, -1.0), v(-1.0, 3.0)]));
-                pass.set_pipeline(&pipes.negative_pipeline);
-                pass.set_bind_group(1, &white.bind_group, &[]);
+                particle_state.pipeline_same_layout(&mut pass, &pipes.negative_pipeline);
+                particle_state.group(&mut pass, 1, &white.bind_group);
                 pass.set_vertex_buffer(0, vbuf.slice(..));
                 pass.draw(0..3, 0..1);
                 stats.draw_calls += 1;
@@ -4824,6 +4824,113 @@ pub mod write_probe;
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod test_gpu;
+
+const EARLY_STACK_CAP: usize = 64;
+fn fill_early_flags<'a>(stack: &'a mut [bool; EARLY_STACK_CAP], overflow: &'a mut Vec<bool>, flags: impl Iterator<Item = bool>) -> &'a [bool] {
+    overflow.clear();
+    let mut len = 0usize;
+    for flag in flags {
+        if len < EARLY_STACK_CAP {
+            stack[len] = flag;
+        } else {
+            if len == EARLY_STACK_CAP {
+                overflow.extend_from_slice(stack);
+            }
+            overflow.push(flag);
+        }
+        len += 1;
+    }
+    if len <= EARLY_STACK_CAP {
+        &stack[..len]
+    } else {
+        overflow.as_slice()
+    }
+}
+
+#[cfg(test)]
+mod stage_submit_tests {
+    use super::{nanos_to_us, stage_visibility_hint, PrepVisiblePath, PrepVisibleSplit, SubmitSplit};
+    use std::time::Duration;
+
+    #[test]
+    fn visibility_hint_only_rejects_false_statics() {
+        let visible = [false, true, false];
+        assert_eq!(stage_visibility_hint(&visible, true, 0), Some(false));
+        assert_eq!(stage_visibility_hint(&visible, true, 1), Some(true));
+        assert_eq!(stage_visibility_hint(&[false], false, 0), None);
+        assert_eq!(stage_visibility_hint(&[], true, 0), None);
+    }
+
+    #[test]
+    fn submit_split_flush_emits_and_resets() {
+        let mut s = SubmitSplit::default();
+        let t0 = std::time::Instant::now();
+        s.record_acquire(1000, false, false);
+        s.record_acquire(200, true, false);
+        s.submit_us = 2000;
+        s.submit_calls = 1;
+        s.bookkeeping_us = 50;
+        s.bookkeeping_calls = 1;
+        s.present_us = 300;
+        s.present_calls = 1;
+        assert!(s.check_flush(t0).is_none());
+        assert!(s.check_flush(t0 + Duration::from_millis(500)).is_none());
+        let line = s.check_flush(t0 + Duration::from_millis(1000)).expect("flush");
+        assert!(line.starts_with("submit-split:"), "{line}");
+        assert!(line.contains("1 occluded, 0 other"), "{line}");
+        assert!(line.contains("submit 2.00 ms"), "{line}");
+        assert_eq!(s.acquire_calls, 0);
+        assert_eq!(nanos_to_us(Duration::from_nanos(1500)), 1);
+    }
+
+    #[test]
+    fn prep_visible_split_flush_emits_and_resets() {
+        // (round 54, DeepSeek prep-visible job adapted)
+        let mut s = PrepVisibleSplit::default();
+        let t0 = std::time::Instant::now();
+        s.record(PrepVisiblePath::Fast, 100);
+        s.record(PrepVisiblePath::Mixed, 2000);
+        s.record(PrepVisiblePath::NoCull, 50);
+        s.record(PrepVisiblePath::Empty, 5);
+        assert!(s.check_flush(t0).is_none(), "first flush only opens the window");
+        assert!(s.check_flush(t0 + Duration::from_millis(500)).is_none());
+        let line = s.check_flush(t0 + Duration::from_millis(1000)).expect("flush");
+        assert!(line.starts_with("prep-visible-split:"), "{line}");
+        assert!(line.contains("fast 1x100.0us"), "{line}");
+        assert!(line.contains("mixed 1x2000.0us"), "{line}");
+        assert!(line.contains("no_cull 1x50.0us"), "{line}");
+        assert!(line.contains("empty 1x5.0us"), "{line}");
+        assert_eq!(s.total_calls(), 0);
+    }
+
+    #[test]
+    fn blend_range_matches_original_range_array_expression() {
+        // (round 55, DeepSeek)
+        let configs: &[(u32, [u32; 2], u32)] = &[(0, [5, 10], 20), (0, [0, 0], 5), (3, [5, 5], 10), (10, [3, 7], 15), (100, [0, 0], 100), (0, [20, 20], 20)];
+        for &(bf, layers, count) in configs {
+            for k in 0..8 {
+                let range = [bf, layers[0], layers[1], count];
+                let expected = match (range.get(k / 2), range.get(k / 2 + 1)) {
+                    (Some(&from), Some(&to)) if from < to => Some((from, to)),
+                    _ => None,
+                };
+                assert_eq!(super::blend_range(bf, layers, count, k), expected, "bf={bf} layers={layers:?} count={count} k={k}");
+            }
+        }
+        assert_eq!(super::blend_range(0, [5, 10], 20, 100), None);
+    }
+
+    #[test]
+    fn shadow_picture_models_keep_order_and_zip_caps_at_four_channels() {
+        // (round 55, ChatGPT: a model without a shadow consumes no mask channel)
+        let models = [(0usize, Some(100usize)), (1, None), (2, Some(102)), (3, Some(103)), (4, Some(104)), (5, Some(105))];
+        let pipelines = [0usize, 1, 2, 3];
+        let actual: Vec<_> = models.iter().filter_map(|(model, shadow)| shadow.as_ref().map(|shadow| (*model, *shadow))).zip(pipelines.iter().copied()).collect();
+        assert_eq!(actual, vec![((0, 100), 0), ((2, 102), 1), ((3, 103), 2), ((4, 104), 3)]);
+        let none: [(usize, Option<usize>); 3] = [(0, None), (1, None), (2, None)];
+        assert_eq!(none.iter().filter_map(|(m, sh)| sh.as_ref().map(|sh| (*m, *sh))).zip(pipelines.iter().copied()).count(), 0);
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -5422,89 +5529,19 @@ mod tests {
         let fill_at = (super::MAX_BONES - 1) * 64;
         assert_eq!(update_end, fill_at, "update range ends exactly where the fill bone begins");
     }
-}
-
-#[cfg(test)]
-mod stage_submit_tests {
-    use super::{nanos_to_us, stage_visibility_hint, PrepVisiblePath, PrepVisibleSplit, SubmitSplit};
-    use std::time::Duration;
 
     #[test]
-    fn visibility_hint_only_rejects_false_statics() {
-        let visible = [false, true, false];
-        assert_eq!(stage_visibility_hint(&visible, true, 0), Some(false));
-        assert_eq!(stage_visibility_hint(&visible, true, 1), Some(true));
-        assert_eq!(stage_visibility_hint(&[false], false, 0), None);
-        assert_eq!(stage_visibility_hint(&[], true, 0), None);
-    }
-
-    #[test]
-    fn submit_split_flush_emits_and_resets() {
-        let mut s = SubmitSplit::default();
-        let t0 = std::time::Instant::now();
-        s.record_acquire(1000, false, false);
-        s.record_acquire(200, true, false);
-        s.submit_us = 2000;
-        s.submit_calls = 1;
-        s.bookkeeping_us = 50;
-        s.bookkeeping_calls = 1;
-        s.present_us = 300;
-        s.present_calls = 1;
-        assert!(s.check_flush(t0).is_none());
-        assert!(s.check_flush(t0 + Duration::from_millis(500)).is_none());
-        let line = s.check_flush(t0 + Duration::from_millis(1000)).expect("flush");
-        assert!(line.starts_with("submit-split:"), "{line}");
-        assert!(line.contains("1 occluded, 0 other"), "{line}");
-        assert!(line.contains("submit 2.00 ms"), "{line}");
-        assert_eq!(s.acquire_calls, 0);
-        assert_eq!(nanos_to_us(Duration::from_nanos(1500)), 1);
-    }
-
-    #[test]
-    fn prep_visible_split_flush_emits_and_resets() {
-        // (round 54, DeepSeek prep-visible job adapted)
-        let mut s = PrepVisibleSplit::default();
-        let t0 = std::time::Instant::now();
-        s.record(PrepVisiblePath::Fast, 100);
-        s.record(PrepVisiblePath::Mixed, 2000);
-        s.record(PrepVisiblePath::NoCull, 50);
-        s.record(PrepVisiblePath::Empty, 5);
-        assert!(s.check_flush(t0).is_none(), "first flush only opens the window");
-        assert!(s.check_flush(t0 + Duration::from_millis(500)).is_none());
-        let line = s.check_flush(t0 + Duration::from_millis(1000)).expect("flush");
-        assert!(line.starts_with("prep-visible-split:"), "{line}");
-        assert!(line.contains("fast 1x100.0us"), "{line}");
-        assert!(line.contains("mixed 1x2000.0us"), "{line}");
-        assert!(line.contains("no_cull 1x50.0us"), "{line}");
-        assert!(line.contains("empty 1x5.0us"), "{line}");
-        assert_eq!(s.total_calls(), 0);
-    }
-
-    #[test]
-    fn blend_range_matches_original_range_array_expression() {
-        // (round 55, DeepSeek)
-        let configs: &[(u32, [u32; 2], u32)] = &[(0, [5, 10], 20), (0, [0, 0], 5), (3, [5, 5], 10), (10, [3, 7], 15), (100, [0, 0], 100), (0, [20, 20], 20)];
-        for &(bf, layers, count) in configs {
-            for k in 0..8 {
-                let range = [bf, layers[0], layers[1], count];
-                let expected = match (range.get(k / 2), range.get(k / 2 + 1)) {
-                    (Some(&from), Some(&to)) if from < to => Some((from, to)),
-                    _ => None,
-                };
-                assert_eq!(super::blend_range(bf, layers, count, k), expected, "bf={bf} layers={layers:?} count={count} k={k}");
-            }
+    fn retained_early_flags_match_and_retain_capacity() {
+        let mut overflow = Vec::new();
+        for len in [0usize, 1, 63, 64, 65, 128, 256] {
+            let flags: Vec<bool> = (0..len).map(|i| i % 3 == 0).collect();
+            let mut stack = [false; super::EARLY_STACK_CAP];
+            assert_eq!(super::fill_early_flags(&mut stack, &mut overflow, flags.iter().copied()), flags.as_slice());
         }
-        assert_eq!(super::blend_range(0, [5, 10], 20, 100), None);
-    }
-
-    #[test]
-    fn shadow_picture_models_keep_order_and_zip_caps_at_four_channels() {
-        // (round 55, ChatGPT: a model without a shadow consumes no mask channel)
-        let models = [(0usize, Some(100usize)), (1, None), (2, Some(102)), (3, Some(103)), (4, Some(104)), (5, Some(105))];
-        let pipelines = [0usize, 1, 2, 3];
-        let actual: Vec<_> = models.iter().filter_map(|(model, shadow)| shadow.as_ref().map(|shadow| (*model, *shadow))).zip(pipelines.iter().copied()).collect();
-        assert_eq!(actual, vec![((0, 100), 0), ((2, 102), 1), ((3, 103), 2), ((4, 104), 3)]);
-        let none: [(usize, Option<usize>); 3] = [(0, None), (1, None), (2, None)];
-        assert_eq!(none.iter().filter_map(|(m, sh)| sh.as_ref().map(|sh| (*m, *sh))).zip(pipelines.iter().copied()).count(), 0);
+        let cap = overflow.capacity();
+        assert!(cap >= 256);
+        let mut stack = [false; super::EARLY_STACK_CAP];
+        assert_eq!(super::fill_early_flags(&mut stack, &mut overflow, [true, false].into_iter()), &[true, false]);
+        assert_eq!(overflow.capacity(), cap);
     }
 }
