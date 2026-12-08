@@ -469,6 +469,11 @@ pub struct Texture {
     bind_group_smooth: wgpu::BindGroup,
     /// Through its mipmaps, trilinear and anisotropic, for [`RenderSettings::mipmaps`].
     bind_group_filtered: wgpu::BindGroup,
+    /// Plain Rgba8Unorm views of the same texels (ledger 90 gamma_plain_textures):
+    /// sampling returns the sRGB bytes themselves, no hardware decode.
+    bind_group_plain: wgpu::BindGroup,
+    bind_group_plain_smooth: wgpu::BindGroup,
+    bind_group_plain_filtered: wgpu::BindGroup,
     texture: wgpu::Texture,
     /// With mipmaps: its texels (the face animation's copies make the levels again).
     texels: Option<std::sync::Mutex<Vec<u8>>>,
@@ -480,13 +485,37 @@ impl Texture {
         [self.texture.width(), self.texture.height()]
     }
 
-    /// Its bind group for the texture filter (0 sharp, 1 smooth, 2 filtered).
+    /// Its bind group for the texture filter (0 sharp, 1 smooth, 2 filtered;
+    /// 3/4/5 the same through plain views, ledger 90).
     fn group(&self, filter: usize) -> &wgpu::BindGroup {
         match filter {
             0 => &self.bind_group,
             1 => &self.bind_group_smooth,
-            _ => &self.bind_group_filtered,
+            2 => &self.bind_group_filtered,
+            3 => &self.bind_group_plain,
+            4 => &self.bind_group_plain_smooth,
+            _ => &self.bind_group_plain_filtered,
         }
+    }
+}
+
+/// The frame's texture-filter index: plain views (3..=5) only when the
+/// ledger-90 gamma_plain_textures A/B is active inside the gamma path.
+fn frame_texture_filter(filter: usize, plain_gamma: bool) -> usize {
+    if plain_gamma {
+        filter + 3
+    } else {
+        filter
+    }
+}
+
+#[cfg(test)]
+mod frame_texture_filter_tests {
+    use super::frame_texture_filter;
+    #[test]
+    fn plain_views_only_when_active() {
+        assert_eq!([0, 1, 2].map(|f| frame_texture_filter(f, false)), [0, 1, 2]);
+        assert_eq!([0, 1, 2].map(|f| frame_texture_filter(f, true)), [3, 4, 5]);
     }
 }
 
@@ -1626,7 +1655,7 @@ pub struct Renderer {
     white: Option<Arc<Texture>>,
     /// The frame before: the 4:3 middle of what the 3D was drawn in, for a mesh that shows it (blend 5: Tekken 2's
     /// Devil stage's window, which shows the other frame buffer), and its bind group.
-    previous: Option<(wgpu::Texture, wgpu::BindGroup)>,
+    previous: Option<(wgpu::Texture, wgpu::BindGroup, wgpu::BindGroup)>,
     adapter_name: String,
     /// The GPU's kind (discrete, integrated, software; a browser does not tell).
     device_type: wgpu::DeviceType,
@@ -2777,7 +2806,7 @@ impl Renderer {
             dimension: wgpu::TextureDimension::D2,
             format: wgpu::TextureFormat::Rgba8UnormSrgb,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
+            view_formats: &[wgpu::TextureFormat::Rgba8Unorm],
         });
         self.queue.write_texture(
             wgpu::TexelCopyTextureInfo { texture: &tex, mip_level: 0, origin: Default::default(), aspect: Default::default() },
@@ -2790,8 +2819,14 @@ impl Renderer {
         let bind_group = self.bind(&view, sharp);
         let bind_group_smooth = self.bind(&view, smooth);
         let bind_group_filtered = self.bind(&tex.create_view(&Default::default()), filtered);
+        let plain = wgpu::TextureViewDescriptor { format: Some(wgpu::TextureFormat::Rgba8Unorm), mip_level_count: Some(1), ..Default::default() };
+        let plain_view = tex.create_view(&plain);
+        let bind_group_plain = self.bind(&plain_view, sharp);
+        let bind_group_plain_smooth = self.bind(&plain_view, smooth);
+        let plain_full = wgpu::TextureViewDescriptor { format: Some(wgpu::TextureFormat::Rgba8Unorm), ..Default::default() };
+        let bind_group_plain_filtered = self.bind(&tex.create_view(&plain_full), filtered);
         let texels = (levels > 1).then(|| std::sync::Mutex::new(rgba.to_vec()));
-        let texture = Texture { bind_group, bind_group_smooth, bind_group_filtered, texture: tex, texels };
+        let texture = Texture { bind_group, bind_group_smooth, bind_group_filtered, bind_group_plain, bind_group_plain_smooth, bind_group_plain_filtered, texture: tex, texels };
         self.write_mips(&texture, rgba);
         Arc::new(texture)
     }
@@ -2852,7 +2887,7 @@ impl Renderer {
             dimension: wgpu::TextureDimension::D2,
             format: wgpu::TextureFormat::Rgba8UnormSrgb,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
+            view_formats: &[wgpu::TextureFormat::Rgba8Unorm],
         });
         for (level, (w, h, px)) in levels.iter().enumerate() {
             self.queue.write_texture(
@@ -2866,7 +2901,11 @@ impl Renderer {
         let bind_group = self.bind(&view, &self.sampler_filtered);
         let bind_group_smooth = self.bind(&view, &self.sampler_filtered);
         let bind_group_filtered = self.bind(&view, &self.sampler_filtered);
-        Arc::new(Texture { bind_group, bind_group_smooth, bind_group_filtered, texture: tex, texels: None })
+        let plain_view = tex.create_view(&wgpu::TextureViewDescriptor { format: Some(wgpu::TextureFormat::Rgba8Unorm), ..Default::default() });
+        let bind_group_plain = self.bind(&plain_view, &self.sampler_filtered);
+        let bind_group_plain_smooth = self.bind(&plain_view, &self.sampler_filtered);
+        let bind_group_plain_filtered = self.bind(&plain_view, &self.sampler_filtered);
+        Arc::new(Texture { bind_group, bind_group_smooth, bind_group_filtered, bind_group_plain, bind_group_plain_smooth, bind_group_plain_filtered, texture: tex, texels: None })
     }
 
     /// Replace the texels of rectangle (x, y, w, h) of `texture` with `rgba` (RGBA8 rows): the face animation's
@@ -3822,6 +3861,8 @@ impl Renderer {
         let (centre, half) = active_shadow.and_then(|s| s.around).map_or((cam.target, SHADOW_HALF), |[a, b]| ((a + b) / 2.0, SHADOW_HALF + flat(a - b).length() / 2.0));
         // (Tekken Tag's: in the frame's sRGB bytes, where it has a plain view)
         let gamma = cam.gamma && !self.overlay_format().is_srgb();
+        // (ledger 90 opt-in: plain texture views only inside the gamma path)
+        let plain_gamma = tog.gamma_plain_textures && gamma;
         let g = Globals {
             view_proj: view_proj.to_cols_array_2d(),
             sky_view_proj: sky_view_proj.to_cols_array_2d(),
@@ -3878,7 +3919,7 @@ impl Renderer {
                 };
                 [lin(c[0]), lin(c[1]), lin(c[2]), 1.0]
             }),
-            gamma: [f32::from(u8::from(gamma)), f32::from(u8::from(cam.sky_scene)), 0.0, 0.0],
+            gamma: [f32::from(u8::from(gamma)), f32::from(u8::from(cam.sky_scene)), f32::from(u8::from(plain_gamma)), 0.0],
             grass_grid: cam.grass.map_or([0.0; 4], |l| [l.first[0], l.first[1], l.cell[0], l.cell[1]]),
             grass_info: cam.grass.map_or([0.0; 4], |l| [l.row as f32, l.rows as f32, l.size, 1.0]),
             grass: cam.grass.map_or([[0.0; 4]; GRASS], |l| l.moves),
@@ -3954,8 +3995,8 @@ impl Renderer {
         };
         // the 3D (and the HUD under the fighters) into the scene's target at the render scale, or the frame
         let overlay_format = self.overlay_format();
-        // (the texture filter: 0 sharp, 1 smooth, 2 filtered)
-        let smooth = if self.settings.mipmaps { 2 } else { usize::from(self.settings.smooth_textures) };
+        // (the texture filter: 0 sharp, 1 smooth, 2 filtered; +3 plain views, ledger 90)
+        let smooth = frame_texture_filter(if self.settings.mipmaps { 2 } else { usize::from(self.settings.smooth_textures) }, plain_gamma);
         let scene = self.scene_target(if gamma { overlay_format } else { self.frame_format }).map(|t| {
             let ov = wgpu::TextureViewDescriptor { format: Some(overlay_format), ..Default::default() };
             (t.colour.create_view(&Default::default()), t.colour.create_view(&ov), t.depth.clone(), t.size)
@@ -3976,7 +4017,8 @@ impl Renderer {
         if let (Some(s), Some((_, size))) = (&source, rect) {
             if self.previous.as_ref().is_none_or(|p| p.0.size() != size || p.0.format() != s.format()) {
                 let (format, srgb) = (s.format(), s.format().add_srgb_suffix());
-                let views = [srgb];
+                let plain = format.remove_srgb_suffix();
+                let views = [srgb, plain];
                 let texture = self.device.create_texture(&wgpu::TextureDescriptor {
                     label: Some("previous frame"),
                     size,
@@ -3985,11 +4027,13 @@ impl Renderer {
                     dimension: wgpu::TextureDimension::D2,
                     format,
                     usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-                    view_formats: if srgb != format { &views } else { &[] },
+                    view_formats: &views,
                 });
-                // (sampled through its sRGB view: its bytes are the frame's)
+                // (sampled through its sRGB view: its bytes are the frame's; the plain
+                // view beside it serves ledger 90's gamma_plain_textures A/B)
                 let group = self.bind(&texture.create_view(&wgpu::TextureViewDescriptor { format: Some(srgb), ..Default::default() }), &self.sampler);
-                self.previous = Some((texture, group));
+                let plain_group = self.bind(&texture.create_view(&wgpu::TextureViewDescriptor { format: Some(plain), ..Default::default() }), &self.sampler);
+                self.previous = Some((texture, group, plain_group));
             }
         }
         // anti-aliased: the passes draw into the samples, resolved into the scene's target
@@ -4253,7 +4297,7 @@ impl Renderer {
                 for (blend, pipeline) in [(0, pipeline), (5, pipeline), (4, full)] {
                     draw_state.pipeline(&mut pass, pipeline);
                     binder.reset();
-                    let previous_group = if blend == 5 { self.previous.as_ref().map(|p| &p.1) } else { None };
+                    let previous_group = if blend == 5 { self.previous.as_ref().map(|p| if plain_gamma { &p.2 } else { &p.1 }) } else { None };
                     // (round 32, DeepSeek ordered-planner job: with the ordered plan
                     // built, this bucket's batches and loose statics draw interleaved
                     // in static index order — the per-mesh order — with the same keep
@@ -4648,7 +4692,7 @@ impl Renderer {
             }
             if let (Some((buf, n)), Some(white)) = (&blob_buf, self.white.as_ref()) {
                 pass.set_pipeline(&pipes.blob_pipeline);
-                pass.set_bind_group(1, &white.bind_group, &[]);
+                pass.set_bind_group(1, white.group(frame_texture_filter(0, plain_gamma)), &[]);
                 pass.set_vertex_buffer(0, buf.slice(..));
                 pass.draw(0..*n, 0..1);
                 stats.draw_calls += 1;
@@ -4822,7 +4866,7 @@ impl Renderer {
             // per draw. The fallback shadow loop above already used DrawState.)
             let mut particle_state = crate::draw_state::DrawState::default();
             if let (false, Some(white)) = (flat_bufs.is_empty(), self.white.as_ref()) {
-                particle_state.group(&mut pass, 1, &white.bind_group);
+                particle_state.group(&mut pass, 1, white.group(frame_texture_filter(0, plain_gamma)));
                 for (pipe, buf, n) in &flat_bufs {
                     particle_state.pipeline_same_layout(&mut pass, pipe);
                     pass.set_vertex_buffer(0, buf.slice(..));
@@ -4835,7 +4879,7 @@ impl Renderer {
                 if bufs.is_empty() {
                     continue;
                 }
-                particle_state.group(&mut pass, 1, &texture.bind_group);
+                particle_state.group(&mut pass, 1, texture.group(frame_texture_filter(0, plain_gamma)));
                 for (pipe, buf, n) in bufs {
                     particle_state.pipeline_same_layout(&mut pass, pipe);
                     pass.set_vertex_buffer(0, buf.slice(..));
@@ -4848,7 +4892,7 @@ impl Renderer {
                 let v = |x: f32, y: f32| StaticVertex { pos: [x, y, 0.0], uv: [0.0; 2], color: [c[0], c[1], c[2], 1.0], cell: [0.0; 4], normal: [0.0; 4] };
                 let vbuf = self.stage(bytemuck::cast_slice(&[v(-1.0, -1.0), v(3.0, -1.0), v(-1.0, 3.0)]));
                 particle_state.pipeline_same_layout(&mut pass, &pipes.negative_pipeline);
-                particle_state.group(&mut pass, 1, &white.bind_group);
+                particle_state.group(&mut pass, 1, white.group(frame_texture_filter(0, plain_gamma)));
                 pass.set_vertex_buffer(0, vbuf.slice(..));
                 pass.draw(0..3, 0..1);
                 stats.draw_calls += 1;
@@ -5012,7 +5056,7 @@ impl Renderer {
                 // dedupe stays valid across the raw group binds)
                 state.forget_bindings();
                 if let Some(white) = self.white.as_ref() {
-                    pass.set_bind_group(1, &white.bind_group, &[]);
+                    pass.set_bind_group(1, white.group(frame_texture_filter(0, plain_gamma)), &[]);
                     for (pipe, buf, n) in &flat_bufs {
                         let Some(g) = added(pipe) else { continue };
                         state.pipeline(&mut pass, g);
@@ -5022,7 +5066,7 @@ impl Renderer {
                     }
                 }
                 for (texture, bufs) in &particle_bufs {
-                    pass.set_bind_group(1, &texture.bind_group, &[]);
+                    pass.set_bind_group(1, texture.group(frame_texture_filter(0, plain_gamma)), &[]);
                     for (pipe, buf, n) in bufs {
                         let Some(g) = added(pipe) else { continue };
                         state.pipeline(&mut pass, g);

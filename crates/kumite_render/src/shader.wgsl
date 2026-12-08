@@ -286,7 +286,8 @@ fn vs_world(@location(0) pos: vec3<f32>, @location(1) uv: vec2<f32>, @location(2
 // A texel as the pass draws: the frame's linear colour, or (g.gamma) its sRGB bytes
 fn texel(uv: vec2<f32>) -> vec4<f32> {
     let t = textureSample(tex, samp, uv);
-    if (g.gamma.x < 0.5) { return t; }
+    // (ledger 90 gamma_plain_textures: g.gamma.z means plain views, t is already sRGB bytes)
+    if (g.gamma.x < 0.5 || g.gamma.z > 0.5) { return t; }
     return vec4(linear_to_srgb(t.rgb), t.a);
 }
 
@@ -533,7 +534,7 @@ fn fs_unlit(i: VsOut) -> @location(0) vec4<f32> {
     if (i.dropped > 0.0) { discard; }
     let t = texel(i.uv);
     let a = cut(t.a);
-    let rgb = select(t.rgb * i.color.rgb, srgb_to_linear(linear_to_srgb(t.rgb) * i.color.rgb), g.gamma.y > 0.5);
+    let rgb = select(t.rgb * i.color.rgb, srgb_to_linear(linear_to_srgb(t.rgb) * i.color.rgb), g.gamma.y > 0.5 && g.gamma.z < 0.5);
     return vec4(mix(rgb, g.fog_colour.rgb, i.fog), a);
 }
 
@@ -581,7 +582,7 @@ fn static_texel(i: VsOut) -> vec4<f32> {
     // Tekken 3's floor as the PS1's GPU draws it: the texel's bytes times its colour (an integer) >> 7, at most 255,
     // dithered to 5 bits by its ordered matrix on its own pixels (480 lines, 368 across the 4:3 picture)
     if (g.floor_grid.w > 0.0) {
-        let r8 = min(floor(round(linear_to_srgb(rgb) * 255.0) * floor(i.shade * 128.0 + 0.001) / 128.0), vec3(255.0));
+        let r8 = min(floor(round(select(linear_to_srgb(rgb), rgb, g.gamma.z > 0.5) * 255.0) * floor(i.shade * 128.0 + 0.001) / 128.0), vec3(255.0));
         var dither = array<f32, 16>(-4.0, 0.0, -3.0, 1.0, 2.0, -2.0, 3.0, -1.0, -3.0, 1.0, -4.0, 0.0, 3.0, -1.0, 2.0, -2.0);
         let q = vec2<u32>(i.clip.xy / (g.floor_grid.w * vec2(640.0 / 368.0, 1.0)));
         let d = dither[(q.y & 3u) * 4u + (q.x & 3u)];

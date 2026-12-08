@@ -194,6 +194,11 @@ pub struct PassToggles {
     /// Opt-in static-strip vertex path: skips floor-cell shift/distance work
     /// for non-cell vertices. Legacy path remains the default for A/B.
     pub fast_static_cell_ops: bool,
+    /// Opt-in (ledger 90): in Tekken Tag's gamma path, sample ordinary
+    /// textures through plain Rgba8Unorm views so texel() skips the
+    /// linear_to_srgb pow() round trip. Default off for device A/B;
+    /// smooth/filtered sampling then filters encoded bytes.
+    pub gamma_plain_textures: bool,
 }
 
 impl Default for PassToggles {
@@ -220,6 +225,7 @@ impl Default for PassToggles {
             background_bone_per_mesh: false,
             shadow_footprint: false,
             fast_static_cell_ops: false,
+            gamma_plain_textures: false,
         }
     }
 }
@@ -252,6 +258,7 @@ impl PassToggles {
                 "background_bone_per_mesh" => t.background_bone_per_mesh = true,
                 "shadow_footprint" => t.shadow_footprint = true,
                 "fast_static_cell_ops" => t.fast_static_cell_ops = true,
+                "gamma_plain_textures" => t.gamma_plain_textures = true,
                 other => return Err(format!("unknown pass {other:?}")),
             }
         }
@@ -298,6 +305,7 @@ impl PassToggles {
             ("background_bone_per_mesh", self.background_bone_per_mesh),
             ("shadow_footprint", self.shadow_footprint),
             ("fast_static_cell_ops", self.fast_static_cell_ops),
+            ("gamma_plain_textures", self.gamma_plain_textures),
         ];
         all.iter().filter(|(_, on)| *on).map(|(name, _)| *name).collect()
     }
@@ -314,6 +322,16 @@ mod fast_static_cell_ops_toggle_tests {
         let enabled = PassToggles::parse("fast_static_cell_ops").expect("known toggle");
         assert!(enabled.fast_static_cell_ops);
         assert_eq!(enabled.active_names(), vec!["fast_static_cell_ops"]);
+    }
+
+    #[test]
+    fn gamma_plain_textures_is_opt_in_reported_and_composes() {
+        assert!(!PassToggles::default().gamma_plain_textures);
+        let enabled = PassToggles::parse("gamma_plain_textures").expect("known toggle");
+        assert!(enabled.gamma_plain_textures);
+        assert_eq!(enabled.active_names(), vec!["gamma_plain_textures"]);
+        let composed = PassToggles::parse("shadow_footprint, fast_static_cell_ops, gamma_plain_textures").expect("known toggles");
+        assert!(composed.shadow_footprint && composed.fast_static_cell_ops && composed.gamma_plain_textures);
     }
 
     #[test]
