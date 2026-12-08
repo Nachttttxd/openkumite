@@ -607,6 +607,264 @@ struct ShadowPictureKey {
     models: Vec<(u64, u64)>,
 }
 
+/// Model-key reasons are a classification, not an exclusive per-redraw total:
+/// a globals change may coincide with either model reason. Identity/order and
+/// revision are mutually exclusive: revisions are compared only when the
+/// ordered identity sequence is unchanged.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct ShadowPictureKeyChangeReasons {
+    globals: bool,
+    model_identity_order: bool,
+    model_revision: bool,
+}
+
+fn shadow_picture_key_change_reasons(old: &ShadowPictureKey, new: &ShadowPictureKey) -> ShadowPictureKeyChangeReasons {
+    let same_model_order = old.models.len() == new.models.len() && old.models.iter().zip(&new.models).all(|(a, b)| a.0 == b.0);
+    ShadowPictureKeyChangeReasons {
+        globals: old.globals != new.globals,
+        model_identity_order: !same_model_order,
+        model_revision: same_model_order && old.models.iter().zip(&new.models).any(|(a, b)| a.1 != b.1),
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct ShadowPictureDrawCounts {
+    draws: u64,
+    indices: u64,
+    max_indices: u64,
+}
+impl ShadowPictureDrawCounts {
+    fn record(&mut self, indices: u32) {
+        let indices = u64::from(indices);
+        self.draws += 1;
+        self.indices += indices;
+        self.max_indices = self.max_indices.max(indices);
+    }
+}
+
+/// CPU-only accounting for the existing shadow-picture decision and draw
+/// list. This owns no GPU object and stores no per-frame/model samples.
+#[derive(Debug, Default)]
+struct ShadowPictureProbe {
+    submitted_frames: u64,
+    eligible: u64,
+    ineligible: u64,
+    redraws: u64,
+    cache_hits: u64,
+    bypass: u64,
+    key_first_invalidated: u64,
+    key_globals_changed: u64,
+    key_model_identity_order_changed: u64,
+    key_model_revision_changed: u64,
+    shadow_models_total: u64,
+    max_shadow_models: u64,
+    eligible_over_cap_frames: u64,
+    over_cap_redraws: u64,
+    truncated_models: u64,
+    mask_draws: u64,
+    mask_indices: u64,
+    max_indices_per_draw: u64,
+    max_draws_per_redraw: u64,
+    max_indices_per_redraw: u64,
+    target_side_last: u32,
+    channel_cap_last: usize,
+    target_side_128: u64,
+    target_side_1024: u64,
+    target_side_2048: u64,
+    target_side_other: u64,
+    soft_shadows_last: bool,
+    soft_shadows_on: u64,
+    soft_shadows_off: u64,
+    /// First GPU-anchored window after enabling starts partway through a second.
+    window_partial: bool,
+    /// A busy timestamp callback deferred a boundary snapshot for this window.
+    window_deferred: bool,
+    since: Option<std::time::Instant>,
+    gpu_window_start: Option<std::time::Instant>,
+}
+impl ShadowPictureProbe {
+    fn record_frame(
+        &mut self,
+        eligible: bool,
+        bypass: bool,
+        redraw: bool,
+        old_key: Option<&ShadowPictureKey>,
+        new_key: Option<&ShadowPictureKey>,
+        target_side: u32,
+        soft_shadows: bool,
+        shadow_models: usize,
+        channel_cap: usize,
+    ) {
+        self.submitted_frames += 1;
+        self.target_side_last = target_side;
+        self.channel_cap_last = channel_cap;
+        match target_side {
+            128 => self.target_side_128 += 1,
+            1024 => self.target_side_1024 += 1,
+            2048 => self.target_side_2048 += 1,
+            _ => self.target_side_other += 1,
+        }
+        self.soft_shadows_last = soft_shadows;
+        if soft_shadows {
+            self.soft_shadows_on += 1;
+        } else {
+            self.soft_shadows_off += 1;
+        }
+        if bypass {
+            self.bypass += 1;
+        }
+
+        if !eligible {
+            self.ineligible += 1;
+            return;
+        }
+
+        self.eligible += 1;
+        self.shadow_models_total += shadow_models as u64;
+        self.max_shadow_models = self.max_shadow_models.max(shadow_models as u64);
+        let over_cap = shadow_models > channel_cap;
+        if over_cap {
+            self.eligible_over_cap_frames += 1;
+        }
+
+        // A bypass is counted separately and is neither a cache hit nor a redraw.
+        if bypass {
+            return;
+        }
+        if !redraw {
+            self.cache_hits += 1;
+            return;
+        }
+
+        self.redraws += 1;
+        if over_cap {
+            self.over_cap_redraws += 1;
+            self.truncated_models += shadow_models.saturating_sub(channel_cap) as u64;
+        }
+        match (old_key, new_key) {
+            (None, _) | (_, None) => self.key_first_invalidated += 1,
+            (Some(old), Some(new)) => {
+                let reasons = shadow_picture_key_change_reasons(old, new);
+                self.key_globals_changed += reasons.globals as u64;
+                self.key_model_identity_order_changed += reasons.model_identity_order as u64;
+                self.key_model_revision_changed += reasons.model_revision as u64;
+            }
+        }
+    }
+
+    fn record_draws(&mut self, draws: ShadowPictureDrawCounts) {
+        self.mask_draws += draws.draws;
+        self.mask_indices += draws.indices;
+        self.max_indices_per_draw = self.max_indices_per_draw.max(draws.max_indices);
+        self.max_draws_per_redraw = self.max_draws_per_redraw.max(draws.draws);
+        self.max_indices_per_redraw = self.max_indices_per_redraw.max(draws.indices);
+    }
+
+    fn summary_line(&self) -> String {
+        let redraws = self.redraws.max(1) as f64;
+        let eligible = self.eligible.max(1) as f64;
+        format!(
+            "shadow-picture-probe: 1s summary window_source={} window_partial={} window_deferred={} submitted={} eligible={} ineligible={} redraws={} cache_hits={} bypass={} key_first_invalidated={} key_globals={} key_model_identity_order={} key_model_revision={} mask_draws={} draws_per_redraw={:.2} mask_indices={} indices_per_redraw={:.1} max_indices_per_draw={} max_draws_per_redraw={} max_indices_per_redraw={} shadow_models_total={} shadow_models_per_eligible={:.2} max_shadow_models={} channel_cap={} eligible_over_cap={} over_cap_redraws={} truncated_models={} target_side_last={} target_side_128={} target_side_1024={} target_side_2048={} target_side_other={} soft_shadows_last={} soft_on={} soft_off={}",
+            if self.gpu_window_start.is_some() { "gpu-anchor" } else { "local" },
+            self.window_partial,
+            self.window_deferred,
+            self.submitted_frames,
+            self.eligible,
+            self.ineligible,
+            self.redraws,
+            self.cache_hits,
+            self.bypass,
+            self.key_first_invalidated,
+            self.key_globals_changed,
+            self.key_model_identity_order_changed,
+            self.key_model_revision_changed,
+            self.mask_draws,
+            self.mask_draws as f64 / redraws,
+            self.mask_indices,
+            self.mask_indices as f64 / redraws,
+            self.max_indices_per_draw,
+            self.max_draws_per_redraw,
+            self.max_indices_per_redraw,
+            self.shadow_models_total,
+            self.shadow_models_total as f64 / eligible,
+            self.max_shadow_models,
+            self.channel_cap_last,
+            self.eligible_over_cap_frames,
+            self.over_cap_redraws,
+            self.truncated_models,
+            self.target_side_last,
+            self.target_side_128,
+            self.target_side_1024,
+            self.target_side_2048,
+            self.target_side_other,
+            self.soft_shadows_last,
+            self.soft_shadows_on,
+            self.soft_shadows_off,
+        )
+    }
+
+    /// When timestamps are active, flush only after the async GPU aggregator
+    /// advances its own window anchor. `gpu_window_busy` defers the check; it
+    /// never blocks the render thread. Without GPU timestamps, use a local
+    /// one-second window. This is called before adding the current submitted
+    /// frame, so a newly observed boundary closes the preceding bucket first.
+    /// The first GPU bucket is marked partial because the toggle may be enabled
+    /// midway through an already-running timestamp window.
+    fn check_flush(&mut self, now: std::time::Instant, gpu_window_start: Option<std::time::Instant>, gpu_window_busy: bool) -> Option<String> {
+        if gpu_window_busy {
+            self.window_deferred = true;
+            return None;
+        }
+
+        let boundary = if let Some(start) = gpu_window_start {
+            self.since = None;
+            match self.gpu_window_start {
+                None => {
+                    self.gpu_window_start = Some(start);
+                    self.window_partial = true;
+                    return None;
+                }
+                Some(previous) if previous != start => {
+                    self.gpu_window_start = Some(start);
+                    true
+                }
+                Some(_) => {
+                    // The lock became available without a window transition:
+                    // there was no missed boundary to report.
+                    self.window_deferred = false;
+                    false
+                }
+            }
+        } else {
+            self.gpu_window_start = None;
+            let Some(previous) = self.since else {
+                self.since = Some(now);
+                return None;
+            };
+            if now.duration_since(previous).as_secs() < 1 {
+                return None;
+            }
+            self.since = Some(now);
+            true
+        };
+
+        if !boundary {
+            return None;
+        }
+        if self.submitted_frames == 0 {
+            self.window_partial = false;
+            self.window_deferred = false;
+            return None;
+        }
+
+        let line = self.summary_line();
+        let next_gpu_window = self.gpu_window_start;
+        let next_since = if next_gpu_window.is_some() { None } else { Some(now) };
+        *self = Self { gpu_window_start: next_gpu_window, since: next_since, ..Default::default() };
+        Some(line)
+    }
+}
+
 impl SkinnedModel {
     /// Draw the model before the overlay's under part, or with the characters (`early`).
     pub fn set_early(&self, on: bool) {
@@ -1582,6 +1840,8 @@ pub struct Renderer {
     shadow_map_pipelines: Vec<wgpu::RenderPipeline>,
     /// Key of the contents currently submitted to `shadow_map`; `None` means the texture must be cleared/redrawn.
     shadow_picture_key: Option<ShadowPictureKey>,
+    /// Opt-in CPU-only accounting; it owns no texture, buffer, or pipeline.
+    shadow_picture_probe: ShadowPictureProbe,
     /// This frame's blob shadows ([`Renderer::set_blob_shadows`]).
     blobs: Vec<StaticVertex>,
     /// Scratch for [`Renderer::sort_mesh`] (round 26, [`sort_order::SortScratch`]: reused
@@ -2460,6 +2720,7 @@ impl Renderer {
             shadow_map_group,
             shadow_map_pipelines,
             shadow_picture_key: None,
+            shadow_picture_probe: ShadowPictureProbe::default(),
             blobs: Vec::new(),
             sort_scratch: Default::default(),
             sort_indices: Vec::new(),
@@ -2531,6 +2792,9 @@ impl Renderer {
 
     /// Passes to skip for a device bisect run ([`diag::PassToggles`]): default skips nothing.
     pub fn set_toggles(&mut self, toggles: diag::PassToggles) {
+        if self.toggles.shadow_picture_probe != toggles.shadow_picture_probe {
+            self.shadow_picture_probe = ShadowPictureProbe::default();
+        }
         self.toggles = toggles;
     }
 
@@ -2586,6 +2850,7 @@ impl Renderer {
     /// ([`diag::FrameProfiler`]).
     pub fn set_profiler(&mut self, every: u32) {
         self.profiler = Some(diag::FrameProfiler::new(every));
+        self.shadow_picture_probe = ShadowPictureProbe::default();
     }
 
     /// A phase mark for a device bisect run (no-op unless the profiler is on).
@@ -4206,8 +4471,15 @@ impl Renderer {
         // instead of two Vec<&SkinnedModel> partitions per frame. Groups/buffers rebind
         // per model — distinct resources, nothing exact to dedupe beyond pipeline sets
         // and the single-model buffer repeat DrawState already handles.)
-        let draw_skinned = |pass: &mut wgpu::RenderPass<'static>, is_early: &[bool], want_early: bool, stats: &mut RenderStats, calls: &mut crate::diag::CallBreakdown| {
+        let draw_skinned = |pass: &mut wgpu::RenderPass<'static>, is_early: &[bool], want_early: bool, same_layout: bool, stats: &mut RenderStats, calls: &mut crate::diag::CallBreakdown| {
             let mut state = crate::draw_state::DrawState::default();
+            let set_skinned_pipeline = |state: &mut crate::draw_state::DrawState, pass: &mut wgpu::RenderPass<'static>, p: &wgpu::RenderPipeline| {
+                if same_layout {
+                    state.pipeline_same_layout(pass, p);
+                } else {
+                    state.pipeline(pass, p);
+                }
+            };
             for (i, m) in models.iter().enumerate() {
                 if is_early.get(i).copied().unwrap_or(false) != want_early {
                     continue;
@@ -4216,7 +4488,7 @@ impl Renderer {
                 // empty opaque range — skip its setters and draw; triangles still count, the
                 // blended layers below draw them)
                 if m.blend_from > 0 {
-                    state.pipeline(pass, &pipes.skinned_pipeline);
+                    set_skinned_pipeline(&mut state, pass, &pipes.skinned_pipeline);
                     state.group(pass, 1, m.texture.group(smooth));
                     state.group(pass, 2, &m.bones_group);
                     state.vertex0(pass, &m.vbuf, 0..m.vbuf.size());
@@ -4234,7 +4506,7 @@ impl Renderer {
                         continue;
                     }
                     let Some((from, to)) = blend_range(m.blend_from, m.layers, m.count, k) else { continue };
-                    state.pipeline(pass, pipe);
+                    set_skinned_pipeline(&mut state, pass, pipe);
                     state.group(pass, 1, m.texture.group(smooth));
                     state.group(pass, 2, &m.bones_group);
                     state.vertex0(pass, &m.vbuf, 0..m.vbuf.size());
@@ -4589,7 +4861,7 @@ impl Renderer {
                 diag::mark(&mut self.profiler, "characters");
                 if !tog.fighters && is_early.iter().any(|&e| e) {
                     pass.set_bind_group(0, &self.globals_group, &[]);
-                    draw_skinned(&mut pass, is_early, true, &mut stats, &mut calls);
+                    draw_skinned(&mut pass, is_early, true, tog.skinned_pipeline_same_layout, &mut stats, &mut calls);
                 }
             }
         }
@@ -4603,7 +4875,7 @@ impl Renderer {
             if !tog.fighters && is_early.iter().any(|&e| e) {
                 let mut pass = begin(&mut enc, ("early models", wgpu::LoadOp::Load, wgpu::LoadOp::Load, wgpu::StoreOp::Store), Some(gpu_timing::Pass::EarlyModels));
                 pass.set_bind_group(0, &self.globals_group, &[]);
-                draw_skinned(&mut pass, is_early, true, &mut stats, &mut calls);
+                draw_skinned(&mut pass, is_early, true, tog.skinned_pipeline_same_layout, &mut stats, &mut calls);
             }
         }
         // the 2D drawn behind the fighters, then the fighters over it
@@ -4698,7 +4970,7 @@ impl Renderer {
                 stats.draw_calls += 1;
             }
             if !tog.fighters {
-                draw_skinned(&mut pass, is_early, false, &mut stats, &mut calls);
+                draw_skinned(&mut pass, is_early, false, tog.skinned_pipeline_same_layout, &mut stats, &mut calls);
             }
             // Tekken Tag's: the floor darkened under the shadow picture, after the fighters: its depth, a hair nearer
             // than the floor's, would hide their feet where they meet it
@@ -5211,6 +5483,56 @@ impl Renderer {
             }
         }
         self.queue.submit([enc.finish()]);
+        // Count only after queue.submit returned, but snapshot/flush the prior
+        // timestamp window before map_submitted can advance its async Agg.
+        // This is before key commit, so the old key is still available.
+        if tog.shadow_picture_probe {
+            let (gpu_window_start, gpu_window_busy) = if self.profiler.is_some() {
+                match self.gpu_timestamps.as_ref() {
+                    Some(timestamps) => match timestamps.try_window_start() {
+                        Some(start) => (Some(start), false),
+                        None => (None, true),
+                    },
+                    None => (None, false),
+                }
+            } else {
+                (None, false)
+            };
+            if let Some(line) = self.shadow_picture_probe.check_flush(std::time::Instant::now(), gpu_window_start, gpu_window_busy) {
+                log::info!("{line}");
+            }
+
+            let eligible = map_shadow.is_some();
+            let channel_cap = self.shadow_map_pipelines.len();
+            let mut shadow_models = 0usize;
+            let mut draws = ShadowPictureDrawCounts::default();
+            if eligible {
+                // One repeatable traversal counts every shadow-bearing model and
+                // mirrors filter_map(...).zip(pipelines) for the first cap draws.
+                for model in models.iter() {
+                    if let Some((_, _, count)) = model.shadow.as_ref() {
+                        if redraw_shadow_picture && shadow_models < channel_cap {
+                            draws.record(*count);
+                        }
+                        shadow_models += 1;
+                    }
+                }
+            }
+            self.shadow_picture_probe.record_frame(
+                eligible,
+                tog.shadow_picture,
+                redraw_shadow_picture,
+                self.shadow_picture_key.as_ref(),
+                shadow_key.as_ref(),
+                self.shadow_map.width(),
+                self.settings.soft_shadows,
+                shadow_models,
+                channel_cap,
+            );
+            if redraw_shadow_picture {
+                self.shadow_picture_probe.record_draws(draws);
+            }
+        }
         if let (Some(slot), Some(timestamps)) = (timestamp_slot, self.gpu_timestamps.as_mut()) {
             if timestamp_mask != 0 {
                 timestamps.map_submitted(slot, timestamp_mask, &self.device);
@@ -5444,7 +5766,10 @@ fn fill_early_flags<'a>(stack: &'a mut [bool; EARLY_STACK_CAP], overflow: &'a mu
 
 #[cfg(test)]
 mod stage_submit_tests {
-    use super::{nanos_to_us, stage_visibility_hint, PrepVisiblePath, PrepVisibleSplit, ShadowScissorSplit, StripCullSplit, SubmitSplit};
+    use super::{
+        nanos_to_us, shadow_picture_key_change_reasons, stage_visibility_hint, PrepVisiblePath, PrepVisibleSplit, ShadowPictureDrawCounts, ShadowPictureKey, ShadowPictureProbe, ShadowScissorSplit,
+        StripCullSplit, SubmitSplit,
+    };
     use std::time::Duration;
 
     #[test]
@@ -5558,6 +5883,97 @@ mod stage_submit_tests {
         assert_eq!(actual, vec![((0, 100), 0), ((2, 102), 1), ((3, 103), 2), ((4, 104), 3)]);
         let none: [(usize, Option<usize>); 3] = [(0, None), (1, None), (2, None)];
         assert_eq!(none.iter().filter_map(|(m, sh)| sh.as_ref().map(|sh| (*m, *sh))).zip(pipelines.iter().copied()).count(), 0);
+    }
+
+    fn shadow_probe_key(globals: [u32; 6], models: Vec<(u64, u64)>) -> ShadowPictureKey {
+        ShadowPictureKey { globals, models }
+    }
+
+    #[test]
+    fn shadow_picture_probe_local_window_flushes_and_resets() {
+        let mut p = ShadowPictureProbe::default();
+        let t0 = std::time::Instant::now();
+        assert!(p.check_flush(t0, None, false).is_none(), "empty initial window opens without a line");
+
+        let key = shadow_probe_key([1; 6], vec![(10, 20)]);
+        p.record_frame(true, false, true, None, Some(&key), 128, false, 5, 4);
+        let mut draws = ShadowPictureDrawCounts::default();
+        draws.record(17);
+        draws.record(9);
+        p.record_draws(draws);
+        assert!(p.check_flush(t0 + Duration::from_millis(999), None, false).is_none());
+        let line = p.check_flush(t0 + Duration::from_secs(1), None, false).expect("one-second summary");
+        assert!(line.starts_with("shadow-picture-probe: 1s summary window_source=local window_partial=false window_deferred=false submitted=1"), "{line}");
+        assert!(line.contains("eligible=1 ineligible=0 redraws=1 cache_hits=0 bypass=0"), "{line}");
+        assert!(line.contains("mask_draws=2 draws_per_redraw=2.00 mask_indices=26 indices_per_redraw=26.0"), "{line}");
+        assert!(line.contains("max_indices_per_draw=17 max_draws_per_redraw=2 max_indices_per_redraw=26"), "{line}");
+        assert!(line.contains("eligible_over_cap=1 over_cap_redraws=1 truncated_models=1"), "{line}");
+        assert!(line.contains("target_side_last=128 target_side_128=1"), "{line}");
+        assert!(line.contains("shadow_models_total=5 shadow_models_per_eligible=5.00"), "{line}");
+        assert!(line.contains("soft_shadows_last=false soft_on=0 soft_off=1"), "{line}");
+        assert_eq!(p.submitted_frames, 0, "flush resets the counters");
+        assert!(p.check_flush(t0 + Duration::from_secs(3), None, false).is_none(), "empty windows stay silent");
+    }
+
+    #[test]
+    fn shadow_picture_probe_waits_for_shared_gpu_window_to_advance() {
+        let mut p = ShadowPictureProbe::default();
+        let t0 = std::time::Instant::now();
+        let gpu0 = t0;
+        let gpu1 = t0 + Duration::from_secs(1);
+        let key = shadow_probe_key([1; 6], vec![]);
+        assert!(p.check_flush(t0, Some(gpu0), false).is_none(), "initial GPU anchor only opens the window");
+        p.record_frame(true, false, true, None, Some(&key), 128, false, 0, 4);
+        assert!(p.check_flush(t0 + Duration::from_secs(2), None, true).is_none(), "busy callback lock is never waited on");
+        let line = p.check_flush(t0 + Duration::from_secs(2), Some(gpu1), false).expect("GPU window advance flushes");
+        assert!(line.contains("submitted=1 eligible=1 ineligible=0 redraws=1"), "{line}");
+        assert!(line.contains("window_source=gpu-anchor window_partial=true window_deferred=true"), "{line}");
+    }
+
+    #[test]
+    fn shadow_picture_probe_reason_split_and_overlap_are_explicit() {
+        let old = shadow_probe_key([1; 6], vec![(10, 20), (11, 21)]);
+        let globals_and_revision = shadow_probe_key([2; 6], vec![(10, 22), (11, 21)]);
+        let reasons = shadow_picture_key_change_reasons(&old, &globals_and_revision);
+        assert!(reasons.globals);
+        assert!(!reasons.model_identity_order);
+        assert!(reasons.model_revision);
+
+        let reordered = shadow_probe_key([1; 6], vec![(11, 21), (10, 22)]);
+        let reasons = shadow_picture_key_change_reasons(&old, &reordered);
+        assert!(!reasons.globals);
+        assert!(reasons.model_identity_order);
+        assert!(!reasons.model_revision, "revision is classified only for an unchanged identity sequence");
+
+        let mut p = ShadowPictureProbe::default();
+        p.record_frame(true, false, true, None, Some(&old), 128, false, 0, 4);
+        p.record_frame(true, false, true, Some(&old), Some(&globals_and_revision), 128, false, 2, 4);
+        p.record_frame(true, false, true, Some(&old), Some(&reordered), 128, false, 5, 4);
+        assert_eq!(p.key_first_invalidated, 1);
+        assert_eq!(p.key_globals_changed, 1);
+        assert_eq!(p.key_model_revision_changed, 1);
+        assert_eq!(p.key_model_identity_order_changed, 1);
+        assert_eq!(p.over_cap_redraws, 1);
+        assert_eq!(p.truncated_models, 1);
+    }
+
+    #[test]
+    fn shadow_picture_probe_counts_bypass_ineligible_and_cache_hit_separately() {
+        let key = shadow_probe_key([1; 6], vec![]);
+        let mut p = ShadowPictureProbe::default();
+        p.record_frame(true, true, false, None, Some(&key), 128, false, 0, 4);
+        p.record_frame(false, true, false, None, None, 128, false, 0, 4);
+        p.record_frame(true, false, false, Some(&key), Some(&key), 2048, true, 0, 4);
+        assert_eq!(p.submitted_frames, 3);
+        assert_eq!(p.eligible, 2);
+        assert_eq!(p.ineligible, 1);
+        assert_eq!(p.bypass, 2);
+        assert_eq!(p.cache_hits, 1);
+        assert_eq!(p.redraws, 0);
+        assert_eq!(p.target_side_128, 2);
+        assert_eq!(p.target_side_2048, 1);
+        assert_eq!(p.soft_shadows_on, 1);
+        assert_eq!(p.soft_shadows_off, 2);
     }
 }
 

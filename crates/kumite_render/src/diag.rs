@@ -199,6 +199,11 @@ pub struct PassToggles {
     /// linear_to_srgb pow() round trip. Default off for device A/B;
     /// smooth/filtered sampling then filters encoded bytes.
     pub gamma_plain_textures: bool,
+    /// Opt-in (ledger 93): in `draw_skinned`, set the seven skinned
+    /// pipelines through `DrawState::pipeline_same_layout`. All seven are
+    /// created with the same `skinned_layout` object, so cached bind groups
+    /// remain valid across pipeline switches. CPU/submit only; default off.
+    pub skinned_pipeline_same_layout: bool,
     /// Floor-only spatial mega-batches (ledger 91 opt-in, ledger 92
     /// DEFAULT ON): device A/B s0 Tag 18.7->19.2 fps, calls -34%,
     /// floor draws 837->12, visuals confirmed normal. Built at stage
@@ -206,6 +211,9 @@ pub struct PassToggles {
     /// in the skip list restores legacy floor batching for the A/B;
     /// `floor_shadow_mega_batches` is explicit default.
     pub floor_shadow_mega_batches: bool,
+    /// Opt-in (ledger 93): aggregate shadow-picture cache decisions and mask
+    /// submissions. This probe does not alter the rendering path.
+    pub shadow_picture_probe: bool,
 }
 
 impl Default for PassToggles {
@@ -234,6 +242,8 @@ impl Default for PassToggles {
             shadow_footprint: false,
             fast_static_cell_ops: false,
             gamma_plain_textures: false,
+            skinned_pipeline_same_layout: false,
+            shadow_picture_probe: false,
         }
     }
 }
@@ -269,6 +279,8 @@ impl PassToggles {
                 "shadow_footprint" => t.shadow_footprint = true,
                 "fast_static_cell_ops" => t.fast_static_cell_ops = true,
                 "gamma_plain_textures" => t.gamma_plain_textures = true,
+                "skinned_pipeline_same_layout" => t.skinned_pipeline_same_layout = true,
+                "shadow_picture_probe" => t.shadow_picture_probe = true,
                 other => return Err(format!("unknown pass {other:?}")),
             }
         }
@@ -316,7 +328,9 @@ impl PassToggles {
             ("shadow_footprint", self.shadow_footprint),
             ("fast_static_cell_ops", self.fast_static_cell_ops),
             ("gamma_plain_textures", self.gamma_plain_textures),
+            ("skinned_pipeline_same_layout", self.skinned_pipeline_same_layout),
             ("no_floor_shadow_mega_batches", !self.floor_shadow_mega_batches),
+            ("shadow_picture_probe", self.shadow_picture_probe),
         ];
         all.iter().filter(|(_, on)| *on).map(|(name, _)| *name).collect()
     }
@@ -370,6 +384,43 @@ mod fast_static_cell_ops_toggle_tests {
         let enabled = PassToggles::parse("strips, fast_static_cell_ops").expect("known toggles");
         assert!(enabled.strips);
         assert!(enabled.fast_static_cell_ops);
+    }
+
+    #[test]
+    fn skinned_pipeline_same_layout_toggle_default_parse_active() {
+        let default = super::PassToggles::default();
+        assert!(!default.skinned_pipeline_same_layout);
+        assert!(!default.active_names().contains(&"skinned_pipeline_same_layout"));
+        let parsed = super::PassToggles::parse("skinned_pipeline_same_layout").unwrap();
+        assert!(parsed.skinned_pipeline_same_layout);
+        assert!(parsed.active_names().contains(&"skinned_pipeline_same_layout"));
+    }
+
+    #[test]
+    fn skinned_pipeline_same_layout_toggle_composes() {
+        let parsed = super::PassToggles::parse("gamma_plain_textures,skinned_pipeline_same_layout no_floor_shadow_mega_batches").unwrap();
+        assert!(parsed.gamma_plain_textures);
+        assert!(parsed.skinned_pipeline_same_layout);
+        assert!(!parsed.floor_shadow_mega_batches);
+        let names = parsed.active_names();
+        assert!(names.contains(&"gamma_plain_textures"));
+        assert!(names.contains(&"skinned_pipeline_same_layout"));
+        assert!(names.contains(&"no_floor_shadow_mega_batches"));
+    }
+
+    #[test]
+    fn shadow_picture_probe_is_opt_in_and_reported() {
+        let default = PassToggles::default();
+        assert!(!default.shadow_picture_probe);
+        assert!(default.active_names().is_empty());
+
+        let enabled = PassToggles::parse("shadow_picture_probe").expect("known toggle");
+        assert!(enabled.shadow_picture_probe);
+        assert_eq!(enabled.active_names(), vec!["shadow_picture_probe"]);
+
+        let composed = PassToggles::parse("strips, shadow_picture_probe").expect("known toggles");
+        assert!(composed.strips && composed.shadow_picture_probe);
+        assert_eq!(composed.active_names(), vec!["strips", "shadow_picture_probe"]);
     }
 }
 

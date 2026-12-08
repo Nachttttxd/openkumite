@@ -191,6 +191,17 @@ impl GpuTimestamps {
         &self.slots[slot].queries
     }
 
+    /// Snapshot the live aggregation window without waiting for the async
+    /// readback callback. `None` means the callback currently holds the lock.
+    /// A caller can retry on a later submitted frame instead of stalling it.
+    pub(super) fn try_window_start(&self) -> Option<Instant> {
+        match self.agg.try_lock() {
+            Ok(agg) => Some(agg.window_start),
+            Err(std::sync::TryLockError::Poisoned(error)) => Some(error.into_inner().window_start),
+            Err(std::sync::TryLockError::WouldBlock) => None,
+        }
+    }
+
     pub(super) fn cancel(&self, slot: usize) {
         self.slots[slot].busy.store(false, Ordering::Release);
     }

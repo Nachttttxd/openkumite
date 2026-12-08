@@ -19,7 +19,7 @@
 //! already in the ledger. `kumite_batch_ab.txt` always forces a run regardless.
 
 /// Bump when a round changes batching and the A/B must re-verify every stage once.
-pub const LEDGER_VERSION: u32 = 92; // ledger91 + floor_shadow_mega_batches default-on (device A/B win, visuals normal)
+pub const LEDGER_VERSION: u32 = 93; // ledger92 + opt-in skinned_pipeline_same_layout + shadow_picture_probe
 
 /// What the gate decided for one stage load.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

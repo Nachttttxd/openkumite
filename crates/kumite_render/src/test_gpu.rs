@@ -911,10 +911,26 @@ mod gpu_tests {
         assert_eq!(renderer.shadow_picture_key.as_ref(), Some(&cached));
         assert_eq!(first.draw_calls, repeated.draw_calls + 1, "the repeated frame omits exactly the picture's shadow draw");
 
+        renderer.set_toggles(crate::diag::PassToggles::parse("shadow_picture_probe").expect("known probe toggle"));
+        let probe_cached = renderer.render_with(&cam, &[], &[], &[], None, &models, None, &[], None).expect("probe-on cached frame");
+        assert_eq!(probe_cached.draw_calls, repeated.draw_calls, "probe-on cache hit preserves the draw-call sequence");
+        assert_eq!(renderer.shadow_picture_probe.cache_hits, 1);
+
+        renderer.set_toggles(Default::default());
+        assert_eq!(renderer.shadow_picture_probe.submitted_frames, 0, "disabling the probe discards its old window");
+        renderer.set_toggles(crate::diag::PassToggles::parse("shadow_picture_probe").expect("known probe toggle"));
+        let probe_reenabled = renderer.render_with(&cam, &[], &[], &[], None, &models, None, &[], None).expect("probe re-enabled cached frame");
+        assert_eq!(probe_reenabled.draw_calls, repeated.draw_calls, "re-enabling the probe still leaves the cache-hit draw sequence unchanged");
+        assert_eq!(renderer.shadow_picture_probe.cache_hits, 1, "re-enabling starts a fresh counter window");
+
         renderer.set_shadow(&mut model, &verts, &indices);
         let models = [&model];
         let geometry = renderer.render_with(&cam, &[], &[], &[], None, &models, None, &[], None).expect("shadow geometry replacement redraws");
         assert_eq!(geometry.draw_calls, first.draw_calls);
+        assert_eq!(renderer.shadow_picture_probe.redraws, 1);
+        assert_eq!(renderer.shadow_picture_probe.key_model_revision_changed, 1);
+        assert_eq!(renderer.shadow_picture_probe.mask_draws, 1);
+        assert_eq!(renderer.shadow_picture_probe.mask_indices, indices.len() as u64);
         renderer.set_fill(&model, Some((glam::Vec3::X, glam::Vec3::ONE)));
         let fill = renderer.render_with(&cam, &[], &[], &[], None, &models, None, &[], None).expect("fill-bone write redraws");
         assert_eq!(fill.draw_calls, first.draw_calls);
