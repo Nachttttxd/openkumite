@@ -1305,15 +1305,16 @@ const SHADOW_MAP: u32 = 1024;
 const SHADOW_MAP_SOFT: u32 = 2048;
 const SHADOW_HALF: f32 = 2.9;
 
-/// Tekken Tag's shadow picture side: quarter on an integrated GPU (ledger 85, Manus round 77), where
-/// picture fill dominates (it is fixed-size regardless of render scale); full on a discrete GPU. Soft
-/// shadows keep their 2048. The picture is sampled by world-space UV, so fewer texels soften the
-/// shadow without changing its coverage.
+/// Tekken Tag's shadow picture side: eighth on an integrated GPU (ledger 85, Manus round 77: quarter;
+/// ledger 88: eighth — the picture pass draws only the fighters' silhouettes, at most four, into this
+/// fixed-size target, and it still cost 1.4-9.0 ms on the Mali-G57, so its fill is worth quartering
+/// again); full on a discrete GPU. Soft shadows keep their 2048. The picture is sampled by
+/// world-space UV, so fewer texels soften the shadow without changing its coverage.
 fn shadow_side(device_type: wgpu::DeviceType, soft: bool) -> u32 {
     if soft {
         SHADOW_MAP_SOFT
     } else if device_type == wgpu::DeviceType::IntegratedGpu {
-        SHADOW_MAP / 4
+        SHADOW_MAP / 8
     } else {
         SHADOW_MAP
     }
@@ -2274,6 +2275,9 @@ impl Renderer {
                 surface.configure(&self.device, &self.config);
             }
         }
+        if (s.scale - self.settings.scale).abs() > 1e-6 {
+            log::info!("render-scale: scale={} window={}x{}", s.scale, self.config.width, self.config.height);
+        }
         self.settings = s;
     }
 
@@ -2355,6 +2359,7 @@ impl Renderer {
         let max = self.max_texture();
         let size = [((self.config.width as f32 * scale).round() as u32).clamp(1, max), ((self.config.height as f32 * scale).round() as u32).clamp(1, max)];
         if self.scene.as_ref().is_none_or(|t| t.size != size) {
+            log::info!("render-scale: scale={scale} scene={}x{} window={}x{} msaa={samples}", size[0], size[1], self.config.width, self.config.height);
             let overlay = [self.overlay_format()];
             let views: &[wgpu::TextureFormat] = if overlay[0] != self.frame_format { &overlay } else { &[] };
             let colour = self.device.create_texture(&wgpu::TextureDescriptor {
@@ -5143,7 +5148,7 @@ mod tests {
 
     #[test]
     fn shadow_picture_resolution_matches_gpu_cost_tiers() {
-        assert_eq!(shadow_side(wgpu::DeviceType::IntegratedGpu, false), 256);
+        assert_eq!(shadow_side(wgpu::DeviceType::IntegratedGpu, false), 128);
         assert_eq!(shadow_side(wgpu::DeviceType::DiscreteGpu, false), 1024);
         assert_eq!(shadow_side(wgpu::DeviceType::IntegratedGpu, true), 2048);
     }

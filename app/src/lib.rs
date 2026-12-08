@@ -11409,7 +11409,7 @@ Graphics (also OPTION > GRAPHICS):
   --borderless                 a window covering the screen
   --windowed                   a window
   --resolution WxH             the window's size or the full-screen mode (only what the screen can show)
-  --render-scale S             the 3D scene's resolution over the window's: 0.25..2 (or 150%)
+  --render-scale S             the 3D scene's resolution over the window's: 0.125..2 (or 150%)
   --vsync on|off
   --textures sharp|smooth|filtered
                                the original's nearest texels, linear, or mipmapped (trilinear, anisotropic)

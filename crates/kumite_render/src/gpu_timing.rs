@@ -4,9 +4,12 @@
 //! small ring of query/readback resources; slots remain busy until their async map
 //! callback has consumed and unmapped the buffer.
 
-use std::sync::{
-    atomic::{AtomicBool, Ordering},
-    Arc,
+use std::{
+    sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc, Mutex,
+    },
+    time::{Duration, Instant},
 };
 
 const SLOT_COUNT: usize = 3;
@@ -96,12 +99,53 @@ struct Slot {
     busy: Arc<AtomicBool>,
 }
 
+/// Ledger 88: per-frame INFO lines flooded the device log (84k lines, 15,884 ring-full skips in one
+/// session) and the logging itself may cost fps in profiled sessions. Samples aggregate here and one
+/// summary line is emitted per second: per-pass median/mean/max/n plus the ring-full skip count.
+/// Samples are kept for the window only (~60 frames x 15 passes), profiler-gated by the caller.
+struct Agg {
+    window_start: Instant,
+    samples_ms: [Vec<f64>; PASS_COUNT],
+    frames: u32,
+}
+
+impl Agg {
+    fn new() -> Self {
+        Self { window_start: Instant::now(), samples_ms: std::array::from_fn(|_| Vec::new()), frames: 0 }
+    }
+
+    /// Add one frame's samples; returns the summary line when the 1-second window closes.
+    fn add(&mut self, samples: &[(Pass, f64)], skipped_total: u64) -> Option<String> {
+        self.frames += 1;
+        for &(pass, ms) in samples {
+            self.samples_ms[pass as usize].push(ms);
+        }
+        if self.window_start.elapsed() < Duration::from_secs(1) {
+            return None;
+        }
+        let mut line = format!("gpu-timestamp: 1s summary frames={} skipped_total={}", self.frames, skipped_total);
+        for pass in Pass::ALL {
+            let v = &mut self.samples_ms[pass as usize];
+            if !v.is_empty() {
+                v.sort_by(f64::total_cmp);
+                let n = v.len();
+                let median = if n % 2 == 1 { v[n / 2] } else { (v[n / 2 - 1] + v[n / 2]) / 2.0 };
+                let mean = v.iter().sum::<f64>() / n as f64;
+                line.push_str(&format!(" {}={:.2}/{:.2}/{:.2}ms n={}", pass.label(), median, mean, v[n - 1], n));
+            }
+        }
+        *self = Self::new();
+        Some(line)
+    }
+}
+
 pub(super) struct GpuTimestamps {
     slots: [Slot; SLOT_COUNT],
     next_slot: usize,
     next_frame_id: u64,
-    dropped_full: u64,
+    dropped_full: Arc<AtomicU64>,
     period_ns: f64,
+    agg: Arc<Mutex<Agg>>,
 }
 
 impl GpuTimestamps {
@@ -125,7 +169,7 @@ impl GpuTimestamps {
                 busy: Arc::new(AtomicBool::new(false)),
             }
         });
-        Self { slots, next_slot: 0, next_frame_id: 0, dropped_full: 0, period_ns }
+        Self { slots, next_slot: 0, next_frame_id: 0, dropped_full: Arc::new(AtomicU64::new(0)), period_ns, agg: Arc::new(Mutex::new(Agg::new())) }
     }
 
     /// Reserve a slot without waiting. `None` means the ring is full; callers
@@ -138,8 +182,8 @@ impl GpuTimestamps {
                 return Some(index);
             }
         }
-        self.dropped_full = self.dropped_full.saturating_add(1);
-        log::warn!("gpu-timestamp: ring full; skipped frame (total skipped {})", self.dropped_full);
+        // Counted only: the 1s summary reports the total (per-skip warnings flooded the log).
+        self.dropped_full.fetch_add(1, Ordering::Relaxed);
         None
     }
 
@@ -176,11 +220,15 @@ impl GpuTimestamps {
         let callback_buffer = buffer.clone();
         let busy = Arc::clone(&resources.busy);
         let period_ns = self.period_ns;
+        let agg = Arc::clone(&self.agg);
+        let dropped_full = Arc::clone(&self.dropped_full);
         buffer.slice(..).map_async(wgpu::MapMode::Read, move |result| {
             match result {
                 Ok(()) => {
                     match callback_buffer.slice(..).get_mapped_range() {
                         Ok(mapped) => {
+                            let mut samples = [(Pass::Main, 0.0f64); PASS_COUNT];
+                            let mut n = 0usize;
                             for pass in Pass::ALL {
                                 if mask & pass.mask() == 0 {
                                     continue;
@@ -191,7 +239,13 @@ impl GpuTimestamps {
                                 let start = u64::from_ne_bytes(mapped[start_offset..start_offset + 8].try_into().unwrap_or([0; 8]));
                                 let end = u64::from_ne_bytes(mapped[end_offset..end_offset + 8].try_into().unwrap_or([0; 8]));
                                 let elapsed_ms = end.saturating_sub(start) as f64 * period_ns / 1_000_000.0;
-                                log::info!("gpu-timestamp: frame={} pass={} ms={:.4}", frame_id, pass.label(), elapsed_ms);
+                                samples[n] = (pass, elapsed_ms);
+                                n += 1;
+                            }
+                            let _ = frame_id;
+                            let summary = agg.lock().unwrap_or_else(|e| e.into_inner()).add(&samples[..n], dropped_full.load(Ordering::Relaxed));
+                            if let Some(line) = summary {
+                                log::info!("{line}");
                             }
                         }
                         Err(error) => log::warn!("gpu-timestamp: frame={frame_id} mapped-range failed: {error}"),
@@ -229,6 +283,19 @@ mod tests {
         }
         assert_eq!(seen, (1u32 << QUERY_COUNT) - 1);
         assert_eq!(masks, (1 << PASS_COUNT) - 1);
+    }
+
+    #[test]
+    fn aggregation_emits_one_summary_per_window() {
+        let mut agg = Agg::new();
+        assert!(agg.add(&[(Pass::Main, 10.0), (Pass::Characters, 20.0)], 3).is_none());
+        agg.window_start -= Duration::from_secs(2);
+        let line = agg.add(&[(Pass::Main, 14.0)], 5).expect("window closed");
+        assert!(line.contains("frames=2"), "{line}");
+        assert!(line.contains("skipped_total=5"), "{line}");
+        assert!(line.contains("main-stage=12.00/12.00/14.00ms n=2"), "{line}");
+        assert!(line.contains("characters=20.00/20.00/20.00ms n=1"), "{line}");
+        assert_eq!(agg.frames, 0);
     }
 
     #[test]
