@@ -906,6 +906,84 @@ impl ShadowPictureCull {
     }
 }
 
+/// (Ledger 89, DeepSeek floor-shadow scissor job, Muse fixes: bounds are local, so the
+/// geometry extent along `l` is taken from `floor`-transformed corners — the packet form
+/// treated bounds as world and a translated floor would shrink the rect; the union/cells
+/// at the call site cover only actual floor-shadow candidates, not every static.)
+/// The screen-space footprint, in pixels of `target`, containing every fragment
+/// `fs_floor_shadow` can darken, given the frame's floor-shadow geometry within local
+/// `bounds`. The keep region is the prism `{ o + s*a + t*b + u*l : |s|,|t| <= r, u free }`
+/// (`shadow_picture_at` tests only `s`/`t`; `(a,b,l)` orthonormal, `l = a x b`). With `u`
+/// bounded to the geometry's extent along `l` that slab is a box; its eight corners bound
+/// every darkening fragment and their screen AABB contains any interior projection (all
+/// `w > 0`). Outside the picture the shader returns 1.0 and the pipeline blend is
+/// `times` (Zero, Src) — verified in `floor_shadow_pipeline` — so clipped fragments are
+/// the blend identity. `None` (full target) for a degenerate light/projection/target or
+/// any cell geometry (the wrap's drawn positions are not bounded by `bounds`).
+fn shadow_screen_footprint(cull: &ShadowPictureCull, view_proj: Mat4, target: [u32; 2], bounds: [Vec3; 2]) -> Option<[u32; 4]> {
+    let [w, h] = target;
+    if w == 0 || h == 0 || !(view_proj.is_finite() && cull.floor.is_finite() && cull.o.is_finite()) {
+        return None;
+    }
+    if !(cull.scale.is_finite() && cull.scale > 0.0 && bounds[0].is_finite() && bounds[1].is_finite()) {
+        return None;
+    }
+    let l = cull.a.cross(cull.b);
+    if !(l.is_finite() && l.length_squared() > 0.5) {
+        return None;
+    }
+    // Soft-shadow taps reach 0.015 m in world; the 5% guard widens in the safe direction.
+    let r = (1.0 / cull.scale + 0.015) * 1.05;
+    let (mut lmin, mut lmax) = (f32::INFINITY, f32::NEG_INFINITY);
+    for i in 0..8u32 {
+        let c = Vec3::new(if i & 1 != 0 { bounds[1].x } else { bounds[0].x }, if i & 2 != 0 { bounds[1].y } else { bounds[0].y }, if i & 4 != 0 { bounds[1].z } else { bounds[0].z });
+        let t = cull.floor.transform_point3(c).dot(l);
+        lmin = lmin.min(t);
+        lmax = lmax.max(t);
+    }
+    if !(lmin.is_finite() && lmax.is_finite()) {
+        return None;
+    }
+    let o_l = cull.o.dot(l);
+    let (t0, t1) = (lmin - o_l, lmax - o_l);
+    let mut lo = [f32::INFINITY; 2];
+    let mut hi = [f32::NEG_INFINITY; 2];
+    for &sv in &[-r, r] {
+        for &tv in &[-r, r] {
+            for &u in &[t0, t1] {
+                let p = cull.o + cull.a * sv + cull.b * tv + l * u;
+                let c = view_proj * p.extend(1.0);
+                if !(c.w.is_finite() && c.w > 0.0) {
+                    return None;
+                }
+                let (nx, ny) = (c.x / c.w, c.y / c.w);
+                if !(nx.is_finite() && ny.is_finite()) {
+                    return None;
+                }
+                lo[0] = lo[0].min((nx * 0.5 + 0.5) * w as f32);
+                lo[1] = lo[1].min((0.5 - ny * 0.5) * h as f32);
+                hi[0] = hi[0].max((nx * 0.5 + 0.5) * w as f32);
+                hi[1] = hi[1].max((0.5 - ny * 0.5) * h as f32);
+            }
+        }
+    }
+    let x0 = (lo[0].floor() - 1.0).max(0.0);
+    let y0 = (lo[1].floor() - 1.0).max(0.0);
+    let x1 = (hi[0].ceil() + 1.0).min(w as f32);
+    let y1 = (hi[1].ceil() + 1.0).min(h as f32);
+    if !(x1 > x0 && y1 > y0) {
+        return None;
+    }
+    Some([x0 as u32, y0 as u32, (x1 - x0) as u32, (y1 - y0) as u32])
+}
+
+fn shadow_scissor_rect(cull: &ShadowPictureCull, view_proj: Mat4, target: [u32; 2], bounds: [Vec3; 2], cells: bool) -> Option<[u32; 4]> {
+    if cells {
+        return None;
+    }
+    shadow_screen_footprint(cull, view_proj, target, bounds)
+}
+
 #[cfg(test)]
 fn off_shadow_picture([lo, hi]: [Vec3; 2], floor: Mat4, shadow: [f32; 4], shadow_map: [f32; 4]) -> bool {
     let l = Vec3::new(shadow[0], 1.0, shadow[1]).normalize();
@@ -1140,6 +1218,33 @@ fn next_strip_batch_index<T>(batches: &[T], cursor: &mut usize, strip_index: usi
         }
     }
     None
+}
+
+// `stage_blends` keeps the six legacy entries first (three static, then three sky).
+// The opt-in static-strip variants are appended in blend order 1, 2, 3, 4.
+const FAST_STATIC_STRIP_PIPELINE_BASE: usize = 6;
+
+#[inline]
+fn fast_static_strip_pipeline_index(blend: u8) -> Option<usize> {
+    match blend {
+        1..=4 => Some(FAST_STATIC_STRIP_PIPELINE_BASE + usize::from(blend) - 1),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod fast_static_strip_pipeline_tests {
+    use super::fast_static_strip_pipeline_index;
+
+    #[test]
+    fn fast_pipeline_slots_cover_only_static_strip_blends() {
+        assert_eq!(fast_static_strip_pipeline_index(1), Some(6));
+        assert_eq!(fast_static_strip_pipeline_index(2), Some(7));
+        assert_eq!(fast_static_strip_pipeline_index(3), Some(8));
+        assert_eq!(fast_static_strip_pipeline_index(4), Some(9));
+        assert_eq!(fast_static_strip_pipeline_index(0), None);
+        assert_eq!(fast_static_strip_pipeline_index(5), None);
+    }
 }
 
 /// (Round 54.) A non-cell mesh that is `visible` after the normal prep-visible
@@ -1421,6 +1526,8 @@ pub struct Renderer {
     last_would_cull: (u32, u32),
     submit_split: SubmitSplit,
     prep_visible_split: PrepVisibleSplit,
+    strip_cull_split: StripCullSplit,
+    shadow_scissor_split: ShadowScissorSplit,
     /// How many of this frame's main-pass batches (blend 0 or 4) the cell cull dropped:
     /// (culled, total). Logged with the profiler report (round 27).
     last_would_cull_batches: (u32, u32),
@@ -1661,6 +1768,98 @@ impl PrepVisibleSplit {
             )
         });
         *self = PrepVisibleSplit { since: Some(now), ..Default::default() };
+        line
+    }
+}
+/// Ledger 89: the strip-cell-cull probe logged one INFO line per frame (17,838 lines in
+/// the ledger88 device session) and the logging itself may cost fps. Counts aggregate
+/// here and one summary line is emitted per second, same pattern as SubmitSplit.
+#[derive(Default, Debug)]
+struct StripCullSplit {
+    frames: u64,
+    culled: u64,
+    total: u64,
+    cull_us: u64,
+    since: Option<std::time::Instant>,
+}
+impl StripCullSplit {
+    fn record(&mut self, culled: usize, total: usize, cull_us: u128) {
+        if total == 0 {
+            return;
+        }
+        self.frames += 1;
+        self.culled += culled as u64;
+        self.total += total as u64;
+        self.cull_us += cull_us.min(u64::MAX as u128) as u64;
+    }
+    fn check_flush(&mut self, now: std::time::Instant) -> Option<String> {
+        let Some(prev) = self.since else {
+            if self.frames > 0 {
+                self.since = Some(now);
+            }
+            return None;
+        };
+        let elapsed = now.duration_since(prev);
+        if elapsed.as_secs() < 1 {
+            return None;
+        }
+        let frames = self.frames.max(1) as f64;
+        let line = (self.frames > 0 && self.culled > 0).then(|| {
+            format!(
+                "strip-cell-cull: 1s summary frames={} culled={:.1} of {:.1} static strips/frame, strip_cull_us={:.1}/frame",
+                self.frames,
+                self.culled as f64 / frames,
+                self.total as f64 / frames,
+                self.cull_us as f64 / frames
+            )
+        });
+        *self = StripCullSplit { since: Some(now), ..Default::default() };
+        line
+    }
+}
+/// Ledger 89: whether the opt-in `shadow_footprint` scissor actually engages on real
+/// stages (huge candidate bounds / cell candidates / behind-camera corners all yield
+/// None = full target) and how much of the target it keeps when it does. One summary
+/// line per second, only while the toggle is on; zero cost otherwise.
+#[derive(Default, Debug)]
+struct ShadowScissorSplit {
+    frames: u64,
+    engaged: u64,
+    cells_blocked: u64,
+    coverage_pct: f64,
+    since: Option<std::time::Instant>,
+}
+impl ShadowScissorSplit {
+    fn record(&mut self, engaged: bool, cells: bool, coverage_pct: f64) {
+        self.frames += 1;
+        if engaged {
+            self.engaged += 1;
+            self.coverage_pct += coverage_pct;
+        } else if cells {
+            self.cells_blocked += 1;
+        }
+    }
+    fn check_flush(&mut self, now: std::time::Instant) -> Option<String> {
+        let Some(prev) = self.since else {
+            if self.frames > 0 {
+                self.since = Some(now);
+            }
+            return None;
+        };
+        if now.duration_since(prev).as_secs() < 1 {
+            return None;
+        }
+        let line = (self.frames > 0).then(|| {
+            format!(
+                "shadow-footprint: 1s summary frames={} engaged={} cells_blocked={} other_none={} avg_coverage={:.1}% of target",
+                self.frames,
+                self.engaged,
+                self.cells_blocked,
+                self.frames - self.engaged - self.cells_blocked,
+                if self.engaged > 0 { self.coverage_pct / self.engaged as f64 } else { 0.0 }
+            )
+        });
+        *self = ShadowScissorSplit { since: Some(now), ..Default::default() };
         line
     }
 }
@@ -2083,7 +2282,7 @@ impl Renderer {
             let shade = wgpu::BlendComponent { src_factor: wgpu::BlendFactor::Dst, dst_factor: wgpu::BlendFactor::SrcAlpha, operation: wgpu::BlendOperation::Add };
             // the strips lie on the faces they light or shade (Hwoarang's floor: its stone added over the same quads), so
             // they pass where the depth is equal
-            let stage_blends = ["vs_static", "vs_sky"]
+            let mut stage_blends: Vec<wgpu::RenderPipeline> = ["vs_static", "vs_sky"]
                 .into_iter()
                 .flat_map(|vs| {
                     [("fs_stage_add", add), ("fs_stage_shade", shade), ("fs_stage_blend", wgpu::BlendState::ALPHA_BLENDING.color)]
@@ -2094,6 +2293,24 @@ impl Renderer {
                         })
                 })
                 .collect();
+            // Keep the legacy six entries at 0..6. The four appended pipelines are
+            // opt-in static-strip-only variants: blends 1, 2, 3, then the grass fringe.
+            stage_blends.extend([
+                make("stage strips fast static add", &static_layout, "vs_static_fast", "fs_stage_add", &static_vb, false, LessEqual, tri, Some(wgpu::BlendState { color: add, alpha: keep })),
+                make("stage strips fast static shade", &static_layout, "vs_static_fast", "fs_stage_shade", &static_vb, false, LessEqual, tri, Some(wgpu::BlendState { color: shade, alpha: keep })),
+                make(
+                    "stage strips fast static blend",
+                    &static_layout,
+                    "vs_static_fast",
+                    "fs_stage_blend",
+                    &static_vb,
+                    false,
+                    LessEqual,
+                    tri,
+                    Some(wgpu::BlendState { color: wgpu::BlendState::ALPHA_BLENDING.color, alpha: keep }),
+                ),
+                make("static fringe fast", &static_layout, "vs_static_fast", "fs_static_fringe", &static_vb, false, Less, tri, Some(wgpu::BlendState { color: blend.color, alpha: keep_alpha })),
+            ]);
             let shadow_pipeline = make("shadows", &skinned_layout, "vs_shadow", "fs_shadow", &skin_vb, false, Less, tri, None);
             // the frame times a fragment's factor (the floor's shadow, the blobs)
             let times = wgpu::BlendComponent { src_factor: wgpu::BlendFactor::Zero, dst_factor: wgpu::BlendFactor::Src, operation: wgpu::BlendOperation::Add };
@@ -2200,6 +2417,8 @@ impl Renderer {
             last_would_cull: (0, 0),
             submit_split: SubmitSplit::default(),
             prep_visible_split: PrepVisibleSplit::default(),
+            strip_cull_split: StripCullSplit::default(),
+            shadow_scissor_split: ShadowScissorSplit::default(),
             last_would_cull_batches: (0, 0),
             last_floor_shadow_batches: (0, 0),
             scene: None,
@@ -3492,6 +3711,8 @@ impl Renderer {
         let mut calls = crate::diag::CallBreakdown::default();
         // (round 33: floor-shadow batch total for the kept-of-total profile line)
         let mut fs_batches_total = 0u32;
+        // (ledger 89: shadow_footprint engagement probe, stored/flushed at frame end)
+        let mut shadow_scissor_probe: Option<(bool, bool, f64)> = None;
         // (a device bisect run: the passes to skip, read once; the profiler, inert unless enabled)
         let tog = self.toggles;
         diag::mark(&mut self.profiler, "prep");
@@ -4203,7 +4424,13 @@ impl Renderer {
                                     }
                                 }
                                 if all_visible {
-                                    let pipeline = if batch.blend == 4 { Some(&pipes.static_fringe_pipeline) } else { pipes.stage_blends.get(usize::from(batch.blend) - 1) };
+                                    let pipeline = if tog.fast_static_cell_ops {
+                                        fast_static_strip_pipeline_index(batch.blend).and_then(|index| pipes.stage_blends.get(index))
+                                    } else if batch.blend == 4 {
+                                        Some(&pipes.static_fringe_pipeline)
+                                    } else {
+                                        pipes.stage_blends.get(usize::from(batch.blend) - 1)
+                                    };
                                     if let (Some(m), Some(pipeline)) = (batch.members.first().and_then(|&first| statics.get(first)), pipeline) {
                                         strip_cull_probe.0 += would_cull;
                                         strip_cull_probe.1 += batch.members.len();
@@ -4257,6 +4484,7 @@ impl Renderer {
                         }
                         let pipeline = match (base, m.blend) {
                             (usize::MAX, _) => Some(opaque),
+                            (0, blend) if tog.fast_static_cell_ops => fast_static_strip_pipeline_index(blend).and_then(|index| pipes.stage_blends.get(index)),
                             // the grass's other texels (a sky mesh's were cut with the drum)
                             (0, 4) => Some(&pipes.static_fringe_pipeline),
                             (_, 4) => None,
@@ -4302,8 +4530,11 @@ impl Renderer {
             } else {
                 (0, 0, std::time::Duration::ZERO)
             };
-            if strip_probe.0 > 0 {
-                log::info!("strip-cell-cull: {} of {} static strips cell-culled, strip_cull_us={}", strip_probe.0, strip_probe.1, strip_probe.2.as_micros());
+            // (ledger 89: aggregate, one line per second — the per-frame line flooded
+            // the ledger88 log with 17,838 lines)
+            self.strip_cull_split.record(strip_probe.0, strip_probe.1, strip_probe.2.as_micros());
+            if let Some(line) = self.strip_cull_split.check_flush(std::time::Instant::now()) {
+                log::info!("{line}");
             }
             #[cfg(not(test))]
             {
@@ -4447,6 +4678,45 @@ impl Renderer {
                 let shadow_picture = shadow_cull.picture_view_proj();
                 let prepared_frame_cull = prepared_effect_cull.unwrap_or_else(|| frame_cull.prepare());
                 let shadow_screen_cull = OffScreenTransform::new(Mat4::IDENTITY, view_proj);
+                // (ledger 89, DeepSeek scissor, opt-in `shadow_footprint`): clip this pass to
+                // the shadow picture's on-screen footprint; clipped fragments are the blend
+                // identity (shader 1.0 outside, `times` blend). None = full target: degenerate
+                // light/projection, or any candidate with floor cells (wrap unbounded here).
+                // Union/cells cover only actual candidates (blend 0/4 batches + loose statics),
+                // a superset of what is drawn, so a keep test cannot shrink the rect.
+                let shadow_target = scene.as_ref().map_or([self.config.width, self.config.height], |sc| sc.3);
+                let shadow_scissor = if tog.shadow_footprint {
+                    let mut union: Option<[Vec3; 2]> = None;
+                    let mut cells = false;
+                    let mut add = |b: [Vec3; 2], c: bool| {
+                        cells |= c;
+                        union = Some(match union {
+                            Some(u) => [u[0].min(b[0]), u[1].max(b[1])],
+                            None => b,
+                        });
+                    };
+                    if let Some(bs) = batched {
+                        for b in &bs.batches {
+                            if b.blend == 0 || b.blend == 4 {
+                                add(b.bounds, b.has_cells());
+                            }
+                        }
+                    }
+                    for m in statics.iter() {
+                        if batched.is_none() || !m.batched {
+                            add(m.bounds, m.cells);
+                        }
+                    }
+                    let rect = union.and_then(|u| shadow_scissor_rect(&shadow_cull, view_proj, shadow_target, u, cells));
+                    let coverage = rect.map_or(0.0, |[_, _, w, h]| 100.0 * f64::from(w) * f64::from(h) / (f64::from(shadow_target[0].max(1)) * f64::from(shadow_target[1].max(1))));
+                    shadow_scissor_probe = Some((rect.is_some(), cells, coverage));
+                    rect
+                } else {
+                    None
+                };
+                if let Some([sx, sy, sw, sh]) = shadow_scissor {
+                    pass.set_scissor_rect(sx, sy, sw, sh);
+                }
                 let floor_shadow_keep = |b: &batched_statics::GpuBatch| -> bool {
                     if tog.no_shadow_cull {
                         return true;
@@ -4536,6 +4806,10 @@ impl Renderer {
                         stats.draw_calls += 1;
                         calls.floor_shadow_meshes += 1;
                     }
+                }
+                if shadow_scissor.is_some() {
+                    // Only this pass is scissored: restore for particles/HUD that follow.
+                    pass.set_scissor_rect(0, 0, shadow_target[0], shadow_target[1]);
                 }
             }
             // (round 56, ChatGPT setters + DeepSeek particles, adopted once in real form:
@@ -4873,6 +5147,12 @@ impl Renderer {
         // per-pass call breakdown alongside it, so a frame's call count is explained)
         self.last_calls = calls;
         self.last_floor_shadow_batches = (calls.floor_shadow_batches, fs_batches_total);
+        if let Some((engaged, cells, coverage)) = shadow_scissor_probe {
+            self.shadow_scissor_split.record(engaged, cells, coverage);
+            if let Some(line) = self.shadow_scissor_split.check_flush(std::time::Instant::now()) {
+                log::info!("{line}");
+            }
+        }
         if let Some(report) = diag::end_frame(&mut self.profiler) {
             log::info!("frame profile:\n{report}");
             log::info!("{}", self.last_calls.summary(stats.draw_calls));
@@ -5059,7 +5339,7 @@ fn fill_early_flags<'a>(stack: &'a mut [bool; EARLY_STACK_CAP], overflow: &'a mu
 
 #[cfg(test)]
 mod stage_submit_tests {
-    use super::{nanos_to_us, stage_visibility_hint, PrepVisiblePath, PrepVisibleSplit, SubmitSplit};
+    use super::{nanos_to_us, stage_visibility_hint, PrepVisiblePath, PrepVisibleSplit, ShadowScissorSplit, StripCullSplit, SubmitSplit};
     use std::time::Duration;
 
     #[test]
@@ -5114,6 +5394,40 @@ mod stage_submit_tests {
     }
 
     #[test]
+    fn strip_cull_split_flush_emits_and_resets() {
+        let mut s = StripCullSplit::default();
+        let t0 = std::time::Instant::now();
+        s.record(0, 0, 999);
+        assert_eq!(s.frames, 0, "empty frames are not counted");
+        s.record(80, 100, 40);
+        s.record(60, 100, 20);
+        assert!(s.check_flush(t0).is_none(), "first flush only opens the window");
+        assert!(s.check_flush(t0 + Duration::from_millis(500)).is_none());
+        let line = s.check_flush(t0 + Duration::from_millis(1000)).expect("flush");
+        assert!(line.starts_with("strip-cell-cull: 1s summary frames=2"), "{line}");
+        assert!(line.contains("culled=70.0 of 100.0"), "{line}");
+        assert!(line.contains("strip_cull_us=30.0/frame"), "{line}");
+        assert_eq!(s.frames, 0);
+    }
+
+    #[test]
+    fn shadow_scissor_split_flush_emits_and_resets() {
+        let mut s = ShadowScissorSplit::default();
+        let t0 = std::time::Instant::now();
+        s.record(true, false, 25.0);
+        s.record(true, false, 35.0);
+        s.record(false, true, 0.0);
+        s.record(false, false, 0.0);
+        assert!(s.check_flush(t0).is_none(), "first flush only opens the window");
+        assert!(s.check_flush(t0 + Duration::from_millis(500)).is_none());
+        let line = s.check_flush(t0 + Duration::from_millis(1000)).expect("flush");
+        assert!(line.starts_with("shadow-footprint: 1s summary frames=4 engaged=2"), "{line}");
+        assert!(line.contains("cells_blocked=1 other_none=1"), "{line}");
+        assert!(line.contains("avg_coverage=30.0%"), "{line}");
+        assert_eq!(s.frames, 0);
+    }
+
+    #[test]
     fn blend_range_matches_original_range_array_expression() {
         // (round 55, DeepSeek)
         let configs: &[(u32, [u32; 2], u32)] = &[(0, [5, 10], 20), (0, [0, 0], 5), (3, [5, 5], 10), (10, [3, 7], 15), (100, [0, 0], 100), (0, [20, 20], 20)];
@@ -5145,6 +5459,50 @@ mod stage_submit_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Ledger 89 DeepSeek scissor tests (+ Muse floor-translation case).
+    fn scissor_cull(floor: Mat4) -> ShadowPictureCull {
+        ShadowPictureCull::new(floor, [0.2, 0.1, 0.0, 1.0], [0.0, 0.0, 0.5, 1.0])
+    }
+    fn scissor_camera() -> Mat4 {
+        glam::camera::rh::proj::directx::perspective(1.0, 16.0 / 9.0, 0.1, 100.0) * glam::camera::rh::view::look_at_mat4(Vec3::new(0.0, 2.0, 6.0), Vec3::ZERO, Vec3::Y)
+    }
+    fn scissor_bounds() -> [Vec3; 2] {
+        [Vec3::new(-2.0, -0.01, -2.0), Vec3::new(2.0, 0.01, 2.0)]
+    }
+    #[test]
+    fn shadow_scissor_rect_within_target_and_contains_centre() {
+        let c = scissor_cull(Mat4::IDENTITY);
+        let vp = scissor_camera();
+        let [x, y, w, h] = shadow_scissor_rect(&c, vp, [640, 360], scissor_bounds(), false).expect("footprint");
+        assert!(w > 0 && h > 0 && x + w <= 640 && y + h <= 360);
+        let clip = vp * c.o.extend(1.0);
+        let px = (clip.x / clip.w * 0.5 + 0.5) * 640.0;
+        let py = (0.5 - clip.y / clip.w * 0.5) * 360.0;
+        assert!(px >= x as f32 && px <= (x + w) as f32 && py >= y as f32 && py <= (y + h) as f32);
+    }
+    #[test]
+    fn shadow_scissor_translated_floor_still_contains_centre() {
+        // Bounds are local; a translated floor must widen/shift the l extent, not shrink it.
+        let c = scissor_cull(Mat4::from_translation(Vec3::new(25.0, 0.0, 0.0)));
+        let vp = scissor_camera();
+        let rect = shadow_scissor_rect(&c, vp, [640, 360], scissor_bounds(), false);
+        if let Some([x, y, w, h]) = rect {
+            let clip = vp * c.o.extend(1.0);
+            let px = (clip.x / clip.w * 0.5 + 0.5) * 640.0;
+            let py = (0.5 - clip.y / clip.w * 0.5) * 360.0;
+            assert!(px >= x as f32 && px <= (x + w) as f32 && py >= y as f32 && py <= (y + h) as f32);
+        }
+    }
+    #[test]
+    fn shadow_scissor_restrictions_return_none() {
+        let c = scissor_cull(Mat4::IDENTITY);
+        assert!(shadow_scissor_rect(&c, scissor_camera(), [640, 360], scissor_bounds(), true).is_none());
+        assert!(shadow_scissor_rect(&c, Mat4::ZERO, [640, 360], scissor_bounds(), false).is_none());
+        assert!(shadow_scissor_rect(&c, scissor_camera(), [0, 360], scissor_bounds(), false).is_none());
+        let zero_scale = ShadowPictureCull::new(Mat4::IDENTITY, [0.2, 0.1, 0.0, 1.0], [0.0, 0.0, 0.0, 1.0]);
+        assert!(shadow_scissor_rect(&zero_scale, scissor_camera(), [640, 360], scissor_bounds(), false).is_none());
+    }
 
     #[test]
     fn shadow_picture_resolution_matches_gpu_cost_tiers() {

@@ -220,7 +220,7 @@ fn shadow_height(v: f32) -> f32 {
 @vertex
 fn vs_floor_shadow(@location(0) pos: vec3<f32>, @location(1) uv: vec2<f32>, @location(2) color: vec4<f32>,
                    @location(3) cell: vec4<f32>, @location(4) normal: vec4<f32>) -> VsOut {
-    var o = static_vertex(pos, uv, color, cell, normal, g.floor);
+    var o = static_vertex(pos, uv, color, cell, normal, g.floor, false);
     o.clip.z = o.clip.z - 0.00002 * o.clip.w;
     // (not Eddy's grass, its levels past the ground: 0x3415D4 lays its cells without 0x341218's shadow flags,
     // +0x148, read by 0x340E28's shadow pass; the ground under it takes the shadows)
@@ -324,14 +324,22 @@ fn fs_blob(i: VsOut) -> @location(0) vec4<f32> {
 @vertex
 fn vs_static(@location(0) pos: vec3<f32>, @location(1) uv: vec2<f32>, @location(2) color: vec4<f32>,
              @location(3) cell: vec4<f32>, @location(4) normal: vec4<f32>) -> VsOut {
-    return static_vertex(pos, uv, color, cell, normal, g.floor);
+    return static_vertex(pos, uv, color, cell, normal, g.floor, false);
+}
+
+// A/B variant used only by static stage strips. The vertex layout and all outputs
+// are identical; non-cell vertices avoid evaluating cell_shift and distance.
+@vertex
+fn vs_static_fast(@location(0) pos: vec3<f32>, @location(1) uv: vec2<f32>, @location(2) color: vec4<f32>,
+                  @location(3) cell: vec4<f32>, @location(4) normal: vec4<f32>) -> VsOut {
+    return static_vertex(pos, uv, color, cell, normal, g.floor, true);
 }
 
 // The effects' quads: at their world places, not moved with the floor's whole map periods (#426)
 @vertex
 fn vs_particle(@location(0) pos: vec3<f32>, @location(1) uv: vec2<f32>, @location(2) color: vec4<f32>,
                @location(3) cell: vec4<f32>, @location(4) normal: vec4<f32>) -> VsOut {
-    return static_vertex(pos, uv, color, cell, normal, mat4x4<f32>(vec4(1.0, 0.0, 0.0, 0.0), vec4(0.0, 1.0, 0.0, 0.0), vec4(0.0, 0.0, 1.0, 0.0), vec4(0.0, 0.0, 0.0, 1.0)));
+    return static_vertex(pos, uv, color, cell, normal, mat4x4<f32>(vec4(1.0, 0.0, 0.0, 0.0), vec4(0.0, 1.0, 0.0, 0.0), vec4(0.0, 0.0, 1.0, 0.0), vec4(0.0, 0.0, 0.0, 1.0)), false);
 }
 
 // Tekken Tag's arena: the texture coordinates its VU1 microcode makes (n.w, the batch's flags): 1 (0x16E) and 2
@@ -425,12 +433,22 @@ fn cut_near(depth: f32, cell: vec4<f32>) -> bool {
 
 // A stage mesh's vertex, moved with the floor; a floor cell's vertex of another level than its cell's, or of a cell
 // beyond the reach, goes off the picture (its triangle with it).
-fn static_vertex(pos: vec3<f32>, uv: vec2<f32>, color: vec4<f32>, cell: vec4<f32>, normal: vec4<f32>, place: mat4x4<f32>) -> VsOut {
+fn static_vertex(pos: vec3<f32>, uv: vec2<f32>, color: vec4<f32>, cell: vec4<f32>, normal: vec4<f32>, place: mat4x4<f32>, fast_cell_ops: bool) -> VsOut {
     var o: VsOut;
     let on = g.floor_cell.z > 0.5 && cell.w > 0.5;
-    let shift = select(vec2(0.0), cell_shift(cell), on);
+    var shift = vec2(0.0);
+    if (fast_cell_ops) {
+        if (on) { shift = cell_shift(cell); }
+    } else {
+        shift = select(vec2(0.0), cell_shift(cell), on);
+    }
     var p = (place * vec4(pos.x + shift.x, pos.y, pos.z + shift.y, 1.0)).xyz;
-    let d = distance(cell.xy + shift, g.floor_centre.xy);
+    var d = 0.0;
+    if (fast_cell_ops) {
+        if (on) { d = distance(cell.xy + shift, g.floor_centre.xy); }
+    } else {
+        d = distance(cell.xy + shift, g.floor_centre.xy);
+    }
     if (on) { p += grass_move(p, pos.y, d); }
     o.clip = g.view_proj * vec4(p, 1.0);
     let away = d > g.floor_cell.w;
@@ -447,7 +465,14 @@ fn static_vertex(pos: vec3<f32>, uv: vec2<f32>, color: vec4<f32>, cell: vec4<f32
     o.fog = fog_of(normal, o.clip.w);
     // (a grass cell's vertices (its levels past the ground) reach the GS as colour 128 and alpha 128 x the lattice's
     // scale: GS dumps, the scale's constants written)
-    o.color = select(color, vec4(1.0, 1.0, 1.0, grass_scale(d)), on && g.grass_info.w > 0.5 && cell.z > 0.5);
+    if (fast_cell_ops) {
+        o.color = color;
+        if (on && g.grass_info.w > 0.5 && cell.z > 0.5) {
+            o.color = vec4(1.0, 1.0, 1.0, grass_scale(d));
+        }
+    } else {
+        o.color = select(color, vec4(1.0, 1.0, 1.0, grass_scale(d)), on && g.grass_info.w > 0.5 && cell.z > 0.5);
+    }
     o.world = p;
     o.normal = vec3(0.0);
     // Tekken 3's floor: the colour of its grid's vertex here (the nearest edge's beyond the grid)

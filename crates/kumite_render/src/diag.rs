@@ -187,6 +187,13 @@ pub struct PassToggles {
     /// in the skip list reverts them to direct writes for the A/B.
     /// Principals keep `bone_per_mesh` (direct default).
     pub background_bone_per_mesh: bool,
+    /// Opt-in (ledger 89): clip the floor-shadow pass to the shadow picture's
+    /// on-screen footprint (`shadow_scissor_rect`). Blend identity verified;
+    /// opt-in for the device A/B before any default flip.
+    pub shadow_footprint: bool,
+    /// Opt-in static-strip vertex path: skips floor-cell shift/distance work
+    /// for non-cell vertices. Legacy path remains the default for A/B.
+    pub fast_static_cell_ops: bool,
 }
 
 impl Default for PassToggles {
@@ -211,6 +218,8 @@ impl Default for PassToggles {
             ordered: false,
             bone_per_mesh: true,
             background_bone_per_mesh: false,
+            shadow_footprint: false,
+            fast_static_cell_ops: false,
         }
     }
 }
@@ -241,6 +250,8 @@ impl PassToggles {
                 "bone_per_mesh" => t.bone_per_mesh = true,
                 "no_bone_per_mesh" => t.bone_per_mesh = false,
                 "background_bone_per_mesh" => t.background_bone_per_mesh = true,
+                "shadow_footprint" => t.shadow_footprint = true,
+                "fast_static_cell_ops" => t.fast_static_cell_ops = true,
                 other => return Err(format!("unknown pass {other:?}")),
             }
         }
@@ -285,8 +296,31 @@ impl PassToggles {
             ("ordered", self.ordered),
             ("no_bone_per_mesh", !self.bone_per_mesh),
             ("background_bone_per_mesh", self.background_bone_per_mesh),
+            ("shadow_footprint", self.shadow_footprint),
+            ("fast_static_cell_ops", self.fast_static_cell_ops),
         ];
         all.iter().filter(|(_, on)| *on).map(|(name, _)| *name).collect()
+    }
+}
+
+#[cfg(test)]
+mod fast_static_cell_ops_toggle_tests {
+    use super::PassToggles;
+
+    #[test]
+    fn fast_static_cell_ops_is_opt_in_and_reported() {
+        assert!(!PassToggles::default().fast_static_cell_ops);
+
+        let enabled = PassToggles::parse("fast_static_cell_ops").expect("known toggle");
+        assert!(enabled.fast_static_cell_ops);
+        assert_eq!(enabled.active_names(), vec!["fast_static_cell_ops"]);
+    }
+
+    #[test]
+    fn fast_static_cell_ops_composes_with_existing_skip_words() {
+        let enabled = PassToggles::parse("strips, fast_static_cell_ops").expect("known toggles");
+        assert!(enabled.strips);
+        assert!(enabled.fast_static_cell_ops);
     }
 }
 
