@@ -2521,11 +2521,34 @@ impl App {
                             // slow hazard sweep shows up in logcat; wasm has no Instant)
                             #[cfg(not(target_arch = "wasm32"))]
                             let t0 = std::time::Instant::now();
-                            match kumite_render::watchdog::scope("build-batches", || r.build_batches(&inputs, limits, cfg.hazards, r.toggles().ordered, &input_statics, scene.statics.len())) {
-                                Ok(bs) => {
+                            let toggles = r.toggles();
+                            match kumite_render::watchdog::scope("build-batches", || r.build_batches(&inputs, limits, cfg.hazards, toggles.ordered, &input_statics, scene.statics.len())) {
+                                Ok(mut bs) => {
                                     for (k, &si) in input_statics.iter().enumerate() {
                                         if bs.batched[k] {
                                             scene.statics[si].set_batched(true);
+                                        }
+                                    }
+                                    if toggles.floor_shadow_mega_batches && !toggles.ordered {
+                                        let floor_inputs: Vec<_> = st
+                                            .meshes
+                                            .iter()
+                                            .zip(&convs)
+                                            .zip(&scene.statics)
+                                            .map(|((m, v), s)| kumite_render::batched_statics::FloorShadowInput {
+                                                texture_key: m.texture,
+                                                blend: m.blend,
+                                                bounds: s.bounds(),
+                                                vertices: v,
+                                                indices: Some(&m.indices),
+                                            })
+                                            .collect();
+                                        match kumite_render::batched_statics::FloorShadowMegaBatches::build(r.device(), &floor_inputs, limits) {
+                                            Ok(mega) => {
+                                                log::info!("floor-shadow mega: {} batches, {} loose, {} vertex bytes", mega.batches.len(), mega.loose.len(), mega.vertex_bytes,);
+                                                bs.floor_shadow_mega = Some(mega);
+                                            }
+                                            Err(e) => log::warn!("stage {stage}: floor-shadow mega build failed ({e:?}); using legacy floor-shadow path"),
                                         }
                                     }
                                     // (round 30: the C0 order — batch members in plan order,

@@ -4740,14 +4740,29 @@ impl Renderer {
                         });
                     };
                     if let Some(bs) = batched {
-                        for b in &bs.batches {
-                            if b.blend == 0 || b.blend == 4 {
+                        if let Some(mega) = &bs.floor_shadow_mega {
+                            for b in &mega.batches {
                                 add(b.bounds, b.has_cells());
                             }
+                            for &i in &mega.loose {
+                                if let Some(m) = statics.get(i) {
+                                    add(m.bounds, m.cells);
+                                }
+                            }
+                        } else {
+                            for b in &bs.batches {
+                                if b.blend == 0 || b.blend == 4 {
+                                    add(b.bounds, b.has_cells());
+                                }
+                            }
+                            for m in statics.iter() {
+                                if !m.batched {
+                                    add(m.bounds, m.cells);
+                                }
+                            }
                         }
-                    }
-                    for m in statics.iter() {
-                        if batched.is_none() || !m.batched {
+                    } else {
+                        for m in statics.iter() {
                             add(m.bounds, m.cells);
                         }
                     }
@@ -4779,8 +4794,30 @@ impl Renderer {
                         !shadow_cull.off(b.bounds) && (tog.no_cull || !shadow_screen_cull.off_screen(b.bounds, CULL_GUARD))
                     }
                 };
+                let floor_shadow_mega_keep = |b: &batched_statics::FloorShadowMegaBatch| -> bool {
+                    if tog.no_shadow_cull {
+                        return true;
+                    }
+                    if b.has_cells() {
+                        if tog.no_shadow_cell_cull {
+                            return true;
+                        }
+                        let mut win = frame_cull.window;
+                        win.grass_pad = frame_cull.grass_lattice.map_or(0.0, |l| l + b.bounds[1].y.max(0.0));
+                        if shadow_cull.off_cell(b.bounds, b.cell_span, &win, shadow_picture) {
+                            return false;
+                        }
+                        tog.no_cull || !prepared_frame_cull.off(b.bounds, b.cell_span)
+                    } else {
+                        !shadow_cull.off(b.bounds) && (tog.no_cull || !shadow_screen_cull.off_screen(b.bounds, CULL_GUARD))
+                    }
+                };
+                let floor_shadow_mega = batched.and_then(|bs| bs.floor_shadow_mega.as_ref());
                 if self.profiler.is_some() {
-                    fs_batches_total = batched.map_or(0, |bs| u32::try_from(bs.batches.iter().filter(|b| b.blend == 0 || b.blend == 4).count()).unwrap_or(u32::MAX));
+                    fs_batches_total = floor_shadow_mega.map_or_else(
+                        || batched.map_or(0, |bs| u32::try_from(bs.batches.iter().filter(|b| b.blend == 0 || b.blend == 4).count()).unwrap_or(u32::MAX)),
+                        |mega| u32::try_from(mega.batches.len()).unwrap_or(u32::MAX),
+                    );
                 }
                 // (round 14: the batched statics replace their per-mesh floor-shadow draws
                 // too — the loop's keep test is exactly `!shadow_cull.off(...) &&
@@ -4794,54 +4831,20 @@ impl Renderer {
                 // (round 32: the ordered plan interleaves batches and loose statics in
                 // index order here too, with the same keep tests as the default loops;
                 // group 1 stays the shadow map — neither side binds a texture)
-                let ordered = batched.and_then(|bs| bs.ordered());
-                if let Some(order) = ordered {
-                    for item in order {
-                        match item {
-                            static_batch::DrawItem::Batch(bid) => {
-                                let Some(b) = batched.and_then(|bs| bs.batches.get(*bid)) else { continue };
-                                let keep = floor_shadow_keep(b);
-                                if !keep {
-                                    continue;
-                                }
-                                pass.set_vertex_buffer(0, b.vbuf.slice(..));
-                                pass.set_index_buffer(b.ibuf.slice(..), b.format);
-                                pass.draw_indexed(0..b.count, 0, 0..1);
-                                stats.draw_calls += 1;
-                                calls.floor_shadow_batches += 1;
-                            }
-                            static_batch::DrawItem::Loose(i) => {
-                                let Some(m) = statics.get(*i) else { continue };
-                                if !floor_shadow_mesh_keep(tog.no_shadow_cull, m.cells, || visible[*i], || shadow_cull.off(m.bounds)) {
-                                    continue;
-                                }
-                                pass.set_vertex_buffer(0, m.vbuf.slice(..));
-                                pass.set_index_buffer(m.ibuf.slice(..), wgpu::IndexFormat::Uint32);
-                                pass.draw_indexed(0..m.count, 0, 0..1);
-                                stats.draw_calls += 1;
-                                calls.floor_shadow_meshes += 1;
-                            }
+                if let Some(mega) = floor_shadow_mega {
+                    for b in &mega.batches {
+                        if !floor_shadow_mega_keep(b) {
+                            continue;
                         }
+                        pass.set_vertex_buffer(0, b.vbuf.slice(..));
+                        pass.set_index_buffer(b.ibuf.slice(..), b.format);
+                        pass.draw_indexed(0..b.count, 0, 0..1);
+                        stats.draw_calls += 1;
+                        calls.floor_shadow_batches += 1;
                     }
-                } else if let Some(bs) = batched {
-                    // (round 33: the shared `floor_shadow_keep` above — cell batches
-                    // are culled reach-aware against the shadow picture and the main
-                    // screen; round 27's outright keep is the `no_shadow_cell_cull`
-                    // bisect, round 30's `no_shadow_cull` still keeps every batch)
-                    let c = bs.draw_with(&mut pass, |b| b == 0 || b == 4, &floor_shadow_keep, None);
-                    stats.draw_calls += c.drawn;
-                    calls.floor_shadow_batches += c.drawn;
-                }
-                // (a mesh wholly off the picture would only be multiplied by 1: #418, 5616 meshes on stage 0;
-                // and one the camera cannot see darkens nothing on screen — its `visible` bit)
-                // (round 32: the ordered branch above already drew the loose statics;
-                // round 31: keep cell meshes, mirroring the batched side's `has_cells`
-                // keep — the predicate mismatch Claude's round-30 isolation convicted
-                // for stage 14's 158,224 px diff. A cell mesh's bounds do not say
-                // where the shader draws it.)
-                if ordered.is_none() {
-                    for (i, m) in statics.iter().enumerate() {
-                        if (batched.is_some() && m.batched) || !floor_shadow_mesh_keep(tog.no_shadow_cull, m.cells, || visible[i], || shadow_cull.off(m.bounds)) {
+                    for &i in &mega.loose {
+                        let Some(m) = statics.get(i) else { continue };
+                        if !floor_shadow_mesh_keep(tog.no_shadow_cull, m.cells, || visible[i], || shadow_cull.off(m.bounds)) {
                             continue;
                         }
                         pass.set_vertex_buffer(0, m.vbuf.slice(..));
@@ -4849,6 +4852,64 @@ impl Renderer {
                         pass.draw_indexed(0..m.count, 0, 0..1);
                         stats.draw_calls += 1;
                         calls.floor_shadow_meshes += 1;
+                    }
+                } else {
+                    let ordered = batched.and_then(|bs| bs.ordered());
+                    if let Some(order) = ordered {
+                        for item in order {
+                            match item {
+                                static_batch::DrawItem::Batch(bid) => {
+                                    let Some(b) = batched.and_then(|bs| bs.batches.get(*bid)) else { continue };
+                                    let keep = floor_shadow_keep(b);
+                                    if !keep {
+                                        continue;
+                                    }
+                                    pass.set_vertex_buffer(0, b.vbuf.slice(..));
+                                    pass.set_index_buffer(b.ibuf.slice(..), b.format);
+                                    pass.draw_indexed(0..b.count, 0, 0..1);
+                                    stats.draw_calls += 1;
+                                    calls.floor_shadow_batches += 1;
+                                }
+                                static_batch::DrawItem::Loose(i) => {
+                                    let Some(m) = statics.get(*i) else { continue };
+                                    if !floor_shadow_mesh_keep(tog.no_shadow_cull, m.cells, || visible[*i], || shadow_cull.off(m.bounds)) {
+                                        continue;
+                                    }
+                                    pass.set_vertex_buffer(0, m.vbuf.slice(..));
+                                    pass.set_index_buffer(m.ibuf.slice(..), wgpu::IndexFormat::Uint32);
+                                    pass.draw_indexed(0..m.count, 0, 0..1);
+                                    stats.draw_calls += 1;
+                                    calls.floor_shadow_meshes += 1;
+                                }
+                            }
+                        }
+                    } else if let Some(bs) = batched {
+                        // (round 33: the shared `floor_shadow_keep` above — cell batches
+                        // are culled reach-aware against the shadow picture and the main
+                        // screen; round 27's outright keep is the `no_shadow_cell_cull`
+                        // bisect, round 30's `no_shadow_cull` still keeps every batch)
+                        let c = bs.draw_with(&mut pass, |b| b == 0 || b == 4, &floor_shadow_keep, None);
+                        stats.draw_calls += c.drawn;
+                        calls.floor_shadow_batches += c.drawn;
+                    }
+                    // (a mesh wholly off the picture would only be multiplied by 1: #418, 5616 meshes on stage 0;
+                    // and one the camera cannot see darkens nothing on screen — its `visible` bit)
+                    // (round 32: the ordered branch above already drew the loose statics;
+                    // round 31: keep cell meshes, mirroring the batched side's `has_cells`
+                    // keep — the predicate mismatch Claude's round-30 isolation convicted
+                    // for stage 14's 158,224 px diff. A cell mesh's bounds do not say
+                    // where the shader draws it.)
+                    if ordered.is_none() {
+                        for (i, m) in statics.iter().enumerate() {
+                            if (batched.is_some() && m.batched) || !floor_shadow_mesh_keep(tog.no_shadow_cull, m.cells, || visible[i], || shadow_cull.off(m.bounds)) {
+                                continue;
+                            }
+                            pass.set_vertex_buffer(0, m.vbuf.slice(..));
+                            pass.set_index_buffer(m.ibuf.slice(..), wgpu::IndexFormat::Uint32);
+                            pass.draw_indexed(0..m.count, 0, 0..1);
+                            stats.draw_calls += 1;
+                            calls.floor_shadow_meshes += 1;
+                        }
                     }
                 }
                 if shadow_scissor.is_some() {

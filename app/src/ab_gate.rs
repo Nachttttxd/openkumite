@@ -19,7 +19,7 @@
 //! already in the ledger. `kumite_batch_ab.txt` always forces a run regardless.
 
 /// Bump when a round changes batching and the A/B must re-verify every stage once.
-pub const LEDGER_VERSION: u32 = 90; // ledger89 + opt-in gamma_plain_textures plain views (DeepSeek)
+pub const LEDGER_VERSION: u32 = 91; // ledger90 + opt-in floor_shadow_mega_batches (ChatGPT, manual port)
 
 /// What the gate decided for one stage load.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

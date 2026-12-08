@@ -46,6 +46,103 @@ pub struct BatchInput<'a> {
     pub indices: Option<&'a [u32]>,
 }
 
+/// One stage static supplied to the floor-only mega-batcher. Unlike `BatchInput`,
+/// this deliberately carries no GPU texture handle or pipeline flags: the floor
+/// shadow shader samples only the shadow picture at group 1.
+pub struct FloorShadowInput<'a> {
+    pub texture_key: usize,
+    pub blend: u8,
+    pub bounds: [Vec3; 2],
+    pub vertices: &'a [StaticVertex],
+    pub indices: Option<&'a [u32]>,
+}
+
+/// An index/vertex buffer for one spatial group of floor-shadow statics.
+pub struct FloorShadowMegaBatch {
+    pub vbuf: wgpu::Buffer,
+    pub ibuf: wgpu::Buffer,
+    pub format: wgpu::IndexFormat,
+    pub count: u32,
+    /// Union of the members' real bounds, not their flat tiling anchors.
+    pub bounds: [Vec3; 2],
+    /// Union of the members' floor-cell spans; Some means cell-aware culling.
+    pub cell_span: Option<CellSpan>,
+    /// Input indices in ascending source-static order.
+    pub members: Vec<usize>,
+}
+impl FloorShadowMegaBatch {
+    pub fn has_cells(&self) -> bool {
+        self.cell_span.is_some()
+    }
+}
+
+/// Floor-only batches plus the source statics which must retain per-mesh drawing.
+/// Owned by `BatchedStatics`, so the buffers share the stage lifetime.
+pub struct FloorShadowMegaBatches {
+    pub batches: Vec<FloorShadowMegaBatch>,
+    /// Source-static indices whose bounds are non-finite or whose individual mesh
+    /// exceeds the same per-batch limits as the main static planner.
+    pub loose: Vec<usize>,
+    /// Vertex bytes duplicated into the floor-only GPU buffers.
+    pub vertex_bytes: u64,
+}
+
+/// Every floor-shadow material uses one key: texture, blend and static flags are
+/// irrelevant because this pipeline binds the shadow picture at group 1 and does
+/// not bind/sample the mesh texture.
+#[inline]
+fn floor_shadow_key(_texture_key: usize, _blend: u8) -> u64 {
+    0
+}
+
+/// Shared pure planning path for the builder and coverage tests. It uses the same
+/// cell-span/tile-anchor policy and BatchLimits as the main static batcher.
+fn floor_shadow_plan(inputs: &[FloorShadowInput<'_>], limits: BatchLimits) -> Result<(Vec<Option<CellSpan>>, static_batch::Plan), BatchError> {
+    let spans: Vec<Option<CellSpan>> = inputs.iter().map(|i| CellSpan::of(i.vertices.iter().map(|v| v.cell))).collect();
+    let srcs: Vec<MeshSrc<'_>> = inputs
+        .iter()
+        .zip(&spans)
+        .map(|(i, span)| MeshSrc { key: floor_shadow_key(i.texture_key, i.blend), bounds: static_batch::tile_anchor(i.bounds, *span), vertices: bytemuck::cast_slice(i.vertices), indices: i.indices })
+        .collect();
+    let plan = static_batch::plan(&srcs, std::mem::size_of::<StaticVertex>(), limits)?;
+    Ok((spans, plan))
+}
+
+impl FloorShadowMegaBatches {
+    pub fn build(device: &wgpu::Device, inputs: &[FloorShadowInput<'_>], limits: BatchLimits) -> Result<Self, BatchError> {
+        let (spans, plan) = floor_shadow_plan(inputs, limits)?;
+        let stride = std::mem::size_of::<StaticVertex>();
+        let mut batches = Vec::with_capacity(plan.batches.len());
+        let mut loose = plan.loose;
+        let mut vertex_bytes = 0u64;
+
+        for b in &plan.batches {
+            let vertex_count = b.vertices.len().checked_div(stride).unwrap_or(0);
+            let packed = static_batch::pack_indices(&b.indices, vertex_count);
+            let format = match packed {
+                Indices::U16(_) => wgpu::IndexFormat::Uint16,
+                Indices::U32(_) => wgpu::IndexFormat::Uint32,
+            };
+            let vbuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("floor-shadow mega vertices"), contents: &b.vertices, usage: wgpu::BufferUsages::VERTEX });
+            let ibuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("floor-shadow mega indices"), contents: packed.bytes(), usage: wgpu::BufferUsages::INDEX });
+            vertex_bytes += b.vertices.len() as u64;
+
+            // `plan` tiles by the cell span, but its bounds are unions of those
+            // degenerate anchors. Culling must use the true source bounds.
+            let bounds = b.members.iter().filter_map(|&m| inputs.get(m)).map(|i| i.bounds).reduce(|a, c| [a[0].min(c[0]), a[1].max(c[1])]).unwrap_or(b.bounds);
+            let cell_span = CellSpan::union_all(b.members.iter().map(|&m| spans.get(m).copied().flatten()));
+            batches.push(FloorShadowMegaBatch { vbuf, ibuf, format, count: u32::try_from(packed.len()).unwrap_or(u32::MAX), bounds, cell_span, members: b.members.clone() });
+        }
+
+        loose.sort_unstable();
+        loose.dedup();
+        // Minimise (but cannot eliminate) cross-tile ordering changes. Each batch's
+        // own member order is already ascending, as produced by `static_batch::plan`.
+        batches.sort_by_key(|b| b.members.first().copied().unwrap_or(usize::MAX));
+        Ok(Self { batches, loose, vertex_bytes })
+    }
+}
+
 pub struct GpuBatch {
     pub key: u64,
     pub blend: u8,
@@ -98,6 +195,8 @@ pub struct BatchedStatics {
     pub stats: PlanStats,
     pub vertex_bytes: u64,
     pub hazards: Option<HazardReport>,
+    /// Optional floor-only plan. None means the exact pre-mega floor path.
+    pub floor_shadow_mega: Option<FloorShadowMegaBatches>,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -223,7 +322,7 @@ impl BatchedStatics {
                 num_statics
             );
         }
-        Ok(Self { batches, batched, loose, member_order, ordered_draw, stats, vertex_bytes, hazards })
+        Ok(Self { batches, batched, loose, member_order, ordered_draw, stats, vertex_bytes, hazards, floor_shadow_mega: None })
     }
 
     /// Some when the ordered plan was built (round 32): the render loops interleave
@@ -359,5 +458,72 @@ mod ordered_tests {
     fn no_batches_is_all_loose() {
         assert_eq!(build_draw_order(&[], 3), vec![DrawItem::Loose(0), DrawItem::Loose(1), DrawItem::Loose(2)]);
         assert!(build_draw_order(&[], 0).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod floor_shadow_mega_tests {
+    use super::{floor_shadow_key, floor_shadow_plan, FloorShadowInput};
+    use crate::{static_batch::BatchLimits, StaticVertex};
+    use glam::Vec3;
+
+    fn vertex(cell: [f32; 4]) -> StaticVertex {
+        StaticVertex { pos: [0.0; 3], uv: [0.0; 2], color: [1.0; 4], cell, normal: [0.0; 4] }
+    }
+
+    #[test]
+    fn all_blends_share_one_key_and_all_nonempty_statics_are_covered_once() {
+        let triangle = [vertex([1.0, 2.0, 0.0, 1.0]); 3];
+        let too_big = vec![vertex([1.0, 2.0, 0.0, 1.0]); 19];
+        let empty_vertices: [StaticVertex; 0] = [];
+        let vertices_without_indices = [vertex([1.0, 2.0, 0.0, 1.0]); 3];
+        let indices = [0u32, 1, 2];
+        let empty_indices: [u32; 0] = [];
+        let bounds = [Vec3::ZERO, Vec3::ONE];
+        let non_finite_bounds = [Vec3::splat(f32::NAN), Vec3::splat(f32::NAN)];
+
+        let inputs = [
+            FloorShadowInput { texture_key: 10, blend: 0, bounds, vertices: &triangle, indices: Some(&indices) },
+            FloorShadowInput { texture_key: 11, blend: 1, bounds, vertices: &triangle, indices: Some(&indices) },
+            FloorShadowInput { texture_key: 12, blend: 2, bounds, vertices: &triangle, indices: Some(&indices) },
+            FloorShadowInput { texture_key: 13, blend: 3, bounds, vertices: &triangle, indices: Some(&indices) },
+            FloorShadowInput { texture_key: 14, blend: 4, bounds, vertices: &triangle, indices: Some(&indices) },
+            FloorShadowInput { texture_key: 15, blend: 5, bounds, vertices: &triangle, indices: Some(&indices) },
+            FloorShadowInput { texture_key: 16, blend: 0, bounds, vertices: &too_big, indices: Some(&indices) },
+            FloorShadowInput { texture_key: 17, blend: 5, bounds: non_finite_bounds, vertices: &triangle, indices: Some(&indices) },
+            FloorShadowInput { texture_key: 18, blend: 0, bounds, vertices: &empty_vertices, indices: Some(&empty_indices) },
+            FloorShadowInput { texture_key: 19, blend: 0, bounds, vertices: &vertices_without_indices, indices: Some(&empty_indices) },
+        ];
+        let limits = BatchLimits { cell_size: 10.0, max_vertices: 18, max_indices: 64 };
+        let (spans, plan) = floor_shadow_plan(&inputs, limits).expect("valid synthetic meshes");
+
+        assert!(spans[..6].iter().all(Option::is_some));
+        assert_eq!(plan.batches.len(), 1);
+        assert_eq!(plan.batches[0].members, (0..6).collect::<Vec<_>>());
+        assert_eq!(plan.loose, vec![6, 7]);
+
+        let mut expected_vertices = Vec::new();
+        for _ in 0..6 {
+            expected_vertices.extend_from_slice(bytemuck::cast_slice(&triangle));
+        }
+        assert_eq!(plan.batches[0].vertices, expected_vertices);
+        assert_eq!(plan.batches[0].indices, (0..6u32).flat_map(|i| [i * 3, i * 3 + 1, i * 3 + 2]).collect::<Vec<_>>());
+
+        let mut coverage = vec![0usize; inputs.len()];
+        for batch in &plan.batches {
+            for &member in &batch.members {
+                coverage[member] += 1;
+            }
+        }
+        for &member in &plan.loose {
+            coverage[member] += 1;
+        }
+        assert_eq!(coverage, vec![1, 1, 1, 1, 1, 1, 1, 1, 0, 0]);
+
+        for texture in [0, 1, usize::MAX] {
+            for blend in 0..=5 {
+                assert_eq!(floor_shadow_key(texture, blend), 0);
+            }
+        }
     }
 }
