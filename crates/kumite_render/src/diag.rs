@@ -199,8 +199,12 @@ pub struct PassToggles {
     /// linear_to_srgb pow() round trip. Default off for device A/B;
     /// smooth/filtered sampling then filters encoded bytes.
     pub gamma_plain_textures: bool,
-    /// Opt-in floor-only spatial mega-batches. Built at stage load; legacy
-    /// floor-shadow batching/drawing remains the default and ordered path.
+    /// Floor-only spatial mega-batches (ledger 91 opt-in, ledger 92
+    /// DEFAULT ON): device A/B s0 Tag 18.7->19.2 fps, calls -34%,
+    /// floor draws 837->12, visuals confirmed normal. Built at stage
+    /// load; ordered mode keeps legacy. `no_floor_shadow_mega_batches`
+    /// in the skip list restores legacy floor batching for the A/B;
+    /// `floor_shadow_mega_batches` is explicit default.
     pub floor_shadow_mega_batches: bool,
 }
 
@@ -211,7 +215,7 @@ impl Default for PassToggles {
             strips: false,
             glow: false,
             floor_shadow: false,
-            floor_shadow_mega_batches: false,
+            floor_shadow_mega_batches: true,
             fighters: false,
             shadow_picture: false,
             no_cull: false,
@@ -245,6 +249,7 @@ impl PassToggles {
                 "glow" => t.glow = true,
                 "floor_shadow" => t.floor_shadow = true,
                 "floor_shadow_mega_batches" => t.floor_shadow_mega_batches = true,
+                "no_floor_shadow_mega_batches" => t.floor_shadow_mega_batches = false,
                 "fighters" => t.fighters = true,
                 "shadow_picture" => t.shadow_picture = true,
                 "no_cull" => t.no_cull = true,
@@ -311,7 +316,7 @@ impl PassToggles {
             ("shadow_footprint", self.shadow_footprint),
             ("fast_static_cell_ops", self.fast_static_cell_ops),
             ("gamma_plain_textures", self.gamma_plain_textures),
-            ("floor_shadow_mega_batches", self.floor_shadow_mega_batches),
+            ("no_floor_shadow_mega_batches", !self.floor_shadow_mega_batches),
         ];
         all.iter().filter(|(_, on)| *on).map(|(name, _)| *name).collect()
     }
@@ -322,12 +327,18 @@ mod fast_static_cell_ops_toggle_tests {
     use super::PassToggles;
 
     #[test]
-    fn floor_shadow_mega_batches_is_opt_in_reported_and_composes() {
-        assert!(!PassToggles::default().floor_shadow_mega_batches);
+    fn floor_shadow_mega_batches_is_default_on_with_opt_out() {
+        assert!(PassToggles::default().floor_shadow_mega_batches);
+        assert!(PassToggles::default().active_names().is_empty());
 
         let enabled = PassToggles::parse("floor_shadow_mega_batches").expect("known toggle");
         assert!(enabled.floor_shadow_mega_batches);
-        assert_eq!(enabled.active_names(), vec!["floor_shadow_mega_batches"]);
+        assert!(enabled.active_names().is_empty());
+
+        let disabled = PassToggles::parse("no_floor_shadow_mega_batches").expect("known toggle");
+        assert!(!disabled.floor_shadow_mega_batches);
+        assert_eq!(disabled.active_names(), vec!["no_floor_shadow_mega_batches"]);
+        assert!(PassToggles::parse("no_floor_shadow_mega_batches floor_shadow_mega_batches").unwrap().floor_shadow_mega_batches);
 
         let composed = PassToggles::parse("shadow_footprint, fast_static_cell_ops, floor_shadow_mega_batches").expect("known toggles");
         assert!(composed.shadow_footprint);
