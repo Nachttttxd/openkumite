@@ -442,6 +442,9 @@ struct Pipes {
     /// reuse the shade entry points, which never call lit()).
     skinned_pipeline_ttt_fast: wgpu::RenderPipeline,
     skinned_blend_pipelines_ttt_fast: [wgpu::RenderPipeline; 6],
+    /// Ledger 97 opt-in `ttt_light_fast`: vs_skinned_light_fast + ttt_fast fragment entries.
+    skinned_pipeline_light_fast: wgpu::RenderPipeline,
+    skinned_blend_pipelines_light_fast: [wgpu::RenderPipeline; 6],
     /// The fighters' shadows.
     shadow_pipeline: wgpu::RenderPipeline,
     floor_shadow_pipeline: wgpu::RenderPipeline,
@@ -2625,6 +2628,16 @@ impl Renderer {
                 make("skinned blend z fast", &skinned_layout, "vs_skinned", "fs_lit_blend_z_ttt_fast", &skin_vb, true, LessEqual, tri, Some(blend)),
                 make("skinned blend fast", &skinned_layout, "vs_skinned", "fs_lit_blend_ttt_fast", &skin_vb, false, LessEqual, tri, Some(blend)),
             ];
+            let layer_light_fast = |label, fs, z, color| make(label, &skinned_layout, "vs_skinned_light_fast", fs, &skin_vb, z, LessEqual, tri, Some(wgpu::BlendState { color, alpha: keep_alpha }));
+            let skinned_pipeline_light_fast = make("skinned light fast", &skinned_layout, "vs_skinned_light_fast", "fs_lit_ttt_fast", &skin_vb, true, Less, tri, None);
+            let skinned_blend_pipelines_light_fast = [
+                layer_light_fast("skinned shade z light fast", "fs_lit_shade_z", true, times_alpha),
+                layer_light_fast("skinned shade light fast", "fs_lit_shade", false, times_alpha),
+                layer_light_fast("skinned add z light fast", "fs_lit_add_z_ttt_fast", true, add_colour),
+                layer_light_fast("skinned add light fast", "fs_lit_add_ttt_fast", false, add_colour),
+                make("skinned blend z light fast", &skinned_layout, "vs_skinned_light_fast", "fs_lit_blend_z_ttt_fast", &skin_vb, true, LessEqual, tri, Some(blend)),
+                make("skinned blend light fast", &skinned_layout, "vs_skinned_light_fast", "fs_lit_blend_ttt_fast", &skin_vb, false, LessEqual, tri, Some(blend)),
+            ];
             let static_pipeline = make("static", &static_layout, "vs_static", "fs_static", &static_vb, true, Less, tri, None);
             // Tekken Tag's grass: its full texels with depth, then the rest blended over them (`blend` 4)
             let static_z_pipeline = make("static z", &static_layout, "vs_static", "fs_static_z", &static_vb, true, Less, tri, None);
@@ -2709,6 +2722,8 @@ impl Renderer {
                 skinned_blend_pipelines,
                 skinned_pipeline_ttt_fast,
                 skinned_blend_pipelines_ttt_fast,
+                skinned_pipeline_light_fast,
+                skinned_blend_pipelines_light_fast,
                 shadow_pipeline,
                 floor_shadow_pipeline,
                 blob_pipeline,
@@ -4565,57 +4580,76 @@ impl Renderer {
         // instead of two Vec<&SkinnedModel> partitions per frame. Groups/buffers rebind
         // per model — distinct resources, nothing exact to dedupe beyond pipeline sets
         // and the single-model buffer repeat DrawState already handles.)
-        let draw_skinned =
-            |pass: &mut wgpu::RenderPass<'static>, is_early: &[bool], want_early: bool, same_layout: bool, ttt_frag_fast: bool, stats: &mut RenderStats, calls: &mut crate::diag::CallBreakdown| {
-                let mut state = crate::draw_state::DrawState::default();
-                let set_skinned_pipeline = |state: &mut crate::draw_state::DrawState, pass: &mut wgpu::RenderPass<'static>, p: &wgpu::RenderPipeline| {
-                    if same_layout {
-                        state.pipeline_same_layout(pass, p);
-                    } else {
-                        state.pipeline(pass, p);
-                    }
-                };
-                // (ledger 94: fast pipelines only for the characters pass, never early/stage models)
-                let fast = ttt_frag_fast && !want_early;
-                let opaque_pipeline = if fast { &pipes.skinned_pipeline_ttt_fast } else { &pipes.skinned_pipeline };
-                let blend_pipelines = if fast { &pipes.skinned_blend_pipelines_ttt_fast } else { &pipes.skinned_blend_pipelines };
+        let draw_skinned = |pass: &mut wgpu::RenderPass<'static>,
+                            is_early: &[bool],
+                            want_early: bool,
+                            same_layout: bool,
+                            ttt_frag_fast: bool,
+                            ttt_light_fast: bool,
+                            stats: &mut RenderStats,
+                            calls: &mut crate::diag::CallBreakdown| {
+            let mut state = crate::draw_state::DrawState::default();
+            let set_skinned_pipeline = |state: &mut crate::draw_state::DrawState, pass: &mut wgpu::RenderPass<'static>, p: &wgpu::RenderPipeline| {
+                if same_layout {
+                    state.pipeline_same_layout(pass, p);
+                } else {
+                    state.pipeline(pass, p);
+                }
+            };
+            // (ledger 94: fast pipelines only for the characters pass, never early/stage models)
+            let light_fast = ttt_light_fast && !want_early;
+            let fast = ttt_frag_fast && !want_early;
+            let opaque_pipeline = if light_fast {
+                &pipes.skinned_pipeline_light_fast
+            } else if fast {
+                &pipes.skinned_pipeline_ttt_fast
+            } else {
+                &pipes.skinned_pipeline
+            };
+            let blend_pipelines = if light_fast {
+                &pipes.skinned_blend_pipelines_light_fast
+            } else if fast {
+                &pipes.skinned_blend_pipelines_ttt_fast
+            } else {
+                &pipes.skinned_blend_pipelines
+            };
+            for (i, m) in models.iter().enumerate() {
+                if is_early.get(i).copied().unwrap_or(false) != want_early {
+                    continue;
+                }
+                // (round 36, Manus submit-audit2: a model whose primitives are all blended has an
+                // empty opaque range — skip its setters and draw; triangles still count, the
+                // blended layers below draw them)
+                if m.blend_from > 0 {
+                    set_skinned_pipeline(&mut state, pass, opaque_pipeline);
+                    state.group(pass, 1, m.texture.group(smooth));
+                    state.group(pass, 2, &m.bones_group);
+                    state.vertex0(pass, &m.vbuf, 0..m.vbuf.size());
+                    state.index(pass, &m.ibuf, 0..m.ibuf.size(), wgpu::IndexFormat::Uint32);
+                    pass.draw_indexed(0..m.blend_from, 0, 0..1);
+                    stats.draw_calls += 1;
+                    calls.fighters += 1;
+                }
+                stats.triangles += m.count / 3;
+            }
+            // (Law's satin: the environment-mapped opaque layer, multiplied by the next one's alpha, the third added)
+            for (k, pipe) in blend_pipelines.iter().enumerate() {
                 for (i, m) in models.iter().enumerate() {
                     if is_early.get(i).copied().unwrap_or(false) != want_early {
                         continue;
                     }
-                    // (round 36, Manus submit-audit2: a model whose primitives are all blended has an
-                    // empty opaque range — skip its setters and draw; triangles still count, the
-                    // blended layers below draw them)
-                    if m.blend_from > 0 {
-                        set_skinned_pipeline(&mut state, pass, opaque_pipeline);
-                        state.group(pass, 1, m.texture.group(smooth));
-                        state.group(pass, 2, &m.bones_group);
-                        state.vertex0(pass, &m.vbuf, 0..m.vbuf.size());
-                        state.index(pass, &m.ibuf, 0..m.ibuf.size(), wgpu::IndexFormat::Uint32);
-                        pass.draw_indexed(0..m.blend_from, 0, 0..1);
-                        stats.draw_calls += 1;
-                        calls.fighters += 1;
-                    }
-                    stats.triangles += m.count / 3;
+                    let Some((from, to)) = blend_range(m.blend_from, m.layers, m.count, k) else { continue };
+                    set_skinned_pipeline(&mut state, pass, pipe);
+                    state.group(pass, 1, m.texture.group(smooth));
+                    state.group(pass, 2, &m.bones_group);
+                    state.vertex0(pass, &m.vbuf, 0..m.vbuf.size());
+                    state.index(pass, &m.ibuf, 0..m.ibuf.size(), wgpu::IndexFormat::Uint32);
+                    pass.draw_indexed(from..to, 0, 0..1);
+                    stats.draw_calls += 1;
+                    calls.fighters += 1;
                 }
-                // (Law's satin: the environment-mapped opaque layer, multiplied by the next one's alpha, the third added)
-                for (k, pipe) in blend_pipelines.iter().enumerate() {
-                    for (i, m) in models.iter().enumerate() {
-                        if is_early.get(i).copied().unwrap_or(false) != want_early {
-                            continue;
-                        }
-                        let Some((from, to)) = blend_range(m.blend_from, m.layers, m.count, k) else { continue };
-                        set_skinned_pipeline(&mut state, pass, pipe);
-                        state.group(pass, 1, m.texture.group(smooth));
-                        state.group(pass, 2, &m.bones_group);
-                        state.vertex0(pass, &m.vbuf, 0..m.vbuf.size());
-                        state.index(pass, &m.ibuf, 0..m.ibuf.size(), wgpu::IndexFormat::Uint32);
-                        pass.draw_indexed(from..to, 0, 0..1);
-                        stats.draw_calls += 1;
-                        calls.fighters += 1;
-                    }
-                }
-            };
+            }
+        };
         let mut early_stack = [false; EARLY_STACK_CAP];
         let is_early: &[bool];
         diag::mark(&mut self.profiler, "stage");
@@ -5004,7 +5038,7 @@ impl Renderer {
                 diag::mark(&mut self.profiler, "characters");
                 if !tog.fighters && is_early.iter().any(|&e| e) {
                     pass.set_bind_group(0, &self.globals_group, &[]);
-                    draw_skinned(&mut pass, is_early, true, tog.skinned_pipeline_same_layout, tog.ttt_frag_fast, &mut stats, &mut calls);
+                    draw_skinned(&mut pass, is_early, true, tog.skinned_pipeline_same_layout, tog.ttt_frag_fast, tog.ttt_light_fast, &mut stats, &mut calls);
                 }
             }
         }
@@ -5018,7 +5052,7 @@ impl Renderer {
             if !tog.fighters && is_early.iter().any(|&e| e) {
                 let mut pass = begin(&mut enc, ("early models", wgpu::LoadOp::Load, wgpu::LoadOp::Load, wgpu::StoreOp::Store), Some(gpu_timing::Pass::EarlyModels));
                 pass.set_bind_group(0, &self.globals_group, &[]);
-                draw_skinned(&mut pass, is_early, true, tog.skinned_pipeline_same_layout, tog.ttt_frag_fast, &mut stats, &mut calls);
+                draw_skinned(&mut pass, is_early, true, tog.skinned_pipeline_same_layout, tog.ttt_frag_fast, tog.ttt_light_fast, &mut stats, &mut calls);
             }
         }
         // the 2D drawn behind the fighters, then the fighters over it
@@ -5113,7 +5147,7 @@ impl Renderer {
                 stats.draw_calls += 1;
             }
             if !tog.fighters {
-                draw_skinned(&mut pass, is_early, false, tog.skinned_pipeline_same_layout, tog.ttt_frag_fast, &mut stats, &mut calls);
+                draw_skinned(&mut pass, is_early, false, tog.skinned_pipeline_same_layout, tog.ttt_frag_fast, tog.ttt_light_fast, &mut stats, &mut calls);
             }
             // Tekken Tag's: the floor darkened under the shadow picture, after the fighters: its depth, a hair nearer
             // than the floor's, would hide their feet where they meet it
@@ -6820,6 +6854,17 @@ mod tests {
         for entry in ["fs_lit_ttt_fast", "fs_lit_blend_ttt_fast", "fs_lit_blend_z_ttt_fast", "fs_lit_add_ttt_fast", "fs_lit_add_z_ttt_fast"] {
             assert!(src.contains(&format!("fn {entry}")), "{entry} exists");
         }
+    }
+
+    /// Ledger 97: vs_skinned_light_fast exists and never calls ttt_light.
+    #[test]
+    fn ttt_light_fast_shader_shape() {
+        let src = include_str!("shader.wgsl");
+        let start = src.find("fn vs_skinned_light_fast").expect("fast vertex exists");
+        let rest = &src[start..];
+        let end = rest.find("\n// The way to the eye").expect("body end");
+        assert!(!rest[..end].contains("ttt_light(o"), "no per-vertex light colour");
+        assert!(rest[..end].contains("ttt_env(o.normal)"), "env kept");
     }
 
     /// A roll turns the picture anticlockwise: what is to the right of the target goes up.

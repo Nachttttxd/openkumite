@@ -209,6 +209,10 @@ pub struct PassToggles {
     /// derivative/hit-light normalize work. Selects `*_ttt_fast` skinned
     /// pipelines for non-early character draws only; default off.
     pub ttt_frag_fast: bool,
+    /// Opt-in (ledger 97): vs_skinned_light_fast skips per-vertex ttt_light()
+    /// colour in Tekken Tag mode (colour stays 1; env/depth bias kept).
+    /// Not visually identical — vertex-light cost probe; default off.
+    pub ttt_light_fast: bool,
     /// Floor-only spatial mega-batches (ledger 91 opt-in, ledger 92
     /// DEFAULT ON): device A/B s0 Tag 18.7->19.2 fps, calls -34%,
     /// floor draws 837->12, visuals confirmed normal. Built at stage
@@ -253,6 +257,7 @@ impl Default for PassToggles {
             gamma_plain_textures: false,
             skinned_pipeline_same_layout: false,
             ttt_frag_fast: false,
+            ttt_light_fast: false,
             shadow_picture_probe: false,
             strip_draw_probe: false,
         }
@@ -292,6 +297,7 @@ impl PassToggles {
                 "gamma_plain_textures" => t.gamma_plain_textures = true,
                 "skinned_pipeline_same_layout" => t.skinned_pipeline_same_layout = true,
                 "ttt_frag_fast" => t.ttt_frag_fast = true,
+                "ttt_light_fast" => t.ttt_light_fast = true,
                 "shadow_picture_probe" => t.shadow_picture_probe = true,
                 "strip_draw_probe" => t.strip_draw_probe = true,
                 other => return Err(format!("unknown pass {other:?}")),
@@ -343,6 +349,7 @@ impl PassToggles {
             ("gamma_plain_textures", self.gamma_plain_textures),
             ("skinned_pipeline_same_layout", self.skinned_pipeline_same_layout),
             ("ttt_frag_fast", self.ttt_frag_fast),
+            ("ttt_light_fast", self.ttt_light_fast),
             ("no_floor_shadow_mega_batches", !self.floor_shadow_mega_batches),
             ("shadow_picture_probe", self.shadow_picture_probe),
             ("strip_draw_probe", self.strip_draw_probe),
@@ -442,6 +449,16 @@ mod fast_static_cell_ops_toggle_tests {
         assert!(names.contains(&"ttt_frag_fast"));
         assert!(names.contains(&"no_floor_shadow_mega_batches"));
         assert!(super::PassToggles::parse("ttt_frag_fast nope").is_err());
+    }
+
+    #[test]
+    fn ttt_light_fast_toggle_default_parse_active() {
+        let default = super::PassToggles::default();
+        assert!(!default.ttt_light_fast);
+        assert!(!default.active_names().contains(&"ttt_light_fast"));
+        let parsed = super::PassToggles::parse("ttt_light_fast,ttt_frag_fast").unwrap();
+        assert!(parsed.ttt_light_fast && parsed.ttt_frag_fast);
+        assert!(parsed.active_names().contains(&"ttt_light_fast"));
     }
 
     #[test]

@@ -116,6 +116,34 @@ fn vs_skinned(@location(0) pos: vec3<f32>, @location(1) uv: vec2<f32>,
     return o;
 }
 
+// Ledger 97 opt-in (ttt_light_fast, DeepSeek adapted): identical to vs_skinned except the
+// per-vertex ttt_light() colour is skipped (colour stays 1) in Tekken Tag mode; env-map
+// coordinates and depth bias are kept. NOT visually identical — a probe of vertex-light cost.
+@vertex
+fn vs_skinned_light_fast(@location(0) pos: vec3<f32>, @location(1) uv: vec2<f32>,
+              @location(2) joints: vec4<u32>, @location(3) weights: vec4<f32>, @location(4) normal: vec3<f32>,
+              @location(5) look: vec4<f32>) -> VsOut {
+    let skin = weights.x * bones[joints.x] + weights.y * bones[joints.y]
+             + weights.z * bones[joints.z] + weights.w * bones[joints.w];
+    let p = (skin * vec4(pos, 1.0)).xyz;
+    var o: VsOut;
+    o.clip = g.view_proj * vec4(p, 1.0);
+    o.uv = uv;
+    o.color = vec4(1.0);
+    o.world = p;
+    o.normal = (skin * vec4(normal, 0.0)).xyz;
+    if (g.key_color.w > 1.5) {
+        if (look.y > 1.5 && look.y < 2.5) {
+            o.env = vec4(ttt_env(o.normal), look.zw);
+        }
+        if (look.x > 0.0) {
+            let b = g.view_proj * vec4(p + g.forward.xyz * look.x, 1.0);
+            o.clip.z = b.z / b.w * o.clip.w;
+        }
+    }
+    return o;
+}
+
 // The way to the eye from the fighter's root (VU0 word 11: the eye less player +0x590, normalised).
 fn ttt_to_eye() -> vec3<f32> {
     return normalize(g.eye.xyz - bones[0][3].xyz);
