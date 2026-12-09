@@ -204,6 +204,11 @@ pub struct PassToggles {
     /// created with the same `skinned_layout` object, so cached bind groups
     /// remain valid across pipeline switches. CPU/submit only; default off.
     pub skinned_pipeline_same_layout: bool,
+    /// Opt-in (ledger 94): Tekken Tag fragment fast path. In Tekken Tag mode
+    /// (`g.key_color.w > 1.5`) `lit_ttt_fast()` returns before the unused
+    /// derivative/hit-light normalize work. Selects `*_ttt_fast` skinned
+    /// pipelines for non-early character draws only; default off.
+    pub ttt_frag_fast: bool,
     /// Floor-only spatial mega-batches (ledger 91 opt-in, ledger 92
     /// DEFAULT ON): device A/B s0 Tag 18.7->19.2 fps, calls -34%,
     /// floor draws 837->12, visuals confirmed normal. Built at stage
@@ -243,6 +248,7 @@ impl Default for PassToggles {
             fast_static_cell_ops: false,
             gamma_plain_textures: false,
             skinned_pipeline_same_layout: false,
+            ttt_frag_fast: false,
             shadow_picture_probe: false,
         }
     }
@@ -280,6 +286,7 @@ impl PassToggles {
                 "fast_static_cell_ops" => t.fast_static_cell_ops = true,
                 "gamma_plain_textures" => t.gamma_plain_textures = true,
                 "skinned_pipeline_same_layout" => t.skinned_pipeline_same_layout = true,
+                "ttt_frag_fast" => t.ttt_frag_fast = true,
                 "shadow_picture_probe" => t.shadow_picture_probe = true,
                 other => return Err(format!("unknown pass {other:?}")),
             }
@@ -329,6 +336,7 @@ impl PassToggles {
             ("fast_static_cell_ops", self.fast_static_cell_ops),
             ("gamma_plain_textures", self.gamma_plain_textures),
             ("skinned_pipeline_same_layout", self.skinned_pipeline_same_layout),
+            ("ttt_frag_fast", self.ttt_frag_fast),
             ("no_floor_shadow_mega_batches", !self.floor_shadow_mega_batches),
             ("shadow_picture_probe", self.shadow_picture_probe),
         ];
@@ -406,6 +414,27 @@ mod fast_static_cell_ops_toggle_tests {
         assert!(names.contains(&"gamma_plain_textures"));
         assert!(names.contains(&"skinned_pipeline_same_layout"));
         assert!(names.contains(&"no_floor_shadow_mega_batches"));
+    }
+
+    #[test]
+    fn ttt_frag_fast_toggle_default_parse_active() {
+        let default = super::PassToggles::default();
+        assert!(!default.ttt_frag_fast);
+        assert!(!default.active_names().contains(&"ttt_frag_fast"));
+        let parsed = super::PassToggles::parse("ttt_frag_fast").unwrap();
+        assert!(parsed.ttt_frag_fast);
+        assert_eq!(parsed.active_names(), vec!["ttt_frag_fast"]);
+    }
+
+    #[test]
+    fn ttt_frag_fast_toggle_composes_and_rejects_unknown() {
+        let parsed = super::PassToggles::parse("ttt_frag_fast,no_floor_shadow_mega_batches").unwrap();
+        assert!(parsed.ttt_frag_fast);
+        assert!(!parsed.floor_shadow_mega_batches);
+        let names = parsed.active_names();
+        assert!(names.contains(&"ttt_frag_fast"));
+        assert!(names.contains(&"no_floor_shadow_mega_batches"));
+        assert!(super::PassToggles::parse("ttt_frag_fast nope").is_err());
     }
 
     #[test]

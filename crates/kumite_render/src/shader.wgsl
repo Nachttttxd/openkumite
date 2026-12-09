@@ -644,6 +644,34 @@ fn fs_lit_add(i: VsOut) -> @location(0) vec4<f32> { return added(i, false); }
 @fragment
 fn fs_lit_add_z(i: VsOut) -> @location(0) vec4<f32> { return added(i, true); }
 
+// Ledger 94 opt-in (ttt_frag_fast): same entry points through lit_ttt_fast, which returns
+// before the derivative/hit-light work Tekken Tag mode never uses. Shade reuses fs_lit_shade*.
+@fragment
+fn fs_lit_ttt_fast(i: VsOut) -> @location(0) vec4<f32> {
+    let t = fighter_texel(i);
+    let a = cut(t.a);
+    return vec4(lit_ttt_fast(i, t.rgb), a);
+}
+
+fn blended_ttt_fast(i: VsOut, z: bool) -> vec4<f32> {
+    let t = alpha_test(fighter_texel(i), z);
+    return vec4(lit_ttt_fast(i, t.rgb), t.a);
+}
+
+fn added_ttt_fast(i: VsOut, z: bool) -> vec4<f32> {
+    let t = alpha_test(fighter_texel(i), z);
+    return vec4(lit_ttt_fast(i, t.rgb) * t.a, 0.0);
+}
+
+@fragment
+fn fs_lit_blend_ttt_fast(i: VsOut) -> @location(0) vec4<f32> { return blended_ttt_fast(i, false); }
+@fragment
+fn fs_lit_blend_z_ttt_fast(i: VsOut) -> @location(0) vec4<f32> { return blended_ttt_fast(i, true); }
+@fragment
+fn fs_lit_add_ttt_fast(i: VsOut) -> @location(0) vec4<f32> { return added_ttt_fast(i, false); }
+@fragment
+fn fs_lit_add_z_ttt_fast(i: VsOut) -> @location(0) vec4<f32> { return added_ttt_fast(i, true); }
+
 // A character's texel; an environment map's repeating over its part of the texture.
 // (one sample, outside any branch: browsers reject textureSample in non-uniform control flow)
 fn fighter_texel(i: VsOut) -> vec4<f32> {
@@ -667,6 +695,29 @@ fn lit(i: VsOut, t: vec3<f32>) -> vec3<f32> {
             // modulation saturating at 255
             return min(t * i.color.rgb, vec3(1.0));
         }
+        let lum = g.ambient.rgb + g.key_color.rgb * max(0.0, dot(n, g.light_dir.xyz)) + g.fill.rgb * max(0.0, n.y);
+        return min(t * (g.material.rgb * lum + hit), vec3(1.0));
+    }
+    let l = abs(dot(flat, g.light_dir.xyz));
+    let h = abs(dot(flat, to_hit));
+    return t * (0.55 + 0.6 * l + g.hit_colour.rgb * h);
+}
+
+// lit() with the Tekken Tag return first: identical results, but in Tag mode the flat-normal
+// derivatives and hit-light normalize (both unused there) are never computed. The <= 1.5
+// branches duplicate lit() exactly.
+fn lit_ttt_fast(i: VsOut, t: vec3<f32>) -> vec3<f32> {
+    if (g.key_color.w > 1.5) {
+        return min(t * i.color.rgb, vec3(1.0));
+    }
+    let flat = normalize(cross(dpdx(i.world), dpdy(i.world)));
+    let to_hit = normalize(g.hit_pos.xyz - i.world + vec3(0.0, 0.0001, 0.0));
+    if (g.key_color.w > 0.5) {
+        var n = flat;
+        if (dot(i.normal, i.normal) > 1e-8) {
+            n = normalize(i.normal);
+        }
+        let hit = g.hit_colour.rgb * max(0.0, dot(n, to_hit));
         let lum = g.ambient.rgb + g.key_color.rgb * max(0.0, dot(n, g.light_dir.xyz)) + g.fill.rgb * max(0.0, n.y);
         return min(t * (g.material.rgb * lum + hit), vec3(1.0));
     }
