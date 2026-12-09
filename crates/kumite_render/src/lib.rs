@@ -4462,8 +4462,12 @@ impl Renderer {
         };
         let line_buf = (!lines.is_empty()).then(|| self.stage(bytemuck::cast_slice(lines)));
         let blobs = std::mem::take(&mut self.blobs);
-        let blob_buf = (!blobs.is_empty()).then(|| (self.stage(bytemuck::cast_slice(&blobs)), blobs.len() as u32));
+        // (ledger 99, opt-in `no_particle_shadows`: staging nothing for the blob/
+        // particle paths makes every downstream draw — characters and the glow
+        // redraw alike — skip them, and saves the staging writes too)
+        let blob_buf = (!tog.no_particle_shadows && !blobs.is_empty()).then(|| (self.stage(bytemuck::cast_slice(&blobs)), blobs.len() as u32));
         let flat_bufs: Vec<(&wgpu::RenderPipeline, wgpu::Buffer, u32)> = particles
+            .filter(|_| !tog.no_particle_shadows)
             .map(|p| {
                 [(&pipes.particle_alpha, p.flat_alpha), (&pipes.particle_add, p.flat_add)]
                     .into_iter()
@@ -4483,6 +4487,7 @@ impl Renderer {
         };
         // the atlas's, then each sheet's
         let particle_bufs: Vec<(&Texture, Vec<(&wgpu::RenderPipeline, wgpu::Buffer, u32)>)> = particles
+            .filter(|_| !tog.no_particle_shadows)
             .map(|p| {
                 let mut out = vec![(p.texture, bufs(vec![("alpha", p.alpha), ("add", p.additive), ("soft_alpha", p.soft_alpha), ("soft_add", p.soft_add)]))];
                 out.extend(p.sheets.iter().map(|(t, a, b)| (&**t, bufs(vec![("soft_alpha", a), ("soft_add", b)]))));
@@ -5143,7 +5148,7 @@ impl Renderer {
             let mut pass = begin(&mut enc, ("characters", wgpu::LoadOp::Load, wgpu::LoadOp::Load, wgpu::StoreOp::Discard), Some(gpu_timing::Pass::Characters));
             pass.set_bind_group(0, &self.globals_group, &[]);
             // the shadows first, on the floor under the fighters (Tekken Tag's after them, below)
-            if !tog.fighters && map_shadow.is_none() && active_shadow.is_some() {
+            if !tog.no_particle_shadows && !tog.fighters && map_shadow.is_none() && active_shadow.is_some() {
                 pass.set_pipeline(&pipes.shadow_pipeline);
                 let mut state = crate::draw_state::DrawState::default();
                 for m in models {

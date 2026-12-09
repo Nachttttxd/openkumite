@@ -232,6 +232,14 @@ pub struct PassToggles {
     /// when toggled. Rendering, overlay draws, pipelines, shaders, and
     /// bind groups are unchanged; may tear. Default off.
     pub present_no_vsync: bool,
+    /// Opt-in (ledger 99, DeepSeek): skip the fallback per-model shadow
+    /// meshes, the blob shadows and all particle quads (flat, textured,
+    /// soft and sheets, including their glow redraw) in one switch, and
+    /// skip staging their transient buffers. NOT visually identical:
+    /// particle effects disappear too — this is a cost probe for those
+    /// paths, not a shipped look. Shadow-picture/floor-shadow passes are
+    /// unaffected. Default off.
+    pub no_particle_shadows: bool,
 }
 
 impl Default for PassToggles {
@@ -266,6 +274,7 @@ impl Default for PassToggles {
             shadow_picture_probe: false,
             strip_draw_probe: false,
             present_no_vsync: false,
+            no_particle_shadows: false,
         }
     }
 }
@@ -307,6 +316,7 @@ impl PassToggles {
                 "shadow_picture_probe" => t.shadow_picture_probe = true,
                 "strip_draw_probe" => t.strip_draw_probe = true,
                 "present_no_vsync" => t.present_no_vsync = true,
+                "no_particle_shadows" => t.no_particle_shadows = true,
                 other => return Err(format!("unknown pass {other:?}")),
             }
         }
@@ -361,6 +371,7 @@ impl PassToggles {
             ("shadow_picture_probe", self.shadow_picture_probe),
             ("strip_draw_probe", self.strip_draw_probe),
             ("present_no_vsync", self.present_no_vsync),
+            ("no_particle_shadows", self.no_particle_shadows),
         ];
         all.iter().filter(|(_, on)| *on).map(|(name, _)| *name).collect()
     }
@@ -510,6 +521,22 @@ mod fast_static_cell_ops_toggle_tests {
         let composed = PassToggles::parse("statics, present_no_vsync, no_floor_shadow_mega_batches").unwrap();
         assert!(composed.statics && composed.present_no_vsync && !composed.floor_shadow_mega_batches);
         assert!(PassToggles::parse("present_no_vsync nope").is_err());
+    }
+
+    #[test]
+    fn no_particle_shadows_is_opt_in_and_composes() {
+        let default = PassToggles::default();
+        assert!(!default.no_particle_shadows);
+        assert!(default.active_names().is_empty());
+        let enabled = PassToggles::parse("No_Particle_Shadows").expect("known toggle, case-insensitive");
+        assert!(enabled.no_particle_shadows);
+        assert_eq!(enabled.active_names(), vec!["no_particle_shadows"]);
+        // orthogonal: enabling it flips no other switch
+        assert!(!enabled.fighters && !enabled.floor_shadow && !enabled.shadow_picture);
+        assert!(enabled.floor_shadow_mega_batches);
+        let composed = PassToggles::parse("fighters, no_particle_shadows").unwrap();
+        assert!(composed.fighters && composed.no_particle_shadows);
+        assert!(PassToggles::parse("no_particle_shadow").is_err());
     }
 }
 
