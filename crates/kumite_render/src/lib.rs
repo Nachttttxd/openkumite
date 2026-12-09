@@ -101,7 +101,6 @@ pub struct Particles<'a> {
 
 /// Counters of the animation's queue traffic, read once a second by the app's log
 /// (only counted while profiling). Round 29, Claude reply #12.
-#[derive(Default)]
 struct WriteCounts {
     direct: AtomicU64,
     queued: AtomicU64,
@@ -135,6 +134,114 @@ struct WriteCounts {
     fin_finishes: AtomicU64,
     fin_total_us: AtomicU64,
     fin_max_us: AtomicU64,
+    pre_acq_calls: AtomicU64,
+    pre_acq_total_us: AtomicU64,
+    pre_acq_max_us: AtomicU64,
+    pre_acq_min_us: AtomicU64,
+    pre_acq_jump_us: AtomicU64,
+    pre_acq_stalls: AtomicU64,
+    pre_acq_stall_us: AtomicU64,
+    pre_acq_last_us: AtomicU64,
+    pre_pres_calls: AtomicU64,
+    pre_pres_total_us: AtomicU64,
+    pre_pres_max_us: AtomicU64,
+    pre_pres_min_us: AtomicU64,
+    pre_pres_jump_us: AtomicU64,
+    pre_pres_stalls: AtomicU64,
+    pre_pres_stall_us: AtomicU64,
+    pre_pres_last_us: AtomicU64,
+}
+
+impl Default for WriteCounts {
+    fn default() -> Self {
+        // mins start at MAX so fetch_min records the first sample
+        Self { pre_acq_min_us: AtomicU64::new(u64::MAX), pre_pres_min_us: AtomicU64::new(u64::MAX), ..Self::zeroed() }
+    }
+}
+
+impl WriteCounts {
+    fn zeroed() -> Self {
+        Self {
+            direct: AtomicU64::new(0),
+            queued: AtomicU64::new(0),
+            queued_bytes: AtomicU64::new(0),
+            texture_rects: AtomicU64::new(0),
+            mip_rebuilds: AtomicU64::new(0),
+            mip_levels: AtomicU64::new(0),
+            spin_skipped: AtomicU64::new(0),
+            bone_skipped: AtomicU64::new(0),
+            bone_queued: AtomicU64::new(0),
+            bone_direct: AtomicU64::new(0),
+            bone_copies: AtomicU64::new(0),
+            probe_writes: AtomicU64::new(0),
+            probe_bytes: AtomicU64::new(0),
+            probe_queued: AtomicU64::new(0),
+            probe_direct: AtomicU64::new(0),
+            probe_total_us: AtomicU64::new(0),
+            probe_max_us: AtomicU64::new(0),
+            tex_uploads: AtomicU64::new(0),
+            tex_bytes: AtomicU64::new(0),
+            tex_max_bytes: AtomicU64::new(0),
+            tex_max_width: AtomicU64::new(0),
+            tex_max_height: AtomicU64::new(0),
+            tex_total_us: AtomicU64::new(0),
+            tex_max_us: AtomicU64::new(0),
+            sub_submits: AtomicU64::new(0),
+            sub_buffers: AtomicU64::new(0),
+            sub_empty: AtomicU64::new(0),
+            sub_total_us: AtomicU64::new(0),
+            sub_max_us: AtomicU64::new(0),
+            fin_finishes: AtomicU64::new(0),
+            fin_total_us: AtomicU64::new(0),
+            fin_max_us: AtomicU64::new(0),
+            pre_acq_calls: AtomicU64::new(0),
+            pre_acq_total_us: AtomicU64::new(0),
+            pre_acq_max_us: AtomicU64::new(0),
+            pre_acq_min_us: AtomicU64::new(0),
+            pre_acq_jump_us: AtomicU64::new(0),
+            pre_acq_stalls: AtomicU64::new(0),
+            pre_acq_stall_us: AtomicU64::new(0),
+            pre_acq_last_us: AtomicU64::new(0),
+            pre_pres_calls: AtomicU64::new(0),
+            pre_pres_total_us: AtomicU64::new(0),
+            pre_pres_max_us: AtomicU64::new(0),
+            pre_pres_min_us: AtomicU64::new(0),
+            pre_pres_jump_us: AtomicU64::new(0),
+            pre_pres_stalls: AtomicU64::new(0),
+            pre_pres_stall_us: AtomicU64::new(0),
+            pre_pres_last_us: AtomicU64::new(0),
+        }
+    }
+
+    /// Ledger 109: one acquire/present sample into the probe atomics.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn record_present_probe(&self, acquire: bool, us: u64) {
+        let (calls, total, max, min, jump, stalls, stall_total, last) = if acquire {
+            (&self.pre_acq_calls, &self.pre_acq_total_us, &self.pre_acq_max_us, &self.pre_acq_min_us, &self.pre_acq_jump_us, &self.pre_acq_stalls, &self.pre_acq_stall_us, &self.pre_acq_last_us)
+        } else {
+            (
+                &self.pre_pres_calls,
+                &self.pre_pres_total_us,
+                &self.pre_pres_max_us,
+                &self.pre_pres_min_us,
+                &self.pre_pres_jump_us,
+                &self.pre_pres_stalls,
+                &self.pre_pres_stall_us,
+                &self.pre_pres_last_us,
+            )
+        };
+        if calls.fetch_add(1, Relaxed) > 0 {
+            jump.fetch_max(us.abs_diff(last.load(Relaxed)), Relaxed);
+        }
+        last.store(us, Relaxed);
+        total.fetch_add(us, Relaxed);
+        max.fetch_max(us, Relaxed);
+        min.fetch_min(us, Relaxed);
+        if us >= diag::PRESENT_STALL_US {
+            stalls.fetch_add(1, Relaxed);
+            stall_total.fetch_add(us, Relaxed);
+        }
+    }
 }
 
 /// What one `update_bones` call did (round 31): the exact bytes were already
@@ -4071,6 +4178,24 @@ impl Renderer {
                 max_us: c.sub_max_us.swap(0, Relaxed),
             },
             finish_probe: diag::FinishCounters { finishes: c.fin_finishes.swap(0, Relaxed), total_us: c.fin_total_us.swap(0, Relaxed), max_us: c.fin_max_us.swap(0, Relaxed) },
+            present_probe: diag::PresentAcquireCounters {
+                acquire_calls: c.pre_acq_calls.swap(0, Relaxed),
+                acquire_total_us: c.pre_acq_total_us.swap(0, Relaxed),
+                acquire_max_us: c.pre_acq_max_us.swap(0, Relaxed),
+                acquire_min_us: c.pre_acq_min_us.swap(u64::MAX, Relaxed),
+                acquire_max_jump_us: c.pre_acq_jump_us.swap(0, Relaxed),
+                acquire_stalls: c.pre_acq_stalls.swap(0, Relaxed),
+                acquire_stall_total_us: c.pre_acq_stall_us.swap(0, Relaxed),
+                last_acquire_us: c.pre_acq_last_us.swap(0, Relaxed),
+                present_calls: c.pre_pres_calls.swap(0, Relaxed),
+                present_total_us: c.pre_pres_total_us.swap(0, Relaxed),
+                present_max_us: c.pre_pres_max_us.swap(0, Relaxed),
+                present_min_us: c.pre_pres_min_us.swap(u64::MAX, Relaxed),
+                present_max_jump_us: c.pre_pres_jump_us.swap(0, Relaxed),
+                present_stalls: c.pre_pres_stalls.swap(0, Relaxed),
+                present_stall_total_us: c.pre_pres_stall_us.swap(0, Relaxed),
+                last_present_us: c.pre_pres_last_us.swap(0, Relaxed),
+            },
         }
     }
 
@@ -4691,6 +4816,10 @@ impl Renderer {
                             _ => (false, true),
                         };
                         self.submit_split.record_acquire(us, occ, other);
+                        #[cfg(not(target_arch = "wasm32"))]
+                        if self.toggles.present_probe {
+                            self.counts.record_present_probe(true, us);
+                        }
                     }
                     match tex {
                         wgpu::CurrentSurfaceTexture::Success(f) | wgpu::CurrentSurfaceTexture::Suboptimal(f) => Some(f),
@@ -6166,8 +6295,13 @@ impl Renderer {
             self.submit_split.bookkeeping_us += nanos_to_us(t2 - t1);
             self.submit_split.bookkeeping_calls += 1;
             if had_frame {
-                self.submit_split.present_us += nanos_to_us(t_end - t2);
+                let present_us = nanos_to_us(t_end - t2);
+                self.submit_split.present_us += present_us;
                 self.submit_split.present_calls += 1;
+                #[cfg(not(target_arch = "wasm32"))]
+                if self.toggles.present_probe {
+                    self.counts.record_present_probe(false, present_us);
+                }
             }
             if let Some(line) = self.submit_split.check_flush(t_end) {
                 log::info!("{line}");

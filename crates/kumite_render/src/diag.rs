@@ -303,6 +303,12 @@ pub struct PassToggles {
     /// submit; this isolates finish. Needs profiler/logging on; no
     /// clock reads when off. Instrumentation only.
     pub finish_probe: bool,
+    /// Opt-in (ledger 109, DeepSeek): report acquire (`get_current_texture`)
+    /// and present (`queue.present`) CPU time with min/max-jump/stalls
+    /// beside `WriteCounters`. SubmitSplit already reports their averages;
+    /// this adds distribution. Reuses its profiler clocks; no extra clock
+    /// reads. Needs profiler/logging on. Instrumentation only.
+    pub present_probe: bool,
 }
 
 impl Default for PassToggles {
@@ -347,6 +353,7 @@ impl Default for PassToggles {
             texture_upload_probe: false,
             submit_probe: false,
             finish_probe: false,
+            present_probe: false,
         }
     }
 }
@@ -398,6 +405,7 @@ impl PassToggles {
                 "texture_upload_probe" => t.texture_upload_probe = true,
                 "submit_probe" => t.submit_probe = true,
                 "finish_probe" => t.finish_probe = true,
+                "present_probe" => t.present_probe = true,
                 other => return Err(format!("unknown pass {other:?}")),
             }
         }
@@ -462,6 +470,7 @@ impl PassToggles {
             ("texture_upload_probe", self.texture_upload_probe),
             ("submit_probe", self.submit_probe),
             ("finish_probe", self.finish_probe),
+            ("present_probe", self.present_probe),
         ];
         all.iter().filter(|(_, on)| *on).map(|(name, _)| *name).collect()
     }
@@ -638,6 +647,131 @@ impl FinishCounters {
             self.total_us as f64 / self.finishes as f64,
             self.max_us,
             self.total_us as f64 / n / 1000.0
+        ))
+    }
+}
+
+/// Stall threshold for the ledger-109 present/acquire probe (2 ms).
+pub const PRESENT_STALL_US: u64 = 2_000;
+
+/// Opt-in (ledger 109) present/acquire window, reported alongside
+/// `WriteCounters`. The renderer records through atomics; this is the
+/// taken snapshot. Acquire is CPU time in `get_current_texture`
+/// (vsync/GPU backpressure lands there); present is CPU time in
+/// `queue.present` (enqueue only). Min/jump/stalls are what
+/// SubmitSplit's averages cannot show.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PresentAcquireCounters {
+    pub acquire_calls: u64,
+    pub acquire_total_us: u64,
+    pub acquire_max_us: u64,
+    pub acquire_min_us: u64,
+    pub acquire_max_jump_us: u64,
+    pub acquire_stalls: u64,
+    pub acquire_stall_total_us: u64,
+    pub last_acquire_us: u64,
+    pub present_calls: u64,
+    pub present_total_us: u64,
+    pub present_max_us: u64,
+    pub present_min_us: u64,
+    pub present_max_jump_us: u64,
+    pub present_stalls: u64,
+    pub present_stall_total_us: u64,
+    pub last_present_us: u64,
+}
+
+impl Default for PresentAcquireCounters {
+    fn default() -> Self {
+        Self {
+            acquire_calls: 0,
+            acquire_total_us: 0,
+            acquire_max_us: 0,
+            acquire_min_us: u64::MAX,
+            acquire_max_jump_us: 0,
+            acquire_stalls: 0,
+            acquire_stall_total_us: 0,
+            last_acquire_us: 0,
+            present_calls: 0,
+            present_total_us: 0,
+            present_max_us: 0,
+            present_min_us: u64::MAX,
+            present_max_jump_us: 0,
+            present_stalls: 0,
+            present_stall_total_us: 0,
+            last_present_us: 0,
+        }
+    }
+}
+
+fn record_timing(calls: &mut u64, total: &mut u64, max: &mut u64, min: &mut u64, jump: &mut u64, stalls: &mut u64, stall_total: &mut u64, last: &mut u64, us: u64) {
+    if *calls > 0 {
+        *jump = (*jump).max(us.abs_diff(*last));
+    }
+    *calls = calls.saturating_add(1);
+    *last = us;
+    *total = total.saturating_add(us);
+    *max = (*max).max(us);
+    *min = (*min).min(us);
+    if us >= PRESENT_STALL_US {
+        *stalls = stalls.saturating_add(1);
+        *stall_total = stall_total.saturating_add(us);
+    }
+}
+
+impl PresentAcquireCounters {
+    pub fn record_acquire(&mut self, us: u64) {
+        record_timing(
+            &mut self.acquire_calls,
+            &mut self.acquire_total_us,
+            &mut self.acquire_max_us,
+            &mut self.acquire_min_us,
+            &mut self.acquire_max_jump_us,
+            &mut self.acquire_stalls,
+            &mut self.acquire_stall_total_us,
+            &mut self.last_acquire_us,
+            us,
+        );
+    }
+    pub fn record_present(&mut self, us: u64) {
+        record_timing(
+            &mut self.present_calls,
+            &mut self.present_total_us,
+            &mut self.present_max_us,
+            &mut self.present_min_us,
+            &mut self.present_max_jump_us,
+            &mut self.present_stalls,
+            &mut self.present_stall_total_us,
+            &mut self.last_present_us,
+            us,
+        );
+    }
+    pub fn summary(&self, frames: u32) -> Option<String> {
+        if self.acquire_calls == 0 && self.present_calls == 0 {
+            return None;
+        }
+        let n = f64::from(frames.max(1));
+        let side = |calls: u64, total: u64, max: u64, min: u64, jump: u64, stalls: u64, stall_total: u64| {
+            if calls == 0 {
+                "none".to_owned()
+            } else {
+                format!(
+                    "{:.2} calls avg {:.1} us max {} min {} jump {} ({} stalls >= {} us, {:.2} ms), {:.2} ms/frame",
+                    calls as f64 / n,
+                    total as f64 / calls as f64,
+                    max,
+                    min,
+                    jump,
+                    stalls,
+                    PRESENT_STALL_US,
+                    stall_total as f64 / 1000.0,
+                    total as f64 / n / 1000.0
+                )
+            }
+        };
+        Some(format!(
+            "present-probe per frame: acquire {}; present {}",
+            side(self.acquire_calls, self.acquire_total_us, self.acquire_max_us, self.acquire_min_us, self.acquire_max_jump_us, self.acquire_stalls, self.acquire_stall_total_us),
+            side(self.present_calls, self.present_total_us, self.present_max_us, self.present_min_us, self.present_max_jump_us, self.present_stalls, self.present_stall_total_us)
         ))
     }
 }
@@ -1254,6 +1388,8 @@ pub struct WriteCounters {
     pub submit_probe: SubmitCounters,
     /// Ledger 108 probe window (zero unless `finish_probe` + profiler).
     pub finish_probe: FinishCounters,
+    /// Ledger 109 probe window (zero unless `present_probe` + profiler).
+    pub present_probe: PresentAcquireCounters,
 }
 
 impl WriteCounters {
@@ -1287,6 +1423,10 @@ impl WriteCounters {
             base.push_str(&probe);
         }
         if let Some(probe) = self.finish_probe.summary(frames) {
+            base.push_str("; ");
+            base.push_str(&probe);
+        }
+        if let Some(probe) = self.present_probe.summary(frames) {
             base.push_str("; ");
             base.push_str(&probe);
         }
@@ -1361,6 +1501,31 @@ mod tests {
         let mut z = FinishCounters { finishes: u64::MAX, total_us: u64::MAX, max_us: 0 };
         z.record(5);
         assert_eq!((z.finishes, z.total_us), (u64::MAX, u64::MAX));
+    }
+
+    #[test]
+    fn present_probe_is_opt_in_and_aggregates() {
+        let default = PassToggles::default();
+        assert!(!default.present_probe);
+        assert!(!default.active_names().contains(&"present_probe"));
+        let parsed = PassToggles::parse("present_probe,finish_probe").expect("known toggles");
+        assert!(parsed.present_probe && parsed.finish_probe);
+        assert!(PassToggles::parse("present_probe_typo").is_err());
+        let mut c = PresentAcquireCounters::default();
+        assert!(c.summary(10).is_none());
+        c.record_acquire(500);
+        c.record_acquire(2500);
+        c.record_acquire(700);
+        c.record_present(200);
+        c.record_present(300);
+        assert_eq!((c.acquire_calls, c.acquire_total_us, c.acquire_max_us, c.acquire_min_us, c.acquire_max_jump_us, c.acquire_stalls, c.acquire_stall_total_us), (3, 3700, 2500, 500, 2000, 1, 2500));
+        assert_eq!((c.present_calls, c.present_total_us, c.present_min_us, c.present_max_jump_us, c.present_stalls), (2, 500, 200, 100, 0));
+        let s = c.summary(1).expect("recorded");
+        assert!(s.contains("present-probe per frame: acquire 3.00 calls avg 1233.3 us max 2500 min 500 jump 2000 (1 stalls >= 2000 us, 2.50 ms), 3.70 ms/frame"), "{s}");
+        assert!(s.contains("present 2.00 calls"), "{s}");
+        let mut z = PresentAcquireCounters { acquire_calls: u64::MAX, acquire_total_us: u64::MAX, ..Default::default() };
+        z.record_acquire(5);
+        assert_eq!((z.acquire_calls, z.acquire_total_us), (u64::MAX, u64::MAX));
     }
 
     #[test]
@@ -1522,6 +1687,17 @@ mod tests {
             texture_probe: TextureUploadCounters { uploads: 10, bytes: 10_240, max_bytes: 4096, max_width: 64, max_height: 64, total_us: 500, max_us: 100 },
             submit_probe: SubmitCounters { submits: 10, command_buffers: 10, empty_submits: 0, total_us: 2000, max_us: 400 },
             finish_probe: FinishCounters { finishes: 10, total_us: 1000, max_us: 200 },
+            present_probe: PresentAcquireCounters {
+                acquire_calls: 10,
+                acquire_total_us: 5000,
+                acquire_max_us: 900,
+                acquire_min_us: 100,
+                present_calls: 10,
+                present_total_us: 1000,
+                present_max_us: 200,
+                present_min_us: 50,
+                ..Default::default()
+            },
         };
         let s = c.summary(10);
         assert!(
@@ -1532,6 +1708,7 @@ mod tests {
         assert!(s.contains("texture-upload-probe per frame: 1.00 uploads"), "{s}");
         assert!(s.contains("submit-probe per frame: 1.00 submits"), "{s}");
         assert!(s.contains("finish-probe per frame: 1.00 finishes"), "{s}");
+        assert!(s.contains("present-probe per frame: acquire 1.00 calls"), "{s}");
         assert!(WriteCounters::default().summary(0).contains("0.0 direct"));
     }
 
