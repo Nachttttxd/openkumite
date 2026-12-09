@@ -127,6 +127,11 @@ struct WriteCounts {
     tex_max_height: AtomicU64,
     tex_total_us: AtomicU64,
     tex_max_us: AtomicU64,
+    sub_submits: AtomicU64,
+    sub_buffers: AtomicU64,
+    sub_empty: AtomicU64,
+    sub_total_us: AtomicU64,
+    sub_max_us: AtomicU64,
 }
 
 /// What one `update_bones` call did (round 31): the exact bytes were already
@@ -3383,6 +3388,34 @@ impl Renderer {
         self.upload(width, height, rgba, [&self.sampler_tiled[0], &self.sampler_tiled[1], &self.sampler_aniso[1]])
     }
 
+    /// The renderer's own `queue.submit` calls go through here
+    /// (ledger 107): with `submit_probe` + profiler on (non-wasm) it
+    /// times the submit call itself (encoder finish already done by
+    /// the caller) into atomics; otherwise exactly the plain submit,
+    /// no clock read. The egui overlay's extra submit lives in the
+    /// app and is not counted.
+    fn submit_counted(&self, buffers: impl IntoIterator<Item = wgpu::CommandBuffer>) {
+        #[cfg(not(target_arch = "wasm32"))]
+        let t0 = (self.toggles.submit_probe && self.profiler.is_some()).then(std::time::Instant::now);
+        #[cfg(not(target_arch = "wasm32"))]
+        let mut n = 0u64;
+        #[cfg(not(target_arch = "wasm32"))]
+        let buffers = buffers.into_iter().inspect(|_| n += 1);
+        self.queue.submit(buffers);
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(t0) = t0 {
+            let us = t0.elapsed().as_micros() as u64;
+            let c = &self.counts;
+            c.sub_submits.fetch_add(1, Relaxed);
+            c.sub_buffers.fetch_add(n, Relaxed);
+            if n == 0 {
+                c.sub_empty.fetch_add(1, Relaxed);
+            }
+            c.sub_total_us.fetch_add(us, Relaxed);
+            c.sub_max_us.fetch_max(us, Relaxed);
+        }
+    }
+
     /// Every `queue.write_texture` goes through here (ledger 106): with
     /// `texture_upload_probe` + profiler on (non-wasm) it times the call
     /// and records bytes/dimensions into atomics; otherwise exactly the
@@ -4007,6 +4040,13 @@ impl Renderer {
                 max_height: c.tex_max_height.swap(0, Relaxed),
                 total_us: c.tex_total_us.swap(0, Relaxed),
                 max_us: c.tex_max_us.swap(0, Relaxed),
+            },
+            submit_probe: diag::SubmitCounters {
+                submits: c.sub_submits.swap(0, Relaxed),
+                command_buffers: c.sub_buffers.swap(0, Relaxed),
+                empty_submits: c.sub_empty.swap(0, Relaxed),
+                total_us: c.sub_total_us.swap(0, Relaxed),
+                max_us: c.sub_max_us.swap(0, Relaxed),
             },
         }
     }
@@ -6026,7 +6066,7 @@ impl Renderer {
                 timestamps.cancel(slot);
             }
         }
-        self.queue.submit([enc.finish()]);
+        self.submit_counted([enc.finish()]);
         // Count only after queue.submit returned, but snapshot/flush the prior
         // timestamp window before map_submitted can advance its async Agg.
         // This is before key commit, so the old key is still available.
@@ -6189,7 +6229,7 @@ impl Renderer {
         let tex = self.offscreen.as_ref().context("capture needs a headless renderer")?;
         let mut enc = self.device.create_command_encoder(&Default::default());
         let (buf, padded) = self.copy_out(&mut enc, tex);
-        self.queue.submit([enc.finish()]);
+        self.submit_counted([enc.finish()]);
         self.read_back(&buf, padded)
     }
 }

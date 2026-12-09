@@ -287,6 +287,14 @@ pub struct PassToggles {
     /// Rgba8UnormSrgb here), reported beside `WriteCounters`. Needs the
     /// profiler/logging on; no clock reads when off. Instrumentation only.
     pub texture_upload_probe: bool,
+    /// Opt-in (ledger 107, DeepSeek): time the renderer's own
+    /// `queue.submit` calls (frame + capture; the egui overlay's extra
+    /// submit in the app is not the renderer's and is not counted),
+    /// reported beside `WriteCounters`. SubmitSplit already times
+    /// finish+submit+shadow-probe accounting together; this isolates
+    /// the submit call itself. Needs profiler/logging on; no clock
+    /// reads when off. Instrumentation only.
+    pub submit_probe: bool,
 }
 
 impl Default for PassToggles {
@@ -329,6 +337,7 @@ impl Default for PassToggles {
             glow_footprint: false,
             bone_write_probe: false,
             texture_upload_probe: false,
+            submit_probe: false,
         }
     }
 }
@@ -378,6 +387,7 @@ impl PassToggles {
                 "glow_footprint" => t.glow_footprint = true,
                 "bone_write_probe" => t.bone_write_probe = true,
                 "texture_upload_probe" => t.texture_upload_probe = true,
+                "submit_probe" => t.submit_probe = true,
                 other => return Err(format!("unknown pass {other:?}")),
             }
         }
@@ -440,6 +450,7 @@ impl PassToggles {
             ("glow_footprint", self.glow_footprint),
             ("bone_write_probe", self.bone_write_probe),
             ("texture_upload_probe", self.texture_upload_probe),
+            ("submit_probe", self.submit_probe),
         ];
         all.iter().filter(|(_, on)| *on).map(|(name, _)| *name).collect()
     }
@@ -541,6 +552,47 @@ impl TextureUploadCounters {
             self.max_width,
             self.max_height,
             self.total_us as f64 / self.uploads as f64,
+            self.max_us,
+            per(self.total_us) / 1000.0
+        ))
+    }
+}
+
+/// Opt-in (ledger 107) queue-submit window, reported alongside
+/// `WriteCounters`. The renderer records through atomics; this is the
+/// taken snapshot. `total_us` is CPU time inside `queue.submit` only
+/// (encoder finish excluded), an upper bound on GPU/vsync drain.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct SubmitCounters {
+    pub submits: u64,
+    pub command_buffers: u64,
+    pub empty_submits: u64,
+    pub total_us: u64,
+    pub max_us: u64,
+}
+
+impl SubmitCounters {
+    pub fn record(&mut self, command_buffers: u64, us: u64) {
+        self.submits = self.submits.saturating_add(1);
+        self.command_buffers = self.command_buffers.saturating_add(command_buffers);
+        if command_buffers == 0 {
+            self.empty_submits = self.empty_submits.saturating_add(1);
+        }
+        self.total_us = self.total_us.saturating_add(us);
+        self.max_us = self.max_us.max(us);
+    }
+    pub fn summary(&self, frames: u32) -> Option<String> {
+        if self.submits == 0 {
+            return None;
+        }
+        let n = f64::from(frames.max(1));
+        let per = |x: u64| x as f64 / n;
+        Some(format!(
+            "submit-probe per frame: {:.2} submits ({:.2} command buffers, {:.2} empty), avg {:.1} us max {} us, {:.2} ms/frame",
+            per(self.submits),
+            per(self.command_buffers),
+            per(self.empty_submits),
+            self.total_us as f64 / self.submits as f64,
             self.max_us,
             per(self.total_us) / 1000.0
         ))
@@ -1155,6 +1207,8 @@ pub struct WriteCounters {
     pub bone_probe: BoneProbe,
     /// Ledger 106 probe window (zero unless `texture_upload_probe` + profiler).
     pub texture_probe: TextureUploadCounters,
+    /// Ledger 107 probe window (zero unless `submit_probe` + profiler).
+    pub submit_probe: SubmitCounters,
 }
 
 impl WriteCounters {
@@ -1180,6 +1234,10 @@ impl WriteCounters {
             base.push_str(&probe);
         }
         if let Some(probe) = self.texture_probe.summary(frames) {
+            base.push_str("; ");
+            base.push_str(&probe);
+        }
+        if let Some(probe) = self.submit_probe.summary(frames) {
             base.push_str("; ");
             base.push_str(&probe);
         }
@@ -1210,6 +1268,27 @@ mod tests {
         let mut z = TextureUploadCounters { uploads: u64::MAX, bytes: u64::MAX, total_us: u64::MAX, ..Default::default() };
         z.record(10, 1, 1, 5);
         assert_eq!((z.uploads, z.bytes, z.total_us), (u64::MAX, u64::MAX, u64::MAX));
+    }
+
+    #[test]
+    fn submit_probe_is_opt_in_and_aggregates() {
+        let default = PassToggles::default();
+        assert!(!default.submit_probe);
+        assert!(!default.active_names().contains(&"submit_probe"));
+        let parsed = PassToggles::parse("submit_probe,texture_upload_probe").expect("known toggles");
+        assert!(parsed.submit_probe && parsed.texture_upload_probe);
+        assert!(PassToggles::parse("submit_probe_typo").is_err());
+        let mut c = SubmitCounters::default();
+        assert!(c.summary(10).is_none());
+        c.record(1, 1000);
+        c.record(0, 3000);
+        assert_eq!((c.submits, c.command_buffers, c.empty_submits, c.total_us, c.max_us), (2, 1, 1, 4000, 3000));
+        let s = c.summary(2).expect("submits recorded");
+        assert!(s.contains("1.00 submits (0.50 command buffers, 0.50 empty)"), "{s}");
+        assert!(s.contains("avg 2000.0 us max 3000 us"), "{s}");
+        let mut z = SubmitCounters { submits: u64::MAX, command_buffers: u64::MAX, total_us: u64::MAX, ..Default::default() };
+        z.record(1, 5);
+        assert_eq!((z.submits, z.command_buffers, z.total_us), (u64::MAX, u64::MAX, u64::MAX));
     }
 
     #[test]
@@ -1369,6 +1448,7 @@ mod tests {
             bone_copies: 20,
             bone_probe: BoneProbe { writes: 20, bytes: 20_480, queued: 10, direct: 10, total_us: 400, max_us: 50 },
             texture_probe: TextureUploadCounters { uploads: 10, bytes: 10_240, max_bytes: 4096, max_width: 64, max_height: 64, total_us: 500, max_us: 100 },
+            submit_probe: SubmitCounters { submits: 10, command_buffers: 10, empty_submits: 0, total_us: 2000, max_us: 400 },
         };
         let s = c.summary(10);
         assert!(
@@ -1377,6 +1457,7 @@ mod tests {
         );
         assert!(s.contains("bone-write-probe per frame: 2.0 writes (1.0 direct + 1.0 queued)"), "{s}");
         assert!(s.contains("texture-upload-probe per frame: 1.00 uploads"), "{s}");
+        assert!(s.contains("submit-probe per frame: 1.00 submits"), "{s}");
         assert!(WriteCounters::default().summary(0).contains("0.0 direct"));
     }
 
