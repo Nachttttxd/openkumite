@@ -19,7 +19,7 @@
 //! already in the ledger. `kumite_batch_ab.txt` always forces a run regardless.
 
 /// Bump when a round changes batching and the A/B must re-verify every stage once.
-pub const LEDGER_VERSION: u32 = 94; // ledger93 + opt-in ttt_frag_fast
+pub const LEDGER_VERSION: u32 = 95; // ledger94 + opt-in maxextent batch splitting
 
 /// What the gate decided for one stage load.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

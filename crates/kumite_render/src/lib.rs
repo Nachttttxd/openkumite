@@ -2846,6 +2846,20 @@ impl Renderer {
         batched_statics::BatchedStatics::build(&self.device, inputs, limits, check_hazards, ordered, input_statics, num_statics)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_batches_with_extent(
+        &self,
+        inputs: &[batched_statics::BatchInput<'_>],
+        limits: static_batch::BatchLimits,
+        check_hazards: bool,
+        ordered: bool,
+        input_statics: &[usize],
+        num_statics: usize,
+        max_extent: Option<f32>,
+    ) -> Result<batched_statics::BatchedStatics, static_batch::BatchError> {
+        batched_statics::BatchedStatics::build_with_extent(&self.device, inputs, limits, check_hazards, ordered, input_statics, num_statics, max_extent)
+    }
+
     /// Prepare stable, same-texture/same-blend runs for the strips pass. Source arrays align
     /// with `statics`; unsupported or malformed runs remain on the ordinary per-mesh path.
     /// The returned savings are the maximum per-frame reduction when every run member survives

@@ -212,6 +212,20 @@ impl BatchedStatics {
     /// so input indices are NOT static indices) and `num_statics` is the statics
     /// count; both are read only when `ordered` is on.
     pub fn build(device: &wgpu::Device, inputs: &[BatchInput<'_>], limits: BatchLimits, check_hazards: bool, ordered: bool, input_statics: &[usize], num_statics: usize) -> Result<Self, BatchError> {
+        Self::build_with_extent(device, inputs, limits, check_hazards, ordered, input_statics, num_statics, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_with_extent(
+        device: &wgpu::Device,
+        inputs: &[BatchInput<'_>],
+        limits: BatchLimits,
+        check_hazards: bool,
+        ordered: bool,
+        input_statics: &[usize],
+        num_statics: usize,
+        max_extent: Option<f32>,
+    ) -> Result<Self, BatchError> {
         let mut ids: HashMap<usize, u32> = HashMap::new();
         let mut textures: Vec<Arc<Texture>> = Vec::new();
         let mut srcs = Vec::with_capacity(inputs.len());
@@ -238,6 +252,9 @@ impl BatchedStatics {
             // `max_extent` keeps each run's bounds small enough to cull.)
             const ORDERED_MAX_EXTENT: f32 = 100.0;
             static_batch::plan_runs(&srcs, stride, limits, ORDERED_MAX_EXTENT)?
+        } else if let Some(max_extent) = max_extent {
+            let real_bounds: Vec<[Vec3; 2]> = inputs.iter().map(|i| i.bounds).collect();
+            static_batch::plan_spatial(&srcs, stride, limits, max_extent, &real_bounds)?
         } else {
             static_batch::plan(&srcs, stride, limits)?
         };

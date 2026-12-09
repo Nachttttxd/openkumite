@@ -2522,7 +2522,9 @@ impl App {
                             #[cfg(not(target_arch = "wasm32"))]
                             let t0 = std::time::Instant::now();
                             let toggles = r.toggles();
-                            match kumite_render::watchdog::scope("build-batches", || r.build_batches(&inputs, limits, cfg.hazards, toggles.ordered, &input_statics, scene.statics.len())) {
+                            match kumite_render::watchdog::scope("build-batches", || {
+                                r.build_batches_with_extent(&inputs, limits, cfg.hazards, toggles.ordered, &input_statics, scene.statics.len(), if toggles.ordered { None } else { cfg.max_extent })
+                            }) {
                                 Ok(mut bs) => {
                                     for (k, &si) in input_statics.iter().enumerate() {
                                         if bs.batched[k] {
@@ -2575,7 +2577,14 @@ impl App {
                                 Err(e) => log::warn!("stage {stage}: static batching failed ({e:?}): drawing per-mesh"),
                             }
                             #[cfg(not(target_arch = "wasm32"))]
-                            log::info!("static batching: built in {:.1} ms (tiles {}, maxverts {}, hazards {})", t0.elapsed().as_secs_f64() * 1e3, cfg.tiles, cfg.max_vertices, cfg.hazards);
+                            log::info!(
+                                "static batching: built in {:.1} ms (tiles {}, maxverts {}, hazards {}, maxextent {:?})",
+                                t0.elapsed().as_secs_f64() * 1e3,
+                                cfg.tiles,
+                                cfg.max_vertices,
+                                cfg.hazards,
+                                if toggles.ordered { None } else { cfg.max_extent }
+                            );
                         }
                         // (off in the flag: per-mesh drawing, nothing to build)
                         Ok(_) => {}

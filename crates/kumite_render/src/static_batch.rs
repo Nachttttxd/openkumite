@@ -45,6 +45,8 @@ pub struct BatchLimits {
 pub enum BatchError {
     ZeroStride,
     BadLimits,
+    BadSpatialExtent,
+    SpatialBoundsLength,
     Misaligned { mesh: usize },
     IndexOutOfRange { mesh: usize },
 }
@@ -57,6 +59,23 @@ pub struct Plan {
 }
 
 pub fn plan(meshes: &[MeshSrc<'_>], stride: usize, limits: BatchLimits) -> Result<Plan, BatchError> {
+    plan_impl(meshes, stride, limits, None)
+}
+
+/// Unordered tile batching with an optional cap on the union of the members'
+/// ORIGINAL bounds. `MeshSrc::bounds` remains the tile anchor used for grouping.
+/// A mesh whose own extent exceeds the cap remains loose.
+pub fn plan_spatial(meshes: &[MeshSrc<'_>], stride: usize, limits: BatchLimits, max_extent: f32, real_bounds: &[[Vec3; 2]]) -> Result<Plan, BatchError> {
+    if !max_extent.is_finite() || max_extent <= 0.0 {
+        return Err(BatchError::BadSpatialExtent);
+    }
+    if real_bounds.len() != meshes.len() {
+        return Err(BatchError::SpatialBoundsLength);
+    }
+    plan_impl(meshes, stride, limits, Some((max_extent, real_bounds)))
+}
+
+fn plan_impl(meshes: &[MeshSrc<'_>], stride: usize, limits: BatchLimits, spatial: Option<(f32, &[[Vec3; 2]])>) -> Result<Plan, BatchError> {
     if stride == 0 {
         return Err(BatchError::ZeroStride);
     }
@@ -85,6 +104,13 @@ pub fn plan(meshes: &[MeshSrc<'_>], stride: usize, limits: BatchLimits) -> Resul
             loose.push(i);
             continue;
         }
+        if let Some((max_extent, real_bounds)) = spatial {
+            let [real_lo, real_hi] = real_bounds[i];
+            if !(real_lo.is_finite() && real_hi.is_finite()) || (real_hi - real_lo).max_element() > max_extent {
+                loose.push(i);
+                continue;
+            }
+        }
         let c = ((lo + hi) * 0.5 / limits.cell_size).floor().as_ivec3();
         order.push((m.key, [c.x, c.y, c.z], i));
     }
@@ -92,18 +118,27 @@ pub fn plan(meshes: &[MeshSrc<'_>], stride: usize, limits: BatchLimits) -> Resul
 
     let mut batches: Vec<Batch> = Vec::new();
     let mut current: Option<Batch> = None;
+    let mut current_real_bounds: Option<[Vec3; 2]> = None;
     for (key, cell, i) in order {
         let m = &meshes[i];
         let n = m.vertices.len() / stride;
         let count = m.indices.map_or(n, <[u32]>::len);
         let cell = IVec3::from_array(cell);
-        let fits =
-            current.as_ref().is_some_and(|b| b.key == key && b.cell == cell && b.vertices.len() / stride + n <= limits.max_vertices as usize && b.indices.len() + count <= limits.max_indices as usize);
+        let candidate_real_bounds = spatial.map(|(_, bounds)| bounds[i]);
+        let fits = current.as_ref().is_some_and(|b| {
+            let within_spatial_extent = match (spatial, current_real_bounds, candidate_real_bounds) {
+                (Some((max_extent, _)), Some([lo, hi]), Some([next_lo, next_hi])) => (hi.max(next_hi) - lo.min(next_lo)).max_element() <= max_extent,
+                (None, _, _) => true,
+                _ => false,
+            };
+            b.key == key && b.cell == cell && b.vertices.len() / stride + n <= limits.max_vertices as usize && b.indices.len() + count <= limits.max_indices as usize && within_spatial_extent
+        });
         if !fits {
             if let Some(b) = current.take() {
                 batches.push(b);
             }
             current = Some(Batch { key, cell, bounds: m.bounds, vertices: Vec::new(), indices: Vec::new(), members: Vec::new() });
+            current_real_bounds = candidate_real_bounds;
         }
         let Some(b) = current.as_mut() else { continue };
         let base = u32::try_from(b.vertices.len() / stride).unwrap_or(u32::MAX);
@@ -114,6 +149,12 @@ pub fn plan(meshes: &[MeshSrc<'_>], stride: usize, limits: BatchLimits) -> Resul
         }
         b.bounds = [b.bounds[0].min(m.bounds[0]), b.bounds[1].max(m.bounds[1])];
         b.members.push(i);
+        if let Some([lo, hi]) = candidate_real_bounds {
+            current_real_bounds = Some(match current_real_bounds {
+                Some([old_lo, old_hi]) => [old_lo.min(lo), old_hi.max(hi)],
+                None => [lo, hi],
+            });
+        }
     }
     if let Some(b) = current {
         batches.push(b);
@@ -415,10 +456,12 @@ pub struct BatchConfig {
     pub hazards: bool,
     /// Tile width as a fraction of the floor reach (0: the reach path is off).
     pub reach_tile: f32,
+    /// Maximum union extent for unordered batches; None preserves legacy planning.
+    pub max_extent: Option<f32>,
 }
 impl Default for BatchConfig {
     fn default() -> Self {
-        Self { enabled: true, tiles: 128.0, max_vertices: 65_535, hazards: true, reach_tile: 0.5 }
+        Self { enabled: true, tiles: 128.0, max_vertices: 65_535, hazards: true, reach_tile: 0.5, max_extent: None }
     }
 }
 impl BatchConfig {
@@ -440,6 +483,12 @@ impl BatchConfig {
                     return Err(format!("bad reachtile value {v:?}"));
                 }
                 c.reach_tile = f.clamp(0.05, 4.0);
+            } else if let Some(v) = word.strip_prefix("maxextent=") {
+                let f: f32 = v.parse().map_err(|_| format!("bad maxextent value {v:?}"))?;
+                if !f.is_finite() || f < 0.0 {
+                    return Err(format!("bad maxextent value {v:?}"));
+                }
+                c.max_extent = (f > 0.0).then_some(f);
             } else {
                 match word.to_ascii_lowercase().as_str() {
                     "on" => c.enabled = true,
@@ -745,6 +794,71 @@ mod tests {
         assert_eq!(BatchConfig::parse("reachtile=100").map(|c| c.reach_tile), Ok(4.0));
         assert!(BatchConfig::parse("reachtile=abc").is_err());
         assert!(BatchConfig::parse("reachtile=nan").is_err());
+    }
+
+    #[test]
+    fn spatial_extent_splits_same_tile_using_real_bounds() {
+        let v = [0u8; 12];
+        let meshes = [mesh(7, 0.0, &v, None), mesh(7, 1.0, &v, None), mesh(7, 2.0, &v, None)];
+        let real = [[Vec3::ZERO, Vec3::ONE], [Vec3::new(2.0, 0.0, 0.0), Vec3::new(3.0, 1.0, 1.0)], [Vec3::new(20.0, 0.0, 0.0), Vec3::new(21.0, 1.0, 1.0)]];
+        let p = plan_spatial(&meshes, 4, LIM, 5.0, &real).expect("spatial plan");
+        let mut members: Vec<Vec<usize>> = p.batches.iter().map(|b| b.members.clone()).collect();
+        members.sort();
+        assert_eq!(members, vec![vec![0, 1], vec![2]]);
+    }
+
+    #[test]
+    fn spatial_extent_preserves_key_cell_and_vertex_index_caps() {
+        let v = [0u8; 12];
+        let real = [[Vec3::ZERO, Vec3::ONE], [Vec3::ZERO, Vec3::ONE]];
+        assert_eq!(plan_spatial(&[mesh(1, 0.0, &v, None), mesh(2, 1.0, &v, None)], 4, LIM, 10.0, &real).expect("plan").batches.len(), 2);
+        assert_eq!(plan_spatial(&[mesh(1, 0.0, &v, None), mesh(1, 100.0, &v, None)], 4, LIM, 200.0, &real).expect("plan").batches.len(), 2);
+        let limited = BatchLimits { max_vertices: 4, ..LIM };
+        let p = plan_spatial(&[mesh(1, 0.0, &v, None), mesh(1, 1.0, &v, None)], 4, limited, 10.0, &real).expect("plan");
+        assert_eq!(p.batches.len(), 2);
+        assert!(p.batches.iter().all(|b| b.vertices.len() / 4 <= 4));
+    }
+
+    #[test]
+    fn spatial_extent_rebases_indices_and_covers_each_member_once() {
+        let v = [1u8; 12];
+        let indices = [0u32, 2, 1];
+        let meshes = [mesh(1, 0.0, &v, Some(&indices)), mesh(1, 1.0, &v, Some(&indices)), mesh(1, 2.0, &v, Some(&indices))];
+        let real = [[Vec3::ZERO, Vec3::ONE], [Vec3::new(2.0, 0.0, 0.0), Vec3::new(3.0, 1.0, 1.0)], [Vec3::new(20.0, 0.0, 0.0), Vec3::new(21.0, 1.0, 1.0)]];
+        let p = plan_spatial(&meshes, 4, LIM, 5.0, &real).expect("plan");
+        assert_eq!(p.batches[0].indices, vec![0, 2, 1, 3, 5, 4]);
+        let mut coverage: Vec<usize> = p.batches.iter().flat_map(|b| b.members.iter().copied()).chain(p.loose.iter().copied()).collect();
+        coverage.sort_unstable();
+        assert_eq!(coverage, vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn spatial_extent_keeps_nonfinite_and_individually_oversized_meshes_loose() {
+        let v = [0u8; 12];
+        let meshes = [mesh(1, 0.0, &v, None), mesh(1, 1.0, &v, None), mesh(1, 2.0, &v, None)];
+        let real = [[Vec3::ZERO, Vec3::ONE], [Vec3::new(100.0, 0.0, 0.0), Vec3::new(120.0, 1.0, 1.0)], [Vec3::NAN, Vec3::NAN]];
+        let p = plan_spatial(&meshes, 4, LIM, 5.0, &real).expect("plan");
+        assert_eq!(p.loose, vec![1, 2]);
+        assert_eq!(p.batches.iter().map(|b| b.members.clone()).collect::<Vec<_>>(), vec![vec![0]]);
+    }
+
+    #[test]
+    fn spatial_extent_rejects_invalid_arguments() {
+        let v = [0u8; 12];
+        let meshes = [mesh(1, 0.0, &v, None)];
+        let real = [[Vec3::ZERO, Vec3::ONE]];
+        assert_eq!(plan_spatial(&meshes, 4, LIM, 0.0, &real), Err(BatchError::BadSpatialExtent));
+        assert_eq!(plan_spatial(&meshes, 4, LIM, f32::NAN, &real), Err(BatchError::BadSpatialExtent));
+        assert_eq!(plan_spatial(&meshes, 4, LIM, 5.0, &[]), Err(BatchError::SpatialBoundsLength));
+    }
+
+    #[test]
+    fn batch_config_maxextent_words() {
+        assert_eq!(BatchConfig::default().max_extent, None);
+        assert_eq!(BatchConfig::parse("maxextent=25").map(|c| c.max_extent), Ok(Some(25.0)));
+        assert_eq!(BatchConfig::parse("maxextent=0").map(|c| c.max_extent), Ok(None));
+        assert!(BatchConfig::parse("maxextent=-1").is_err());
+        assert!(BatchConfig::parse("maxextent=nan").is_err());
     }
 
     // (round 32, DeepSeek ordered-planner job: the ordered plan's shape)
