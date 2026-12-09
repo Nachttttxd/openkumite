@@ -2067,12 +2067,31 @@ impl PrepVisibleSplit {
 /// Ledger 89: the strip-cell-cull probe logged one INFO line per frame (17,838 lines in
 /// the ledger88 device session) and the logging itself may cost fps. Counts aggregate
 /// here and one summary line is emitted per second, same pattern as SubmitSplit.
+/// Per-frame strip draw instrumentation (ledger 96). Counts populated only
+/// when `strip_draw_probe` is enabled; merged batches count each member once.
+#[derive(Clone, Copy, Debug, Default)]
+struct StripDrawProbeSample {
+    static_candidates: u64,
+    sky_candidates: u64,
+    batch_draws: u64,
+    static_draws: u64,
+    sky_draws: u64,
+    visibility_skips: u64,
+    cell_cull_skips: u64,
+    batch_fallbacks: u64,
+    submitted_indices: u64,
+    max_draw_indices: u64,
+    triangles: u64,
+    cpu_us: u64,
+}
 #[derive(Default, Debug)]
 struct StripCullSplit {
     frames: u64,
     culled: u64,
     total: u64,
     cull_us: u64,
+    probe_frames: u64,
+    probe: StripDrawProbeSample,
     since: Option<std::time::Instant>,
 }
 impl StripCullSplit {
@@ -2085,9 +2104,29 @@ impl StripCullSplit {
         self.total += total as u64;
         self.cull_us += cull_us.min(u64::MAX as u128) as u64;
     }
+    fn record_draw_probe(&mut self, sample: StripDrawProbeSample) {
+        self.probe_frames = self.probe_frames.saturating_add(1);
+        macro_rules! add {
+            ($field:ident) => {
+                self.probe.$field = self.probe.$field.saturating_add(sample.$field);
+            };
+        }
+        add!(static_candidates);
+        add!(sky_candidates);
+        add!(batch_draws);
+        add!(static_draws);
+        add!(sky_draws);
+        add!(visibility_skips);
+        add!(cell_cull_skips);
+        add!(batch_fallbacks);
+        add!(submitted_indices);
+        add!(triangles);
+        add!(cpu_us);
+        self.probe.max_draw_indices = self.probe.max_draw_indices.max(sample.max_draw_indices);
+    }
     fn check_flush(&mut self, now: std::time::Instant) -> Option<String> {
         let Some(prev) = self.since else {
-            if self.frames > 0 {
+            if self.frames > 0 || self.probe_frames > 0 {
                 self.since = Some(now);
             }
             return None;
@@ -2097,7 +2136,7 @@ impl StripCullSplit {
             return None;
         }
         let frames = self.frames.max(1) as f64;
-        let line = (self.frames > 0 && self.culled > 0).then(|| {
+        let cull_line = (self.frames > 0 && self.culled > 0).then(|| {
             format!(
                 "strip-cell-cull: 1s summary frames={} culled={:.1} of {:.1} static strips/frame, strip_cull_us={:.1}/frame",
                 self.frames,
@@ -2106,6 +2145,32 @@ impl StripCullSplit {
                 self.cull_us as f64 / frames
             )
         });
+        let probe_line = (self.probe_frames > 0).then(|| {
+            let n = self.probe_frames as f64;
+            let p = self.probe;
+            format!(
+                "strip-draw-probe: 1s summary frames={} static_candidates={:.1}/frame sky_candidates={:.1}/frame batch_draws={:.1}/frame static_draws={:.1}/frame sky_draws={:.1}/frame visibility_skips={:.1}/frame cell_cull_skips={:.1}/frame batch_fallbacks={:.1}/frame indices={:.1}/frame max_draw_indices={} triangles={:.1}/frame cpu_us={:.1}/frame",
+                self.probe_frames,
+                p.static_candidates as f64 / n,
+                p.sky_candidates as f64 / n,
+                p.batch_draws as f64 / n,
+                p.static_draws as f64 / n,
+                p.sky_draws as f64 / n,
+                p.visibility_skips as f64 / n,
+                p.cell_cull_skips as f64 / n,
+                p.batch_fallbacks as f64 / n,
+                p.submitted_indices as f64 / n,
+                p.max_draw_indices,
+                p.triangles as f64 / n,
+                p.cpu_us as f64 / n,
+            )
+        });
+        let line = match (cull_line, probe_line) {
+            (Some(cull), Some(probe)) => Some(format!("{cull}; {probe}")),
+            (Some(cull), None) => Some(cull),
+            (None, Some(probe)) => Some(probe),
+            (None, None) => None,
+        };
         *self = StripCullSplit { since: Some(now), ..Default::default() };
         line
     }
@@ -4709,6 +4774,9 @@ impl Renderer {
             // The strips remain the final draws in this attachment pass. They share the stage's
             // color/depth views and preserve the old clear/load and stage-before-strips order.
             diag::mark(&mut self.profiler, "strips");
+            let strip_draw_probe_on = tog.strip_draw_probe;
+            let strip_draw_probe_t0 = strip_draw_probe_on.then(std::time::Instant::now);
+            let mut strip_draw_sample = StripDrawProbeSample::default();
             let strip_probe = if !tog.strips && !strips.is_empty() {
                 let cell_window = cell_cull::CellWindow::from_globals(g.floor_cell, g.floor_window, g.floor_centre, 0.0);
                 let grass_lattice = cam.grass.map(|gr| gr.moves.iter().map(|mv| (mv[0] * mv[0] + mv[1] * mv[1] + mv[2] * mv[2]).sqrt()).fold(0.0, f32::max));
@@ -4784,6 +4852,14 @@ impl Renderer {
                                     if let (Some(m), Some(pipeline)) = (batch.members.first().and_then(|&first| statics.get(first)), pipeline) {
                                         strip_cull_probe.0 += would_cull;
                                         strip_cull_probe.1 += batch.members.len();
+                                        if strip_draw_probe_on {
+                                            strip_draw_sample.static_candidates = strip_draw_sample.static_candidates.saturating_add(batch.members.len() as u64);
+                                            strip_draw_sample.batch_draws = strip_draw_sample.batch_draws.saturating_add(1);
+                                            let indices = u64::from(batch.index_count);
+                                            strip_draw_sample.submitted_indices = strip_draw_sample.submitted_indices.saturating_add(indices);
+                                            strip_draw_sample.max_draw_indices = strip_draw_sample.max_draw_indices.max(indices);
+                                            strip_draw_sample.triangles = strip_draw_sample.triangles.saturating_add(u64::from(batch.index_count / 3));
+                                        }
                                         state.pipeline(pass, pipeline);
                                         state.group(pass, 1, m.texture.group(smooth));
                                         pass.set_vertex_buffer(0, batch.vbuf.slice(..));
@@ -4797,12 +4873,25 @@ impl Renderer {
                                     }
                                 }
                             }
+                            if strip_draw_probe_on {
+                                strip_draw_sample.batch_fallbacks = strip_draw_sample.batch_fallbacks.saturating_add(1);
+                            }
                         }
                         let &(base, is_sky, i) = &strips[strip_index];
+                        if strip_draw_probe_on {
+                            if is_sky {
+                                strip_draw_sample.sky_candidates = strip_draw_sample.sky_candidates.saturating_add(1);
+                            } else {
+                                strip_draw_sample.static_candidates = strip_draw_sample.static_candidates.saturating_add(1);
+                            }
+                        }
                         // (a stage strip the camera cannot see is not drawn either: base 0 is the stage's meshes,
                         // and `visible[i]` is that mesh's bit — base 0 is always a static, so `i` is its index;
                         // round 54: test it before acquiring the mesh reference)
                         if base == 0 && !visible[i] {
+                            if strip_draw_probe_on {
+                                strip_draw_sample.visibility_skips = strip_draw_sample.visibility_skips.saturating_add(1);
+                            }
                             strip_index += 1;
                             continue;
                         }
@@ -4826,6 +4915,9 @@ impl Renderer {
                                 if culled {
                                     strip_cull_probe.0 += 1;
                                     if apply_strip_cell_cull {
+                                        if strip_draw_probe_on {
+                                            strip_draw_sample.cell_cull_skips = strip_draw_sample.cell_cull_skips.saturating_add(1);
+                                        }
                                         strip_index += 1;
                                         continue;
                                     }
@@ -4857,6 +4949,17 @@ impl Renderer {
                         pass.set_vertex_buffer(0, m.vbuf.slice(..));
                         pass.set_index_buffer(m.ibuf.slice(..), wgpu::IndexFormat::Uint32);
                         let draw_count = if is_sky { m.kept.get() } else { m.count };
+                        if strip_draw_probe_on {
+                            if is_sky {
+                                strip_draw_sample.sky_draws = strip_draw_sample.sky_draws.saturating_add(1);
+                            } else {
+                                strip_draw_sample.static_draws = strip_draw_sample.static_draws.saturating_add(1);
+                            }
+                            let indices = u64::from(draw_count);
+                            strip_draw_sample.submitted_indices = strip_draw_sample.submitted_indices.saturating_add(indices);
+                            strip_draw_sample.max_draw_indices = strip_draw_sample.max_draw_indices.max(indices);
+                            strip_draw_sample.triangles = strip_draw_sample.triangles.saturating_add(u64::from(draw_count / 3));
+                        }
                         pass.draw_indexed(0..draw_count, 0, 0..1);
                         stats.draw_calls += 1;
                         calls.strips += 1;
@@ -4882,6 +4985,12 @@ impl Renderer {
             };
             // (ledger 89: aggregate, one line per second — the per-frame line flooded
             // the ledger88 log with 17,838 lines)
+            if strip_draw_probe_on && !tog.strips && !strips.is_empty() {
+                if let Some(t0) = strip_draw_probe_t0 {
+                    strip_draw_sample.cpu_us = t0.elapsed().as_micros().min(u64::MAX as u128) as u64;
+                }
+                self.strip_cull_split.record_draw_probe(strip_draw_sample);
+            }
             self.strip_cull_split.record(strip_probe.0, strip_probe.1, strip_probe.2.as_micros());
             if let Some(line) = self.strip_cull_split.check_flush(std::time::Instant::now()) {
                 log::info!("{line}");
@@ -5802,7 +5911,7 @@ fn fill_early_flags<'a>(stack: &'a mut [bool; EARLY_STACK_CAP], overflow: &'a mu
 mod stage_submit_tests {
     use super::{
         nanos_to_us, shadow_picture_key_change_reasons, stage_visibility_hint, PrepVisiblePath, PrepVisibleSplit, ShadowPictureDrawCounts, ShadowPictureKey, ShadowPictureProbe, ShadowScissorSplit,
-        StripCullSplit, SubmitSplit,
+        StripCullSplit, StripDrawProbeSample, SubmitSplit,
     };
     use std::time::Duration;
 
@@ -5872,6 +5981,84 @@ mod stage_submit_tests {
         assert!(line.contains("culled=70.0 of 100.0"), "{line}");
         assert!(line.contains("strip_cull_us=30.0/frame"), "{line}");
         assert_eq!(s.frames, 0);
+    }
+
+    #[test]
+    fn strip_draw_probe_flush_emits_averages_and_resets() {
+        let mut s = StripCullSplit::default();
+        let t0 = std::time::Instant::now();
+        s.record_draw_probe(StripDrawProbeSample {
+            static_candidates: 10,
+            sky_candidates: 4,
+            batch_draws: 1,
+            static_draws: 2,
+            sky_draws: 3,
+            visibility_skips: 2,
+            cell_cull_skips: 1,
+            batch_fallbacks: 1,
+            submitted_indices: 90,
+            max_draw_indices: 60,
+            triangles: 30,
+            cpu_us: 100,
+        });
+        s.record_draw_probe(StripDrawProbeSample {
+            static_candidates: 6,
+            sky_candidates: 2,
+            batch_draws: 1,
+            static_draws: 0,
+            sky_draws: 1,
+            visibility_skips: 0,
+            cell_cull_skips: 3,
+            batch_fallbacks: 0,
+            submitted_indices: 60,
+            max_draw_indices: 45,
+            triangles: 20,
+            cpu_us: 200,
+        });
+        assert!(s.check_flush(t0).is_none());
+        assert!(s.check_flush(t0 + std::time::Duration::from_millis(500)).is_none());
+        let line = s.check_flush(t0 + std::time::Duration::from_millis(1000)).expect("probe window flush");
+        assert!(line.starts_with("strip-draw-probe: 1s summary frames=2"), "{line}");
+        for want in [
+            "static_candidates=8.0/frame",
+            "sky_candidates=3.0/frame",
+            "batch_draws=1.0/frame",
+            "static_draws=1.0/frame",
+            "sky_draws=2.0/frame",
+            "visibility_skips=1.0/frame",
+            "cell_cull_skips=2.0/frame",
+            "batch_fallbacks=0.5/frame",
+            "indices=75.0/frame",
+            "max_draw_indices=60",
+            "triangles=25.0/frame",
+            "cpu_us=150.0/frame",
+        ] {
+            assert!(line.contains(want), "{want} in {line}");
+        }
+        assert_eq!(s.probe_frames, 0);
+        assert_eq!(s.probe.submitted_indices, 0);
+        assert_eq!(s.probe.max_draw_indices, 0);
+    }
+
+    #[test]
+    fn strip_draw_probe_saturates_totals() {
+        let mut s = StripCullSplit::default();
+        let sample = StripDrawProbeSample { static_candidates: u64::MAX, submitted_indices: u64::MAX, max_draw_indices: u64::MAX, cpu_us: u64::MAX, ..Default::default() };
+        s.record_draw_probe(sample);
+        s.record_draw_probe(sample);
+        assert_eq!(s.probe_frames, 2);
+        assert_eq!(s.probe.static_candidates, u64::MAX);
+        assert_eq!(s.probe.submitted_indices, u64::MAX);
+        assert_eq!(s.probe.max_draw_indices, u64::MAX);
+        assert_eq!(s.probe.cpu_us, u64::MAX);
+    }
+
+    #[test]
+    fn strip_draw_probe_without_samples_emits_no_line() {
+        let mut s = StripCullSplit::default();
+        let t0 = std::time::Instant::now();
+        assert!(s.check_flush(t0).is_none());
+        assert!(s.check_flush(t0 + std::time::Duration::from_secs(2)).is_none());
     }
 
     #[test]

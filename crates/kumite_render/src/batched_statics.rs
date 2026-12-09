@@ -519,7 +519,7 @@ mod floor_shadow_mega_tests {
         assert_eq!(plan.batches[0].members, (0..6).collect::<Vec<_>>());
         assert_eq!(plan.loose, vec![6, 7]);
 
-        let mut expected_vertices = Vec::new();
+        let mut expected_vertices: Vec<u8> = Vec::new();
         for _ in 0..6 {
             expected_vertices.extend_from_slice(bytemuck::cast_slice(&triangle));
         }

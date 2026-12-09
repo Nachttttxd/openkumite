@@ -219,6 +219,10 @@ pub struct PassToggles {
     /// Opt-in (ledger 93): aggregate shadow-picture cache decisions and mask
     /// submissions. This probe does not alter the rendering path.
     pub shadow_picture_probe: bool,
+    /// Opt-in (ledger 96): count main-stage strip candidates, skips,
+    /// merged and individual draws, submitted indices, triangles and CPU time.
+    /// Instrumentation only; does not change the strips rendering path.
+    pub strip_draw_probe: bool,
 }
 
 impl Default for PassToggles {
@@ -250,6 +254,7 @@ impl Default for PassToggles {
             skinned_pipeline_same_layout: false,
             ttt_frag_fast: false,
             shadow_picture_probe: false,
+            strip_draw_probe: false,
         }
     }
 }
@@ -288,6 +293,7 @@ impl PassToggles {
                 "skinned_pipeline_same_layout" => t.skinned_pipeline_same_layout = true,
                 "ttt_frag_fast" => t.ttt_frag_fast = true,
                 "shadow_picture_probe" => t.shadow_picture_probe = true,
+                "strip_draw_probe" => t.strip_draw_probe = true,
                 other => return Err(format!("unknown pass {other:?}")),
             }
         }
@@ -339,6 +345,7 @@ impl PassToggles {
             ("ttt_frag_fast", self.ttt_frag_fast),
             ("no_floor_shadow_mega_batches", !self.floor_shadow_mega_batches),
             ("shadow_picture_probe", self.shadow_picture_probe),
+            ("strip_draw_probe", self.strip_draw_probe),
         ];
         all.iter().filter(|(_, on)| *on).map(|(name, _)| *name).collect()
     }
@@ -450,6 +457,21 @@ mod fast_static_cell_ops_toggle_tests {
         let composed = PassToggles::parse("strips, shadow_picture_probe").expect("known toggles");
         assert!(composed.strips && composed.shadow_picture_probe);
         assert_eq!(composed.active_names(), vec!["strips", "shadow_picture_probe"]);
+    }
+
+    #[test]
+    fn strip_draw_probe_is_opt_in_and_composes() {
+        let default = PassToggles::default();
+        assert!(!default.strip_draw_probe);
+        assert!(default.active_names().is_empty());
+        let enabled = PassToggles::parse("strip_draw_probe").expect("known toggle");
+        assert!(enabled.strip_draw_probe);
+        assert_eq!(enabled.active_names(), vec!["strip_draw_probe"]);
+        let composed = PassToggles::parse("strips, strip_draw_probe").expect("known toggles");
+        assert!(composed.strips);
+        assert!(composed.strip_draw_probe);
+        assert_eq!(composed.active_names(), vec!["strips", "strip_draw_probe"]);
+        assert!(PassToggles::parse("strip_draw_probee").is_err());
     }
 }
 
