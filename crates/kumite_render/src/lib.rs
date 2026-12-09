@@ -4847,7 +4847,14 @@ impl Renderer {
                 let batch_cull = (!(tog.no_cull || tog.no_cell_cull)).then_some(&frame_cull);
                 for (blend, pipeline) in [(0, pipeline), (5, pipeline), (4, full)] {
                     draw_state.pipeline(&mut pass, pipeline);
-                    binder.reset();
+                    // (ledger 103, DeepSeek, opt-in: group 2 goes through the
+                    // DrawState cache below, so the blend 0 -> 5 -> 4
+                    // same-drum-pipeline boundaries can skip a redundant
+                    // spin-group re-bind; default off keeps the per-blend
+                    // `binder.reset()` exactly as before)
+                    if !tog.main_batch_spin_dedup {
+                        binder.reset();
+                    }
                     let previous_group = if blend == 5 { self.previous.as_ref().map(|p| if plain_gamma { &p.2 } else { &p.1 }) } else { None };
                     // (round 32, DeepSeek ordered-planner job: with the ordered plan
                     // built, this bucket's batches and loose statics draw interleaved
@@ -4937,7 +4944,16 @@ impl Renderer {
                         // (a sky mesh's turn: its own matrix, or the identity when it never moves)
                         if !is_statics {
                             let g = self.spin_group(m);
-                            if binder.needs(g) {
+                            // (ledger 103 opt-in: through the DrawState cache,
+                            // mirroring the strips pass; a pipeline change
+                            // invalidates the cache, so cross-order and
+                            // cross-pipeline binds still emit. The sky-first
+                            // pre-pass bypasses this cache, so the first
+                            // main-batch bind still emits. Default off keeps
+                            // `binder.needs()`.)
+                            if tog.main_batch_spin_dedup {
+                                draw_state.group(&mut pass, 2, g);
+                            } else if binder.needs(g) {
                                 pass.set_bind_group(2, g, &[]);
                             }
                         }

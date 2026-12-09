@@ -258,6 +258,15 @@ pub struct PassToggles {
     /// `soft_shadows` change, bypass) always redraws. NOT visually
     /// identical on skip frames. Default off.
     pub alternate_shadows: bool,
+    /// Opt-in (ledger 103, DeepSeek): in the main batch loop, bind the
+    /// sky spin group (group 2) through the pass-local `DrawState`
+    /// cache instead of a `SpinBinder` reset at every blend. Blend
+    /// 0 -> 5 -> 4 share the drum pipeline for sky, so an identical
+    /// spin group (typically the identity) need not re-bind at each
+    /// blend boundary; a pipeline change invalidates the cache, so
+    /// cross-order and cross-pipeline binds still emit (mirrors the
+    /// strips pass). Draws/order/state unchanged. Default off.
+    pub main_batch_spin_dedup: bool,
 }
 
 impl Default for PassToggles {
@@ -296,6 +305,7 @@ impl Default for PassToggles {
             strip_fallback_cull_cache: false,
             render_scale_probe: false,
             alternate_shadows: false,
+            main_batch_spin_dedup: false,
         }
     }
 }
@@ -341,6 +351,7 @@ impl PassToggles {
                 "strip_fallback_cull_cache" => t.strip_fallback_cull_cache = true,
                 "render_scale_probe" => t.render_scale_probe = true,
                 "alternate_shadows" => t.alternate_shadows = true,
+                "main_batch_spin_dedup" => t.main_batch_spin_dedup = true,
                 other => return Err(format!("unknown pass {other:?}")),
             }
         }
@@ -399,6 +410,7 @@ impl PassToggles {
             ("strip_fallback_cull_cache", self.strip_fallback_cull_cache),
             ("render_scale_probe", self.render_scale_probe),
             ("alternate_shadows", self.alternate_shadows),
+            ("main_batch_spin_dedup", self.main_batch_spin_dedup),
         ];
         all.iter().filter(|(_, on)| *on).map(|(name, _)| *name).collect()
     }
@@ -615,6 +627,23 @@ mod fast_static_cell_ops_toggle_tests {
         assert!(composed.shadow_picture_probe && composed.alternate_shadows);
         assert_eq!(composed.active_names(), vec!["shadow_picture_probe", "alternate_shadows"]);
         assert!(PassToggles::parse("alternate_shadowss").is_err());
+    }
+
+    #[test]
+    fn main_batch_spin_dedup_is_opt_in_and_composes() {
+        let default = PassToggles::default();
+        assert!(!default.main_batch_spin_dedup);
+        assert!(default.active_names().is_empty());
+        let enabled = PassToggles::parse("main_batch_spin_dedup").expect("known toggle");
+        assert!(enabled.main_batch_spin_dedup);
+        assert_eq!(enabled.active_names(), vec!["main_batch_spin_dedup"]);
+        let composed = PassToggles::parse("fast_static_cell_ops, main_batch_spin_dedup, ordered").expect("known toggles");
+        assert!(composed.fast_static_cell_ops && composed.main_batch_spin_dedup && composed.ordered);
+        let names = composed.active_names();
+        assert!(names.contains(&"main_batch_spin_dedup"));
+        assert!(names.contains(&"fast_static_cell_ops"));
+        assert!(names.contains(&"ordered"));
+        assert!(PassToggles::parse("main_batch_spin_dedupp").is_err());
     }
 
     #[test]

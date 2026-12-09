@@ -166,6 +166,35 @@ mod tests {
     }
 
     #[test]
+    fn main_batch_spin_dedup_skips_identity_across_same_pipeline_blends() {
+        // (ledger 103: mirror the main batch loop — sky blends 0/5/4 share
+        // the drum pipeline, so an identical spin group binds once; a
+        // different group binds; a cross-order pipeline change forgets
+        // group 2 so the next mesh rebinds)
+        let mut state = DrawState::default();
+        assert!(state.pipeline_changed(10)); // sky blend 0: drum
+        assert!(state.group_changed(2, 100)); // spin group (e.g. identity)
+        assert!(!state.pipeline_changed(10)); // sky blend 5: same drum
+        assert!(!state.group_changed(2, 100), "same spin group across same-pipeline blends is a no-op");
+        assert!(state.group_changed(2, 200), "a different spin group must bind");
+        assert!(!state.pipeline_changed(10)); // sky blend 4: full == drum
+        assert!(!state.group_changed(2, 200));
+        assert!(state.pipeline_changed(11), "cross-order pipeline change invalidates");
+        assert!(state.group_changed(2, 200), "pipeline change re-applies group 2");
+    }
+
+    #[test]
+    fn main_batch_spin_dedup_rebinds_nonadjacent_repeat_after_skip() {
+        let mut state = DrawState::default();
+        assert!(state.pipeline_changed(10));
+        assert!(state.group_changed(2, 100));
+        assert!(!state.group_changed(2, 100));
+        assert!(state.group_changed(2, 200));
+        assert!(state.group_changed(2, 100), "a non-adjacent repeat rebinds");
+        assert!(!state.group_changed(2, 100));
+    }
+
+    #[test]
     fn forget_bindings_preserves_pipeline_and_forgets_resources() {
         let mut state = DrawState::default();
         assert!(state.pipeline_changed(10));
