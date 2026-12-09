@@ -248,6 +248,10 @@ pub struct PassToggles {
     /// are unchanged; only duplicate CPU predicate work is skipped.
     /// Reuse counts surface in the `strip_draw_probe` line. Default off.
     pub strip_fallback_cull_cache: bool,
+    /// Opt-in (ledger 101, DeepSeek): log the effective render scale with
+    /// window and scene sizes at toggle-on, on `set_settings` and on
+    /// resize, deduplicated. Instrumentation only; default off.
+    pub render_scale_probe: bool,
 }
 
 impl Default for PassToggles {
@@ -284,6 +288,7 @@ impl Default for PassToggles {
             present_no_vsync: false,
             no_particle_shadows: false,
             strip_fallback_cull_cache: false,
+            render_scale_probe: false,
         }
     }
 }
@@ -327,6 +332,7 @@ impl PassToggles {
                 "present_no_vsync" => t.present_no_vsync = true,
                 "no_particle_shadows" => t.no_particle_shadows = true,
                 "strip_fallback_cull_cache" => t.strip_fallback_cull_cache = true,
+                "render_scale_probe" => t.render_scale_probe = true,
                 other => return Err(format!("unknown pass {other:?}")),
             }
         }
@@ -383,8 +389,61 @@ impl PassToggles {
             ("present_no_vsync", self.present_no_vsync),
             ("no_particle_shadows", self.no_particle_shadows),
             ("strip_fallback_cull_cache", self.strip_fallback_cull_cache),
+            ("render_scale_probe", self.render_scale_probe),
         ];
         all.iter().filter(|(_, on)| *on).map(|(name, _)| *name).collect()
+    }
+}
+
+/// Opt-in render-scale probe (ledger 101): log scale + window + scene size
+/// once when enabled and again whenever that triple actually changes
+/// (scale quantized to thousandths). Invalid scales report once per state
+/// transition. Disabled: `observe` returns `None` before touching state.
+/// Call from toggle/settings/resize paths, never per frame.
+#[derive(Debug, Default)]
+pub struct RenderScaleProbe {
+    enabled: bool,
+    last: Option<ScaleState>,
+    last_valid_milli: Option<i64>,
+    logged: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ScaleState {
+    Valid(i64, [u32; 2], [u32; 2]),
+    Invalid,
+}
+
+impl RenderScaleProbe {
+    pub fn new(enabled: bool) -> Self {
+        Self { enabled, ..Self::default() }
+    }
+
+    pub fn observe(&mut self, scale: f32, window: [u32; 2], scene: [u32; 2], context: &str) -> Option<String> {
+        if !self.enabled {
+            return None;
+        }
+        let state = if scale.is_finite() && scale > 0.0 { ScaleState::Valid((f64::from(scale) * 1000.0).round() as i64, window, scene) } else { ScaleState::Invalid };
+        if self.last == Some(state) {
+            return None;
+        }
+        self.last = Some(state);
+        self.logged = self.logged.saturating_add(1);
+        Some(match state {
+            ScaleState::Valid(milli, window, scene) => {
+                let note = match self.last_valid_milli {
+                    None => "initial".to_owned(),
+                    Some(prev) if prev == milli => "same scale".to_owned(),
+                    Some(prev) => format!("changed from {:.3}", prev as f64 / 1000.0),
+                };
+                self.last_valid_milli = Some(milli);
+                format!("render-scale-probe: scale={:.3} window={}x{} scene={}x{} ({note}) - {context}", milli as f64 / 1000.0, window[0], window[1], scene[0], scene[1])
+            }
+            ScaleState::Invalid => {
+                let was = self.last_valid_milli.map(|m| format!(" (was {:.3})", m as f64 / 1000.0)).unwrap_or_default();
+                format!("render-scale-probe: invalid scale {scale}{was} window={}x{} - {context}", window[0], window[1])
+            }
+        })
     }
 }
 
@@ -533,6 +592,31 @@ mod fast_static_cell_ops_toggle_tests {
         assert!(composed.strip_draw_probe && composed.strip_fallback_cull_cache);
         assert_eq!(composed.active_names(), vec!["strip_draw_probe", "strip_fallback_cull_cache"]);
         assert!(PassToggles::parse("strip_fallback_cull_cachee").is_err());
+    }
+
+    #[test]
+    fn render_scale_probe_is_opt_in_and_deduplicated() {
+        let default = PassToggles::default();
+        assert!(!default.render_scale_probe);
+        assert!(default.active_names().is_empty());
+        let enabled = PassToggles::parse("render_scale_probe").expect("known toggle");
+        assert!(enabled.render_scale_probe);
+        assert_eq!(enabled.active_names(), vec!["render_scale_probe"]);
+
+        let mut off = super::RenderScaleProbe::default();
+        assert_eq!(off.observe(0.25, [1280, 720], [320, 180], "init"), None);
+
+        let mut p = super::RenderScaleProbe::new(true);
+        let init = p.observe(0.25, [1280, 720], [320, 180], "init").expect("initial");
+        assert!(init.contains("scale=0.250") && init.contains("scene=320x180") && init.contains("(initial)"), "{init}");
+        assert_eq!(p.observe(0.2504, [1280, 720], [320, 180], "again"), None);
+        let resized = p.observe(0.25, [1920, 1080], [480, 270], "resize").expect("resize");
+        assert!(resized.contains("(same scale)") && resized.contains("scene=480x270"), "{resized}");
+        let changed = p.observe(0.5, [1920, 1080], [960, 540], "set_settings").expect("change");
+        assert!(changed.contains("changed from 0.250"), "{changed}");
+        let bad = p.observe(f32::NAN, [1920, 1080], [0, 0], "set_settings").expect("invalid");
+        assert!(bad.contains("invalid") && bad.contains("(was 0.500)"), "{bad}");
+        assert_eq!(p.observe(0.0, [1920, 1080], [0, 0], "again"), None);
     }
 
     #[test]

@@ -1888,6 +1888,8 @@ pub struct Renderer {
     shadow_picture_key: Option<ShadowPictureKey>,
     /// Opt-in CPU-only accounting; it owns no texture, buffer, or pipeline.
     shadow_picture_probe: ShadowPictureProbe,
+    /// Opt-in render-scale logging (ledger 101); owns no GPU resources.
+    render_scale_probe: diag::RenderScaleProbe,
     /// This frame's blob shadows ([`Renderer::set_blob_shadows`]).
     blobs: Vec<StaticVertex>,
     /// Scratch for [`Renderer::sort_mesh`] (round 26, [`sort_order::SortScratch`]: reused
@@ -2869,6 +2871,7 @@ impl Renderer {
             shadow_map_pipelines,
             shadow_picture_key: None,
             shadow_picture_probe: ShadowPictureProbe::default(),
+            render_scale_probe: diag::RenderScaleProbe::default(),
             blobs: Vec::new(),
             sort_scratch: Default::default(),
             sort_indices: Vec::new(),
@@ -2936,6 +2939,20 @@ impl Renderer {
             log::info!("render-scale: scale={} window={}x{}", s.scale, self.config.width, self.config.height);
         }
         self.settings = s;
+        self.observe_render_scale("set_settings");
+    }
+
+    /// Ledger 101 probe hook: scene size mirrors `scene_target`'s formula.
+    fn observe_render_scale(&mut self, context: &str) {
+        if !self.toggles.render_scale_probe {
+            return;
+        }
+        let scale = self.settings.scale;
+        let max = self.max_texture();
+        let scene = [((self.config.width as f32 * scale).round() as u32).clamp(1, max), ((self.config.height as f32 * scale).round() as u32).clamp(1, max)];
+        if let Some(line) = self.render_scale_probe.observe(scale, [self.config.width, self.config.height], scene, context) {
+            log::info!("{line}");
+        }
     }
 
     /// Passes to skip for a device bisect run ([`diag::PassToggles`]): default skips nothing.
@@ -2949,7 +2966,12 @@ impl Renderer {
                 surface.configure(&self.device, &self.config);
             }
         }
+        let probe_was = self.toggles.render_scale_probe;
         self.toggles = toggles;
+        if self.toggles.render_scale_probe != probe_was {
+            self.render_scale_probe = diag::RenderScaleProbe::new(self.toggles.render_scale_probe);
+            self.observe_render_scale("init (toggles)");
+        }
     }
 
     /// Select the old two-pass implementation only for an image-equivalence test.
@@ -3144,6 +3166,7 @@ impl Renderer {
         // (round 18: kept at the window size even with a surface — see the field's doc)
         self.offscreen = Some(make_offscreen(&self.device, &self.config));
         self.depth = make_depth(&self.device, &self.config);
+        self.observe_render_scale("resize");
     }
 
     /// The window's surface dropped (None: Android took the window away, the app in the background; draw nothing
