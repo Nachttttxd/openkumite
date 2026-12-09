@@ -276,6 +276,12 @@ pub struct PassToggles {
     /// no-ops and the blur still spreads from the stored picture.
     /// Default off.
     pub glow_footprint: bool,
+    /// Opt-in (ledger 105, DeepSeek): time each non-skipped `update_bones`
+    /// call (smooth-motion blend, exact-bytes compare/copy and the direct
+    /// write or queue push), split direct vs queued, reported beside
+    /// `WriteCounters`. Needs the profiler/logging on, like the counters it
+    /// rides with; no clock reads when off. Instrumentation only.
+    pub bone_write_probe: bool,
 }
 
 impl Default for PassToggles {
@@ -316,6 +322,7 @@ impl Default for PassToggles {
             alternate_shadows: false,
             main_batch_spin_dedup: false,
             glow_footprint: false,
+            bone_write_probe: false,
         }
     }
 }
@@ -363,6 +370,7 @@ impl PassToggles {
                 "alternate_shadows" => t.alternate_shadows = true,
                 "main_batch_spin_dedup" => t.main_batch_spin_dedup = true,
                 "glow_footprint" => t.glow_footprint = true,
+                "bone_write_probe" => t.bone_write_probe = true,
                 other => return Err(format!("unknown pass {other:?}")),
             }
         }
@@ -423,8 +431,66 @@ impl PassToggles {
             ("alternate_shadows", self.alternate_shadows),
             ("main_batch_spin_dedup", self.main_batch_spin_dedup),
             ("glow_footprint", self.glow_footprint),
+            ("bone_write_probe", self.bone_write_probe),
         ];
         all.iter().filter(|(_, on)| *on).map(|(name, _)| *name).collect()
+    }
+}
+
+impl PassToggles {
+    /// Record a bone write into `probe` when enabled; a no-op otherwise.
+    /// The renderer records through atomics instead (its update path takes
+    /// `&self`); this is the same accounting for direct callers/tests.
+    pub fn probe_bone_write(&self, probe: &mut BoneProbe, us: u64, bytes: u64, queued: bool) {
+        if self.bone_write_probe {
+            probe.record(us, bytes, queued);
+        }
+    }
+}
+
+/// Opt-in (ledger 105) timing/split of non-skipped bone updates, reported
+/// alongside `WriteCounters` (which already counts skipped/queued/direct).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct BoneProbe {
+    pub writes: u64,
+    pub bytes: u64,
+    pub queued: u64,
+    pub direct: u64,
+    pub total_us: u64,
+    pub max_us: u64,
+}
+
+impl BoneProbe {
+    pub fn record(&mut self, us: u64, bytes: u64, queued: bool) {
+        self.writes += 1;
+        self.bytes += bytes;
+        self.total_us += us;
+        self.max_us = self.max_us.max(us);
+        if queued {
+            self.queued += 1
+        } else {
+            self.direct += 1
+        }
+    }
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+    pub fn summary(&self, frames: u32) -> Option<String> {
+        if self.writes == 0 {
+            return None;
+        }
+        let n = f64::from(frames.max(1));
+        let per = |x: u64| x as f64 / n;
+        Some(format!(
+            "bone-write-probe per frame: {:.1} writes ({:.1} direct + {:.1} queued), {:.1} KB, avg {:.1} us max {} us per write, {:.2} ms/frame",
+            per(self.writes),
+            per(self.direct),
+            per(self.queued),
+            per(self.bytes) / 1024.0,
+            self.total_us as f64 / self.writes as f64,
+            self.max_us,
+            per(self.total_us) / 1000.0
+        ))
     }
 }
 
@@ -667,6 +733,39 @@ mod fast_static_cell_ops_toggle_tests {
         assert!(enabled.glow_footprint);
         assert_eq!(enabled.active_names(), vec!["glow_footprint"]);
         assert!(PassToggles::parse("glow_footprintt").is_err());
+    }
+
+    #[test]
+    fn bone_write_probe_is_opt_in_and_composes() {
+        let default = PassToggles::default();
+        assert!(!default.bone_write_probe);
+        assert!(default.active_names().is_empty());
+        let enabled = PassToggles::parse("bone_write_probe").expect("known toggle");
+        assert!(enabled.bone_write_probe);
+        assert_eq!(enabled.active_names(), vec!["bone_write_probe"]);
+        let composed = PassToggles::parse("shadow_picture_probe,bone_write_probe").expect("known toggles");
+        assert!(composed.shadow_picture_probe && composed.bone_write_probe);
+        assert_eq!(composed.active_names(), vec!["shadow_picture_probe", "bone_write_probe"]);
+        assert!(PassToggles::parse("bone_write_probe_typo").is_err());
+    }
+
+    #[test]
+    fn bone_write_probe_records_split_timing_and_resets() {
+        let off = PassToggles::default();
+        let mut probe = super::BoneProbe::default();
+        off.probe_bone_write(&mut probe, 10, 128, false);
+        assert_eq!(probe, super::BoneProbe::default());
+        assert!(probe.summary(60).is_none());
+        let on = PassToggles::parse("bone_write_probe").expect("known toggle");
+        on.probe_bone_write(&mut probe, 10, 128, false);
+        on.probe_bone_write(&mut probe, 30, 272, true);
+        assert_eq!((probe.writes, probe.direct, probe.queued, probe.bytes, probe.total_us, probe.max_us), (2, 1, 1, 400, 40, 30));
+        let s = probe.summary(2).expect("writes recorded");
+        assert!(s.contains("1.0 writes (0.5 direct + 0.5 queued)"), "{s}");
+        assert!(s.contains("avg 20.0 us max 30 us"), "{s}");
+        assert!(probe.summary(0).is_some());
+        probe.reset();
+        assert_eq!(probe, super::BoneProbe::default());
     }
 
     #[test]
@@ -999,13 +1098,15 @@ pub struct WriteCounters {
     pub bone_direct: u64,
     /// GPU copies recorded for queued bone writes (0 on the direct default).
     pub bone_copies: u64,
+    /// Ledger 105 probe window (zero unless `bone_write_probe` + profiler).
+    pub bone_probe: BoneProbe,
 }
 
 impl WriteCounters {
     pub fn summary(&self, frames: u32) -> String {
         let n = f64::from(frames.max(1));
         let per = |x: u64| x as f64 / n;
-        format!(
+        let mut base = format!(
             "queue writes per frame: {:.1} direct buffer + {:.1} queued ({:.1} KB) + {:.1} texture rects, {:.1} mip rebuilds ({:.1} levels); {:.1} unchanged spin matrices skipped; bones {:.1} skipped + {:.1} queued + {:.1} direct + {:.1} copies",
             per(self.direct),
             per(self.queued),
@@ -1018,7 +1119,12 @@ impl WriteCounters {
             per(self.bone_queued),
             per(self.bone_direct),
             per(self.bone_copies)
-        )
+        );
+        if let Some(probe) = self.bone_probe.summary(frames) {
+            base.push_str("; ");
+            base.push_str(&probe);
+        }
+        base
     }
 }
 
@@ -1181,12 +1287,14 @@ mod tests {
             bone_queued: 50,
             bone_direct: 10,
             bone_copies: 20,
+            bone_probe: BoneProbe { writes: 20, bytes: 20_480, queued: 10, direct: 10, total_us: 400, max_us: 50 },
         };
         let s = c.summary(10);
         assert!(
             s.contains("2.0 direct buffer + 10.0 queued (2.0 KB) + 1.0 texture rects, 0.5 mip rebuilds (4.0 levels); 3.0 unchanged spin matrices skipped; bones 4.0 skipped + 5.0 queued + 1.0 direct + 2.0 copies"),
             "{s}"
         );
+        assert!(s.contains("bone-write-probe per frame: 2.0 writes (1.0 direct + 1.0 queued)"), "{s}");
         assert!(WriteCounters::default().summary(0).contains("0.0 direct"));
     }
 

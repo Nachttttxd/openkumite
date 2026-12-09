@@ -114,6 +114,12 @@ struct WriteCounts {
     bone_queued: AtomicU64,
     bone_direct: AtomicU64,
     bone_copies: AtomicU64,
+    probe_writes: AtomicU64,
+    probe_bytes: AtomicU64,
+    probe_queued: AtomicU64,
+    probe_direct: AtomicU64,
+    probe_total_us: AtomicU64,
+    probe_max_us: AtomicU64,
 }
 
 /// What one `update_bones` call did (round 31): the exact bytes were already
@@ -3625,6 +3631,9 @@ impl Renderer {
     }
 
     fn update_bones_impl(&self, model: &SkinnedModel, bones: &[Mat4], background: bool) -> BoneWrite {
+        // Ledger 105: clock only when probe + profiler (the counters' window).
+        #[cfg(not(target_arch = "wasm32"))]
+        let probe_t0 = (self.toggles.bone_write_probe && self.profiler.is_some()).then(std::time::Instant::now);
         let n = bones.len().min(MAX_BONES - 1);
         let (step, k) = self.motion;
         // Materialise the bytes to send: the smooth-motion blend, or the
@@ -3671,6 +3680,8 @@ impl Renderer {
                 self.count(|c| {
                     c.bone_direct.fetch_add(1, Relaxed);
                 });
+                #[cfg(not(target_arch = "wasm32"))]
+                self.record_bone_probe(probe_t0, len, false);
                 return BoneWrite::Direct { bytes: len };
             }
         };
@@ -3679,13 +3690,33 @@ impl Renderer {
             self.count(|c| {
                 c.bone_queued.fetch_add(1, Relaxed);
             });
+            #[cfg(not(target_arch = "wasm32"))]
+            self.record_bone_probe(probe_t0, len, true);
             return BoneWrite::Queued { bytes: len };
         }
         self.queue.write_buffer(&model.bones, 0, bytes);
         self.count(|c| {
             c.bone_direct.fetch_add(1, Relaxed);
         });
+        #[cfg(not(target_arch = "wasm32"))]
+        self.record_bone_probe(probe_t0, len, false);
         BoneWrite::Direct { bytes: len }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn record_bone_probe(&self, t0: Option<std::time::Instant>, bytes: usize, queued: bool) {
+        let Some(t0) = t0 else { return };
+        let us = t0.elapsed().as_micros() as u64;
+        let c = &self.counts;
+        c.probe_writes.fetch_add(1, Relaxed);
+        c.probe_bytes.fetch_add(bytes as u64, Relaxed);
+        if queued {
+            c.probe_queued.fetch_add(1, Relaxed);
+        } else {
+            c.probe_direct.fetch_add(1, Relaxed);
+        }
+        c.probe_total_us.fetch_add(us, Relaxed);
+        c.probe_max_us.fetch_max(us, Relaxed);
     }
 
     /// Queue bone `bytes` for `dst` to be copied in when the frame's encoder
@@ -3931,6 +3962,14 @@ impl Renderer {
             bone_queued: c.bone_queued.swap(0, Relaxed),
             bone_direct: c.bone_direct.swap(0, Relaxed),
             bone_copies: c.bone_copies.swap(0, Relaxed),
+            bone_probe: diag::BoneProbe {
+                writes: c.probe_writes.swap(0, Relaxed),
+                bytes: c.probe_bytes.swap(0, Relaxed),
+                queued: c.probe_queued.swap(0, Relaxed),
+                direct: c.probe_direct.swap(0, Relaxed),
+                total_us: c.probe_total_us.swap(0, Relaxed),
+                max_us: c.probe_max_us.swap(0, Relaxed),
+            },
         }
     }
 
