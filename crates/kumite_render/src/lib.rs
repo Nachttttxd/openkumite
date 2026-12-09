@@ -614,6 +614,50 @@ struct ShadowPictureKey {
     models: Vec<(u64, u64)>,
 }
 
+/// Opt-in alternate-frame shadow-picture updates (ledger 102, DeepSeek
+/// state machine adapted to the real cache): the existing key cache
+/// already skips unchanged frames for free, so this only defers a
+/// *changed* redraw by one eligible frame. The caller must not commit
+/// the new key on a skip (the existing commit is redraw-gated), so the
+/// next eligible frame redraws. `due` flips once per eligible,
+/// non-bypass frame — cache hits count as the skip frame — and an
+/// invalidated key (`shadow_picture_key == None`: first frame,
+/// `soft_shadows` recreation, bypass) always redraws immediately.
+#[derive(Debug)]
+struct AlternateShadows {
+    due: bool,
+}
+impl Default for AlternateShadows {
+    fn default() -> Self {
+        Self { due: true }
+    }
+}
+impl AlternateShadows {
+    fn reset(&mut self) {
+        self.due = true;
+    }
+    /// Returns `(redraw, alternate_skip)`. Call exactly once per frame
+    /// at the shadow-picture decision; `needed` is the existing
+    /// key-diff decision, `ineligible_or_bypass` covers no shadow
+    /// picture this frame or the `shadow_picture` bisect skip.
+    fn decide(&mut self, enabled: bool, ineligible_or_bypass: bool, needed: bool, invalidated: bool) -> (bool, bool) {
+        if !enabled || ineligible_or_bypass {
+            self.due = true;
+            return (needed, false);
+        }
+        let due = self.due;
+        self.due = !due;
+        if needed && invalidated {
+            self.due = false;
+            return (true, false);
+        }
+        if needed && !due {
+            return (false, true);
+        }
+        (needed, false)
+    }
+}
+
 /// Model-key reasons are a classification, not an exclusive per-redraw total:
 /// a globals change may coincide with either model reason. Identity/order and
 /// revision are mutually exclusive: revisions are compared only when the
@@ -658,6 +702,7 @@ struct ShadowPictureProbe {
     ineligible: u64,
     redraws: u64,
     cache_hits: u64,
+    alternate_skips: u64,
     bypass: u64,
     key_first_invalidated: u64,
     key_globals_changed: u64,
@@ -695,6 +740,7 @@ impl ShadowPictureProbe {
         eligible: bool,
         bypass: bool,
         redraw: bool,
+        alternate_skip: bool,
         old_key: Option<&ShadowPictureKey>,
         new_key: Option<&ShadowPictureKey>,
         target_side: u32,
@@ -739,7 +785,13 @@ impl ShadowPictureProbe {
             return;
         }
         if !redraw {
-            self.cache_hits += 1;
+            // An alternate-frame deferral is not a cache hit: the key
+            // changed and the picture is one frame stale.
+            if alternate_skip {
+                self.alternate_skips += 1;
+            } else {
+                self.cache_hits += 1;
+            }
             return;
         }
 
@@ -771,7 +823,7 @@ impl ShadowPictureProbe {
         let redraws = self.redraws.max(1) as f64;
         let eligible = self.eligible.max(1) as f64;
         format!(
-            "shadow-picture-probe: 1s summary window_source={} window_partial={} window_deferred={} submitted={} eligible={} ineligible={} redraws={} cache_hits={} bypass={} key_first_invalidated={} key_globals={} key_model_identity_order={} key_model_revision={} mask_draws={} draws_per_redraw={:.2} mask_indices={} indices_per_redraw={:.1} max_indices_per_draw={} max_draws_per_redraw={} max_indices_per_redraw={} shadow_models_total={} shadow_models_per_eligible={:.2} max_shadow_models={} channel_cap={} eligible_over_cap={} over_cap_redraws={} truncated_models={} target_side_last={} target_side_128={} target_side_1024={} target_side_2048={} target_side_other={} soft_shadows_last={} soft_on={} soft_off={}",
+            "shadow-picture-probe: 1s summary window_source={} window_partial={} window_deferred={} submitted={} eligible={} ineligible={} redraws={} cache_hits={} alternate_skips={} bypass={} key_first_invalidated={} key_globals={} key_model_identity_order={} key_model_revision={} mask_draws={} draws_per_redraw={:.2} mask_indices={} indices_per_redraw={:.1} max_indices_per_draw={} max_draws_per_redraw={} max_indices_per_redraw={} shadow_models_total={} shadow_models_per_eligible={:.2} max_shadow_models={} channel_cap={} eligible_over_cap={} over_cap_redraws={} truncated_models={} target_side_last={} target_side_128={} target_side_1024={} target_side_2048={} target_side_other={} soft_shadows_last={} soft_on={} soft_off={}",
             if self.gpu_window_start.is_some() { "gpu-anchor" } else { "local" },
             self.window_partial,
             self.window_deferred,
@@ -780,6 +832,7 @@ impl ShadowPictureProbe {
             self.ineligible,
             self.redraws,
             self.cache_hits,
+            self.alternate_skips,
             self.bypass,
             self.key_first_invalidated,
             self.key_globals_changed,
@@ -1888,6 +1941,8 @@ pub struct Renderer {
     shadow_picture_key: Option<ShadowPictureKey>,
     /// Opt-in CPU-only accounting; it owns no texture, buffer, or pipeline.
     shadow_picture_probe: ShadowPictureProbe,
+    /// Opt-in alternate-frame shadow-picture parity (ledger 102).
+    alternate_shadows: AlternateShadows,
     /// Opt-in render-scale logging (ledger 101); owns no GPU resources.
     render_scale_probe: diag::RenderScaleProbe,
     /// This frame's blob shadows ([`Renderer::set_blob_shadows`]).
@@ -2871,6 +2926,7 @@ impl Renderer {
             shadow_map_pipelines,
             shadow_picture_key: None,
             shadow_picture_probe: ShadowPictureProbe::default(),
+            alternate_shadows: AlternateShadows::default(),
             render_scale_probe: diag::RenderScaleProbe::default(),
             blobs: Vec::new(),
             sort_scratch: Default::default(),
@@ -2959,6 +3015,9 @@ impl Renderer {
     pub fn set_toggles(&mut self, toggles: diag::PassToggles) {
         if self.toggles.shadow_picture_probe != toggles.shadow_picture_probe {
             self.shadow_picture_probe = ShadowPictureProbe::default();
+        }
+        if self.toggles.alternate_shadows != toggles.alternate_shadows {
+            self.alternate_shadows.reset();
         }
         if self.toggles.present_no_vsync != toggles.present_no_vsync {
             self.config.present_mode = present_mode_for(self.settings.vsync, toggles.present_no_vsync);
@@ -5206,7 +5265,9 @@ impl Renderer {
             // texture, even if the old key happened to match before the bypass.
             self.shadow_picture_key = None;
         }
-        let redraw_shadow_picture = !tog.shadow_picture && shadow_key.as_ref().is_some_and(|key| self.shadow_picture_key.as_ref() != Some(key));
+        let shadow_picture_needed = !tog.shadow_picture && shadow_key.as_ref().is_some_and(|key| self.shadow_picture_key.as_ref() != Some(key));
+        let (redraw_shadow_picture, alternate_shadow_skip) =
+            self.alternate_shadows.decide(tog.alternate_shadows, tog.shadow_picture || shadow_key.is_none(), shadow_picture_needed, self.shadow_picture_key.is_none());
         if redraw_shadow_picture {
             let view = self.shadow_map.create_view(&Default::default());
             let timestamp_writes = timestamp_queries.as_ref().map(|queries| {
@@ -5824,6 +5885,7 @@ impl Renderer {
                 eligible,
                 tog.shadow_picture,
                 redraw_shadow_picture,
+                alternate_shadow_skip,
                 self.shadow_picture_key.as_ref(),
                 shadow_key.as_ref(),
                 self.shadow_map.width(),
@@ -6069,8 +6131,8 @@ fn fill_early_flags<'a>(stack: &'a mut [bool; EARLY_STACK_CAP], overflow: &'a mu
 #[cfg(test)]
 mod stage_submit_tests {
     use super::{
-        nanos_to_us, shadow_picture_key_change_reasons, stage_visibility_hint, PrepVisiblePath, PrepVisibleSplit, ShadowPictureDrawCounts, ShadowPictureKey, ShadowPictureProbe, ShadowScissorSplit,
-        StripCullSplit, StripDrawProbeSample, SubmitSplit,
+        nanos_to_us, shadow_picture_key_change_reasons, stage_visibility_hint, AlternateShadows, PrepVisiblePath, PrepVisibleSplit, ShadowPictureDrawCounts, ShadowPictureKey, ShadowPictureProbe,
+        ShadowScissorSplit, StripCullSplit, StripDrawProbeSample, SubmitSplit,
     };
     use std::time::Duration;
 
@@ -6279,7 +6341,7 @@ mod stage_submit_tests {
         assert!(p.check_flush(t0, None, false).is_none(), "empty initial window opens without a line");
 
         let key = shadow_probe_key([1; 6], vec![(10, 20)]);
-        p.record_frame(true, false, true, None, Some(&key), 128, false, 5, 4);
+        p.record_frame(true, false, true, false, None, Some(&key), 128, false, 5, 4);
         let mut draws = ShadowPictureDrawCounts::default();
         draws.record(17);
         draws.record(9);
@@ -6287,7 +6349,7 @@ mod stage_submit_tests {
         assert!(p.check_flush(t0 + Duration::from_millis(999), None, false).is_none());
         let line = p.check_flush(t0 + Duration::from_secs(1), None, false).expect("one-second summary");
         assert!(line.starts_with("shadow-picture-probe: 1s summary window_source=local window_partial=false window_deferred=false submitted=1"), "{line}");
-        assert!(line.contains("eligible=1 ineligible=0 redraws=1 cache_hits=0 bypass=0"), "{line}");
+        assert!(line.contains("eligible=1 ineligible=0 redraws=1 cache_hits=0 alternate_skips=0 bypass=0"), "{line}");
         assert!(line.contains("mask_draws=2 draws_per_redraw=2.00 mask_indices=26 indices_per_redraw=26.0"), "{line}");
         assert!(line.contains("max_indices_per_draw=17 max_draws_per_redraw=2 max_indices_per_redraw=26"), "{line}");
         assert!(line.contains("eligible_over_cap=1 over_cap_redraws=1 truncated_models=1"), "{line}");
@@ -6306,7 +6368,7 @@ mod stage_submit_tests {
         let gpu1 = t0 + Duration::from_secs(1);
         let key = shadow_probe_key([1; 6], vec![]);
         assert!(p.check_flush(t0, Some(gpu0), false).is_none(), "initial GPU anchor only opens the window");
-        p.record_frame(true, false, true, None, Some(&key), 128, false, 0, 4);
+        p.record_frame(true, false, true, false, None, Some(&key), 128, false, 0, 4);
         assert!(p.check_flush(t0 + Duration::from_secs(2), None, true).is_none(), "busy callback lock is never waited on");
         let line = p.check_flush(t0 + Duration::from_secs(2), Some(gpu1), false).expect("GPU window advance flushes");
         assert!(line.contains("submitted=1 eligible=1 ineligible=0 redraws=1"), "{line}");
@@ -6329,9 +6391,9 @@ mod stage_submit_tests {
         assert!(!reasons.model_revision, "revision is classified only for an unchanged identity sequence");
 
         let mut p = ShadowPictureProbe::default();
-        p.record_frame(true, false, true, None, Some(&old), 128, false, 0, 4);
-        p.record_frame(true, false, true, Some(&old), Some(&globals_and_revision), 128, false, 2, 4);
-        p.record_frame(true, false, true, Some(&old), Some(&reordered), 128, false, 5, 4);
+        p.record_frame(true, false, true, false, None, Some(&old), 128, false, 0, 4);
+        p.record_frame(true, false, true, false, Some(&old), Some(&globals_and_revision), 128, false, 2, 4);
+        p.record_frame(true, false, true, false, Some(&old), Some(&reordered), 128, false, 5, 4);
         assert_eq!(p.key_first_invalidated, 1);
         assert_eq!(p.key_globals_changed, 1);
         assert_eq!(p.key_model_revision_changed, 1);
@@ -6341,12 +6403,62 @@ mod stage_submit_tests {
     }
 
     #[test]
+    fn alternate_shadows_defers_changed_redraws_only() {
+        let mut a = AlternateShadows::default();
+        // Disabled: the existing key decision passes through untouched.
+        assert_eq!(a.decide(false, false, true, false), (true, false));
+        assert_eq!(a.decide(false, false, false, false), (false, false));
+        // Enabled, key changes every frame: redraw, skip, redraw, skip.
+        assert_eq!(a.decide(true, false, true, false), (true, false));
+        assert_eq!(a.decide(true, false, true, false), (false, true));
+        assert_eq!(a.decide(true, false, true, false), (true, false));
+        assert_eq!(a.decide(true, false, true, false), (false, true));
+        // Parity is frame-anchored: a cache hit on a due frame does not
+        // bank a redraw, so the next changed frame still skips and the
+        // one after redraws (redraws stay on alternate frames).
+        assert_eq!(a.decide(true, false, false, false), (false, false));
+        assert_eq!(a.decide(true, false, true, false), (false, true));
+        assert_eq!(a.decide(true, false, true, false), (true, false));
+    }
+
+    #[test]
+    fn alternate_shadows_invalidation_and_ineligible_force_redraw() {
+        let mut a = AlternateShadows::default();
+        assert_eq!(a.decide(true, false, true, false), (true, false));
+        // Invalidated key (soft_shadows recreation / first frame) redraws
+        // even on the skip frame, and the frame after it skips again.
+        assert_eq!(a.decide(true, false, true, true), (true, false));
+        assert_eq!(a.decide(true, false, true, false), (false, true));
+        // Ineligible/bypass frames restart parity, so returning to an
+        // eligible frame (e.g. a new stage) redraws instead of showing
+        // the previous picture.
+        assert_eq!(a.decide(true, true, false, false), (false, false));
+        assert_eq!(a.decide(true, false, true, false), (true, false));
+        // Toggle reset (set_toggles) restarts with an update frame.
+        a.reset();
+        assert_eq!(a.decide(true, false, true, false), (true, false));
+        assert_eq!(a.decide(true, false, true, false), (false, true));
+    }
+
+    #[test]
+    fn shadow_picture_probe_counts_alternate_skip_separately() {
+        let key = shadow_probe_key([1; 6], vec![]);
+        let changed = shadow_probe_key([2; 6], vec![]);
+        let mut p = ShadowPictureProbe::default();
+        p.record_frame(true, false, false, true, Some(&key), Some(&changed), 128, false, 0, 4);
+        p.record_frame(true, false, false, false, Some(&key), Some(&key), 128, false, 0, 4);
+        assert_eq!(p.alternate_skips, 1);
+        assert_eq!(p.cache_hits, 1);
+        assert_eq!(p.redraws, 0);
+    }
+
+    #[test]
     fn shadow_picture_probe_counts_bypass_ineligible_and_cache_hit_separately() {
         let key = shadow_probe_key([1; 6], vec![]);
         let mut p = ShadowPictureProbe::default();
-        p.record_frame(true, true, false, None, Some(&key), 128, false, 0, 4);
-        p.record_frame(false, true, false, None, None, 128, false, 0, 4);
-        p.record_frame(true, false, false, Some(&key), Some(&key), 2048, true, 0, 4);
+        p.record_frame(true, true, false, false, None, Some(&key), 128, false, 0, 4);
+        p.record_frame(false, true, false, false, None, None, 128, false, 0, 4);
+        p.record_frame(true, false, false, false, Some(&key), Some(&key), 2048, true, 0, 4);
         assert_eq!(p.submitted_frames, 3);
         assert_eq!(p.eligible, 2);
         assert_eq!(p.ineligible, 1);

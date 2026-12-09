@@ -252,6 +252,12 @@ pub struct PassToggles {
     /// window and scene sizes at toggle-on, on `set_settings` and on
     /// resize, deduplicated. Instrumentation only; default off.
     pub render_scale_probe: bool,
+    /// Opt-in (ledger 102, DeepSeek): redraw the shadow picture at most
+    /// every other eligible frame, reusing the previous picture (one
+    /// frame stale) in between. A missing/invalidated key (first frame,
+    /// `soft_shadows` change, bypass) always redraws. NOT visually
+    /// identical on skip frames. Default off.
+    pub alternate_shadows: bool,
 }
 
 impl Default for PassToggles {
@@ -289,6 +295,7 @@ impl Default for PassToggles {
             no_particle_shadows: false,
             strip_fallback_cull_cache: false,
             render_scale_probe: false,
+            alternate_shadows: false,
         }
     }
 }
@@ -333,6 +340,7 @@ impl PassToggles {
                 "no_particle_shadows" => t.no_particle_shadows = true,
                 "strip_fallback_cull_cache" => t.strip_fallback_cull_cache = true,
                 "render_scale_probe" => t.render_scale_probe = true,
+                "alternate_shadows" => t.alternate_shadows = true,
                 other => return Err(format!("unknown pass {other:?}")),
             }
         }
@@ -390,6 +398,7 @@ impl PassToggles {
             ("no_particle_shadows", self.no_particle_shadows),
             ("strip_fallback_cull_cache", self.strip_fallback_cull_cache),
             ("render_scale_probe", self.render_scale_probe),
+            ("alternate_shadows", self.alternate_shadows),
         ];
         all.iter().filter(|(_, on)| *on).map(|(name, _)| *name).collect()
     }
@@ -592,6 +601,20 @@ mod fast_static_cell_ops_toggle_tests {
         assert!(composed.strip_draw_probe && composed.strip_fallback_cull_cache);
         assert_eq!(composed.active_names(), vec!["strip_draw_probe", "strip_fallback_cull_cache"]);
         assert!(PassToggles::parse("strip_fallback_cull_cachee").is_err());
+    }
+
+    #[test]
+    fn alternate_shadows_is_opt_in_and_composes() {
+        let default = PassToggles::default();
+        assert!(!default.alternate_shadows);
+        assert!(default.active_names().is_empty());
+        let enabled = PassToggles::parse("alternate_shadows").expect("known toggle");
+        assert!(enabled.alternate_shadows);
+        assert_eq!(enabled.active_names(), vec!["alternate_shadows"]);
+        let composed = PassToggles::parse("shadow_picture_probe, alternate_shadows").expect("known toggles");
+        assert!(composed.shadow_picture_probe && composed.alternate_shadows);
+        assert_eq!(composed.active_names(), vec!["shadow_picture_probe", "alternate_shadows"]);
+        assert!(PassToggles::parse("alternate_shadowss").is_err());
     }
 
     #[test]
