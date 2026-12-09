@@ -227,6 +227,11 @@ pub struct PassToggles {
     /// merged and individual draws, submitted indices, triangles and CPU time.
     /// Instrumentation only; does not change the strips rendering path.
     pub strip_draw_probe: bool,
+    /// Opt-in (ledger 98): force `wgpu::PresentMode::AutoNoVsync`
+    /// regardless of the user's vsync setting, reconfiguring the surface
+    /// when toggled. Rendering, overlay draws, pipelines, shaders, and
+    /// bind groups are unchanged; may tear. Default off.
+    pub present_no_vsync: bool,
 }
 
 impl Default for PassToggles {
@@ -260,6 +265,7 @@ impl Default for PassToggles {
             ttt_light_fast: false,
             shadow_picture_probe: false,
             strip_draw_probe: false,
+            present_no_vsync: false,
         }
     }
 }
@@ -300,6 +306,7 @@ impl PassToggles {
                 "ttt_light_fast" => t.ttt_light_fast = true,
                 "shadow_picture_probe" => t.shadow_picture_probe = true,
                 "strip_draw_probe" => t.strip_draw_probe = true,
+                "present_no_vsync" => t.present_no_vsync = true,
                 other => return Err(format!("unknown pass {other:?}")),
             }
         }
@@ -353,6 +360,7 @@ impl PassToggles {
             ("no_floor_shadow_mega_batches", !self.floor_shadow_mega_batches),
             ("shadow_picture_probe", self.shadow_picture_probe),
             ("strip_draw_probe", self.strip_draw_probe),
+            ("present_no_vsync", self.present_no_vsync),
         ];
         all.iter().filter(|(_, on)| *on).map(|(name, _)| *name).collect()
     }
@@ -489,6 +497,19 @@ mod fast_static_cell_ops_toggle_tests {
         assert!(composed.strip_draw_probe);
         assert_eq!(composed.active_names(), vec!["strips", "strip_draw_probe"]);
         assert!(PassToggles::parse("strip_draw_probee").is_err());
+    }
+
+    #[test]
+    fn present_no_vsync_is_opt_in_and_composes() {
+        let default = PassToggles::default();
+        assert!(!default.present_no_vsync);
+        assert!(default.active_names().is_empty());
+        let enabled = PassToggles::parse("Present_No_VSync").expect("known toggle, case-insensitive");
+        assert!(enabled.present_no_vsync);
+        assert_eq!(enabled.active_names(), vec!["present_no_vsync"]);
+        let composed = PassToggles::parse("statics, present_no_vsync, no_floor_shadow_mega_batches").unwrap();
+        assert!(composed.statics && composed.present_no_vsync && !composed.floor_shadow_mega_batches);
+        assert!(PassToggles::parse("present_no_vsync nope").is_err());
     }
 }
 

@@ -2258,6 +2258,17 @@ impl SpinBinder {
     }
 }
 
+/// Ledger 98: present mode for the vsync setting, with the opt-in
+/// `present_no_vsync` A/B override forcing `AutoNoVsync`. Toggle off
+/// returns exactly the old vsync ternary.
+fn present_mode_for(vsync: bool, present_no_vsync: bool) -> wgpu::PresentMode {
+    if present_no_vsync || !vsync {
+        wgpu::PresentMode::AutoNoVsync
+    } else {
+        wgpu::PresentMode::AutoVsync
+    }
+}
+
 impl Renderer {
     /// Create the renderer for a window (anything wgpu can make a surface from).
     #[cfg(not(target_arch = "wasm32"))]
@@ -2874,7 +2885,7 @@ impl Renderer {
             self.shadow_picture_key = None;
         }
         if s.vsync != self.settings.vsync {
-            self.config.present_mode = if s.vsync { wgpu::PresentMode::AutoVsync } else { wgpu::PresentMode::AutoNoVsync };
+            self.config.present_mode = present_mode_for(s.vsync, self.toggles.present_no_vsync);
             if let Some(surface) = &self.surface {
                 surface.configure(&self.device, &self.config);
             }
@@ -2889,6 +2900,12 @@ impl Renderer {
     pub fn set_toggles(&mut self, toggles: diag::PassToggles) {
         if self.toggles.shadow_picture_probe != toggles.shadow_picture_probe {
             self.shadow_picture_probe = ShadowPictureProbe::default();
+        }
+        if self.toggles.present_no_vsync != toggles.present_no_vsync {
+            self.config.present_mode = present_mode_for(self.settings.vsync, toggles.present_no_vsync);
+            if let Some(surface) = &self.surface {
+                surface.configure(&self.device, &self.config);
+            }
         }
         self.toggles = toggles;
     }
@@ -6865,6 +6882,15 @@ mod tests {
         let end = rest.find("\n// The way to the eye").expect("body end");
         assert!(!rest[..end].contains("ttt_light(o"), "no per-vertex light colour");
         assert!(rest[..end].contains("ttt_env(o.normal)"), "env kept");
+    }
+
+    /// Ledger 98: present_no_vsync forces AutoNoVsync; off is the old ternary.
+    #[test]
+    fn present_mode_for_honours_present_no_vsync() {
+        assert_eq!(present_mode_for(true, false), wgpu::PresentMode::AutoVsync);
+        assert_eq!(present_mode_for(false, false), wgpu::PresentMode::AutoNoVsync);
+        assert_eq!(present_mode_for(true, true), wgpu::PresentMode::AutoNoVsync);
+        assert_eq!(present_mode_for(false, true), wgpu::PresentMode::AutoNoVsync);
     }
 
     /// A roll turns the picture anticlockwise: what is to the right of the target goes up.
