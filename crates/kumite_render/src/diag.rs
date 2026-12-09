@@ -295,6 +295,14 @@ pub struct PassToggles {
     /// the submit call itself. Needs profiler/logging on; no clock
     /// reads when off. Instrumentation only.
     pub submit_probe: bool,
+    /// Opt-in (ledger 108, DeepSeek): time the renderer's own
+    /// `encoder.finish()` calls (frame + capture; the egui overlay
+    /// encodes into the frame encoder and has no finish of its own),
+    /// reported beside `WriteCounters`. SubmitSplit times
+    /// finish+submit+accounting together and `submit_probe` isolates
+    /// submit; this isolates finish. Needs profiler/logging on; no
+    /// clock reads when off. Instrumentation only.
+    pub finish_probe: bool,
 }
 
 impl Default for PassToggles {
@@ -338,6 +346,7 @@ impl Default for PassToggles {
             bone_write_probe: false,
             texture_upload_probe: false,
             submit_probe: false,
+            finish_probe: false,
         }
     }
 }
@@ -388,6 +397,7 @@ impl PassToggles {
                 "bone_write_probe" => t.bone_write_probe = true,
                 "texture_upload_probe" => t.texture_upload_probe = true,
                 "submit_probe" => t.submit_probe = true,
+                "finish_probe" => t.finish_probe = true,
                 other => return Err(format!("unknown pass {other:?}")),
             }
         }
@@ -451,6 +461,7 @@ impl PassToggles {
             ("bone_write_probe", self.bone_write_probe),
             ("texture_upload_probe", self.texture_upload_probe),
             ("submit_probe", self.submit_probe),
+            ("finish_probe", self.finish_probe),
         ];
         all.iter().filter(|(_, on)| *on).map(|(name, _)| *name).collect()
     }
@@ -595,6 +606,38 @@ impl SubmitCounters {
             self.total_us as f64 / self.submits as f64,
             self.max_us,
             per(self.total_us) / 1000.0
+        ))
+    }
+}
+
+/// Opt-in (ledger 108) encoder-finish window, reported alongside
+/// `WriteCounters`. The renderer records through atomics; this is the
+/// taken snapshot. `total_us` is CPU time inside `encoder.finish()`
+/// only (encode and submit excluded).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct FinishCounters {
+    pub finishes: u64,
+    pub total_us: u64,
+    pub max_us: u64,
+}
+
+impl FinishCounters {
+    pub fn record(&mut self, us: u64) {
+        self.finishes = self.finishes.saturating_add(1);
+        self.total_us = self.total_us.saturating_add(us);
+        self.max_us = self.max_us.max(us);
+    }
+    pub fn summary(&self, frames: u32) -> Option<String> {
+        if self.finishes == 0 {
+            return None;
+        }
+        let n = f64::from(frames.max(1));
+        Some(format!(
+            "finish-probe per frame: {:.2} finishes, avg {:.1} us max {} us, {:.2} ms/frame",
+            self.finishes as f64 / n,
+            self.total_us as f64 / self.finishes as f64,
+            self.max_us,
+            self.total_us as f64 / n / 1000.0
         ))
     }
 }
@@ -1209,6 +1252,8 @@ pub struct WriteCounters {
     pub texture_probe: TextureUploadCounters,
     /// Ledger 107 probe window (zero unless `submit_probe` + profiler).
     pub submit_probe: SubmitCounters,
+    /// Ledger 108 probe window (zero unless `finish_probe` + profiler).
+    pub finish_probe: FinishCounters,
 }
 
 impl WriteCounters {
@@ -1238,6 +1283,10 @@ impl WriteCounters {
             base.push_str(&probe);
         }
         if let Some(probe) = self.submit_probe.summary(frames) {
+            base.push_str("; ");
+            base.push_str(&probe);
+        }
+        if let Some(probe) = self.finish_probe.summary(frames) {
             base.push_str("; ");
             base.push_str(&probe);
         }
@@ -1289,6 +1338,29 @@ mod tests {
         let mut z = SubmitCounters { submits: u64::MAX, command_buffers: u64::MAX, total_us: u64::MAX, ..Default::default() };
         z.record(1, 5);
         assert_eq!((z.submits, z.command_buffers, z.total_us), (u64::MAX, u64::MAX, u64::MAX));
+    }
+
+    #[test]
+    fn finish_probe_is_opt_in_and_aggregates() {
+        let default = PassToggles::default();
+        assert!(!default.finish_probe);
+        assert!(!default.active_names().contains(&"finish_probe"));
+        let parsed = PassToggles::parse("finish_probe,submit_probe").expect("known toggles");
+        assert!(parsed.finish_probe && parsed.submit_probe);
+        assert!(PassToggles::parse("finish_probe_typo").is_err());
+        let mut c = FinishCounters::default();
+        assert!(c.summary(10).is_none());
+        c.record(1000);
+        c.record(3000);
+        c.record(500);
+        assert_eq!((c.finishes, c.total_us, c.max_us), (3, 4500, 3000));
+        let s = c.summary(3).expect("finishes recorded");
+        assert!(s.contains("1.00 finishes"), "{s}");
+        assert!(s.contains("avg 1500.0 us max 3000 us"), "{s}");
+        assert!(c.summary(0).expect("zero frames still reports").contains("3.00 finishes"));
+        let mut z = FinishCounters { finishes: u64::MAX, total_us: u64::MAX, max_us: 0 };
+        z.record(5);
+        assert_eq!((z.finishes, z.total_us), (u64::MAX, u64::MAX));
     }
 
     #[test]
@@ -1449,6 +1521,7 @@ mod tests {
             bone_probe: BoneProbe { writes: 20, bytes: 20_480, queued: 10, direct: 10, total_us: 400, max_us: 50 },
             texture_probe: TextureUploadCounters { uploads: 10, bytes: 10_240, max_bytes: 4096, max_width: 64, max_height: 64, total_us: 500, max_us: 100 },
             submit_probe: SubmitCounters { submits: 10, command_buffers: 10, empty_submits: 0, total_us: 2000, max_us: 400 },
+            finish_probe: FinishCounters { finishes: 10, total_us: 1000, max_us: 200 },
         };
         let s = c.summary(10);
         assert!(
@@ -1458,6 +1531,7 @@ mod tests {
         assert!(s.contains("bone-write-probe per frame: 2.0 writes (1.0 direct + 1.0 queued)"), "{s}");
         assert!(s.contains("texture-upload-probe per frame: 1.00 uploads"), "{s}");
         assert!(s.contains("submit-probe per frame: 1.00 submits"), "{s}");
+        assert!(s.contains("finish-probe per frame: 1.00 finishes"), "{s}");
         assert!(WriteCounters::default().summary(0).contains("0.0 direct"));
     }
 

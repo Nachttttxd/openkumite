@@ -132,6 +132,9 @@ struct WriteCounts {
     sub_empty: AtomicU64,
     sub_total_us: AtomicU64,
     sub_max_us: AtomicU64,
+    fin_finishes: AtomicU64,
+    fin_total_us: AtomicU64,
+    fin_max_us: AtomicU64,
 }
 
 /// What one `update_bones` call did (round 31): the exact bytes were already
@@ -3388,6 +3391,25 @@ impl Renderer {
         self.upload(width, height, rgba, [&self.sampler_tiled[0], &self.sampler_tiled[1], &self.sampler_aniso[1]])
     }
 
+    /// The renderer's own `encoder.finish()` calls go through here
+    /// (ledger 108): with `finish_probe` + profiler on (non-wasm) it
+    /// times the finish call itself into atomics; otherwise exactly
+    /// the plain finish, no clock read.
+    fn finish_counted(&self, enc: wgpu::CommandEncoder) -> wgpu::CommandBuffer {
+        #[cfg(not(target_arch = "wasm32"))]
+        let t0 = (self.toggles.finish_probe && self.profiler.is_some()).then(std::time::Instant::now);
+        let buffer = enc.finish();
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(t0) = t0 {
+            let us = t0.elapsed().as_micros() as u64;
+            let c = &self.counts;
+            c.fin_finishes.fetch_add(1, Relaxed);
+            c.fin_total_us.fetch_add(us, Relaxed);
+            c.fin_max_us.fetch_max(us, Relaxed);
+        }
+        buffer
+    }
+
     /// The renderer's own `queue.submit` calls go through here
     /// (ledger 107): with `submit_probe` + profiler on (non-wasm) it
     /// times the submit call itself (encoder finish already done by
@@ -4048,6 +4070,7 @@ impl Renderer {
                 total_us: c.sub_total_us.swap(0, Relaxed),
                 max_us: c.sub_max_us.swap(0, Relaxed),
             },
+            finish_probe: diag::FinishCounters { finishes: c.fin_finishes.swap(0, Relaxed), total_us: c.fin_total_us.swap(0, Relaxed), max_us: c.fin_max_us.swap(0, Relaxed) },
         }
     }
 
@@ -6066,7 +6089,7 @@ impl Renderer {
                 timestamps.cancel(slot);
             }
         }
-        self.submit_counted([enc.finish()]);
+        self.submit_counted([self.finish_counted(enc)]);
         // Count only after queue.submit returned, but snapshot/flush the prior
         // timestamp window before map_submitted can advance its async Agg.
         // This is before key commit, so the old key is still available.
@@ -6229,7 +6252,7 @@ impl Renderer {
         let tex = self.offscreen.as_ref().context("capture needs a headless renderer")?;
         let mut enc = self.device.create_command_encoder(&Default::default());
         let (buf, padded) = self.copy_out(&mut enc, tex);
-        self.submit_counted([enc.finish()]);
+        self.submit_counted([self.finish_counted(enc)]);
         self.read_back(&buf, padded)
     }
 }
