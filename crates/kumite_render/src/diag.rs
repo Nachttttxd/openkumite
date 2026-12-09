@@ -240,6 +240,14 @@ pub struct PassToggles {
     /// paths, not a shipped look. Shadow-picture/floor-shadow passes are
     /// unaffected. Default off.
     pub no_particle_shadows: bool,
+    /// Opt-in (ledger 100, DeepSeek): when a merged strip batch is
+    /// rejected, reuse the per-member `strip_cell_culled` results its
+    /// `all_visible` scan already computed for the per-strip fallback
+    /// instead of recomputing the same pure predicate against the same
+    /// frame-constant cull. Draws, order, pipelines and skip decisions
+    /// are unchanged; only duplicate CPU predicate work is skipped.
+    /// Reuse counts surface in the `strip_draw_probe` line. Default off.
+    pub strip_fallback_cull_cache: bool,
 }
 
 impl Default for PassToggles {
@@ -275,6 +283,7 @@ impl Default for PassToggles {
             strip_draw_probe: false,
             present_no_vsync: false,
             no_particle_shadows: false,
+            strip_fallback_cull_cache: false,
         }
     }
 }
@@ -317,6 +326,7 @@ impl PassToggles {
                 "strip_draw_probe" => t.strip_draw_probe = true,
                 "present_no_vsync" => t.present_no_vsync = true,
                 "no_particle_shadows" => t.no_particle_shadows = true,
+                "strip_fallback_cull_cache" => t.strip_fallback_cull_cache = true,
                 other => return Err(format!("unknown pass {other:?}")),
             }
         }
@@ -372,6 +382,7 @@ impl PassToggles {
             ("strip_draw_probe", self.strip_draw_probe),
             ("present_no_vsync", self.present_no_vsync),
             ("no_particle_shadows", self.no_particle_shadows),
+            ("strip_fallback_cull_cache", self.strip_fallback_cull_cache),
         ];
         all.iter().filter(|(_, on)| *on).map(|(name, _)| *name).collect()
     }
@@ -508,6 +519,20 @@ mod fast_static_cell_ops_toggle_tests {
         assert!(composed.strip_draw_probe);
         assert_eq!(composed.active_names(), vec!["strips", "strip_draw_probe"]);
         assert!(PassToggles::parse("strip_draw_probee").is_err());
+    }
+
+    #[test]
+    fn strip_fallback_cull_cache_is_opt_in_and_composes() {
+        let default = PassToggles::default();
+        assert!(!default.strip_fallback_cull_cache);
+        assert!(default.active_names().is_empty());
+        let enabled = PassToggles::parse("strip_fallback_cull_cache").expect("known toggle");
+        assert!(enabled.strip_fallback_cull_cache);
+        assert_eq!(enabled.active_names(), vec!["strip_fallback_cull_cache"]);
+        let composed = PassToggles::parse("strip_draw_probe, strip_fallback_cull_cache").expect("known toggles");
+        assert!(composed.strip_draw_probe && composed.strip_fallback_cull_cache);
+        assert_eq!(composed.active_names(), vec!["strip_draw_probe", "strip_fallback_cull_cache"]);
+        assert!(PassToggles::parse("strip_fallback_cull_cachee").is_err());
     }
 
     #[test]

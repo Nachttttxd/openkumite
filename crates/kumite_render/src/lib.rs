@@ -1554,6 +1554,45 @@ fn plain_strip_cell_cull_is_redundant(plain_bounds_were_tested: bool, cells: boo
     plain_bounds_were_tested && !cells
 }
 
+/// (Ledger 100, DeepSeek strips-fallback job.) Look up a rejected strip
+/// batch's cached `strip_cell_culled` result for the per-strip fallback.
+/// `range` is the strip-index span the batch scan actually evaluated
+/// (a prefix of the batch: the scan breaks at the first invisible or,
+/// when the cull applies, culled member), and `cache[k]` is the result
+/// for `range.0 + k` — `None` for a member whose cull was redundant and
+/// never evaluated. `matches_view` guarantees `strips[range.0 + k]` is
+/// exactly that member, and the predicate is pure against the
+/// frame-constant prepared cull, so a hit is the value the fallback
+/// would recompute. Any miss returns `None` and the caller recomputes.
+#[inline]
+fn strip_cull_cache_lookup(range: Option<(usize, usize)>, cache: &[Option<bool>], strip_index: usize) -> Option<bool> {
+    let (start, end) = range?;
+    if strip_index < start || strip_index >= end {
+        return None;
+    }
+    cache.get(strip_index - start).copied().flatten()
+}
+
+#[cfg(test)]
+mod strip_cull_cache_tests {
+    use super::strip_cull_cache_lookup;
+
+    #[test]
+    fn lookup_hits_only_the_scanned_prefix() {
+        // Batch at strip 10; scan evaluated members 10 (kept), 11
+        // (redundant, never evaluated), 12 (culled, scan broke here).
+        let cache = [Some(false), None, Some(true)];
+        let range = Some((10, 13));
+        assert_eq!(strip_cull_cache_lookup(range, &cache, 10), Some(false));
+        assert_eq!(strip_cull_cache_lookup(range, &cache, 11), None, "redundant member: caller recomputes/skips as before");
+        assert_eq!(strip_cull_cache_lookup(range, &cache, 12), Some(true));
+        assert_eq!(strip_cull_cache_lookup(range, &cache, 13), None, "past the scanned prefix");
+        assert_eq!(strip_cull_cache_lookup(range, &cache, 9), None, "before the batch");
+        assert_eq!(strip_cull_cache_lookup(None, &cache, 10), None, "no rejected batch cached");
+        assert_eq!(strip_cull_cache_lookup(Some((10, 99)), &cache, 50), None, "range longer than cache still misses safely");
+    }
+}
+
 /// (Round 27: enabled — the round-26 probe showed 73–89% of static strips would be culled
 /// on every stage, far above the 5–10% threshold, so the cull is on and the probe line
 /// counts what it drops.)
@@ -2082,6 +2121,7 @@ struct StripDrawProbeSample {
     visibility_skips: u64,
     cell_cull_skips: u64,
     batch_fallbacks: u64,
+    cull_cache_reuses: u64,
     submitted_indices: u64,
     max_draw_indices: u64,
     triangles: u64,
@@ -2122,6 +2162,7 @@ impl StripCullSplit {
         add!(visibility_skips);
         add!(cell_cull_skips);
         add!(batch_fallbacks);
+        add!(cull_cache_reuses);
         add!(submitted_indices);
         add!(triangles);
         add!(cpu_us);
@@ -2152,7 +2193,7 @@ impl StripCullSplit {
             let n = self.probe_frames as f64;
             let p = self.probe;
             format!(
-                "strip-draw-probe: 1s summary frames={} static_candidates={:.1}/frame sky_candidates={:.1}/frame batch_draws={:.1}/frame static_draws={:.1}/frame sky_draws={:.1}/frame visibility_skips={:.1}/frame cell_cull_skips={:.1}/frame batch_fallbacks={:.1}/frame indices={:.1}/frame max_draw_indices={} triangles={:.1}/frame cpu_us={:.1}/frame",
+                "strip-draw-probe: 1s summary frames={} static_candidates={:.1}/frame sky_candidates={:.1}/frame batch_draws={:.1}/frame static_draws={:.1}/frame sky_draws={:.1}/frame visibility_skips={:.1}/frame cell_cull_skips={:.1}/frame batch_fallbacks={:.1}/frame cull_cache_reuses={:.1}/frame indices={:.1}/frame max_draw_indices={} triangles={:.1}/frame cpu_us={:.1}/frame",
                 self.probe_frames,
                 p.static_candidates as f64 / n,
                 p.sky_candidates as f64 / n,
@@ -2162,6 +2203,7 @@ impl StripCullSplit {
                 p.visibility_skips as f64 / n,
                 p.cell_cull_skips as f64 / n,
                 p.batch_fallbacks as f64 / n,
+                p.cull_cache_reuses as f64 / n,
                 p.submitted_indices as f64 / n,
                 p.max_draw_indices,
                 p.triangles as f64 / n,
@@ -4864,10 +4906,22 @@ impl Renderer {
                     let apply_strip_cell_cull = STRIP_CELL_CULL && !tog.no_strip_cell_cull;
                     let opaque = if sky_depth { &pipes.sky_depth_pipeline } else { &pipes.sky_pipeline };
                     let mut batch_cursor = 0usize;
+                    // (ledger 100: rejected-batch cull cache, opt-in. The buffer is
+                    // allocated once per strips pass and reused across batches,
+                    // indexed by member offset — no per-batch allocation, no search.)
+                    let cull_cache_on = tog.strip_fallback_cull_cache;
+                    let mut cull_cache: Vec<Option<bool>> = Vec::new();
+                    let mut cull_cache_range: Option<(usize, usize)> = None;
                     let mut strip_index = 0;
                     while strip_index < strips.len() {
                         if let Some(batch_index) = if use_strip_batches { next_strip_batch_index(strip_batches.as_slice(), &mut batch_cursor, strip_index, |batch| batch.start) } else { None } {
                             let batch = &strip_batches[batch_index];
+                            cull_cache_range = None;
+                            if cull_cache_on {
+                                // Cleared even when matches_view fails, so a stale
+                                // previous batch can never be published for this one.
+                                cull_cache.clear();
+                            }
                             if batch.matches_view(strips, statics) {
                                 let mut all_visible = true;
                                 let mut would_cull = 0usize;
@@ -4882,11 +4936,18 @@ impl Renderer {
                                     };
                                     // (round 54: a visible plain member cannot be cell-culled —
                                     // prep-visible already proved it; would_cull unchanged)
-                                    if !plain_strip_cell_cull_is_redundant(plain_bounds_were_tested, m.cells) {
+                                    if plain_strip_cell_cull_is_redundant(plain_bounds_were_tested, m.cells) {
+                                        if cull_cache_on {
+                                            cull_cache.push(None);
+                                        }
+                                    } else {
                                         let cull_t0 = measure_strip_cull.then(std::time::Instant::now);
                                         let culled = strip_cell_culled(m, &strip_cull);
                                         if let Some(t0) = cull_t0 {
                                             strip_cull_probe.2 += t0.elapsed();
+                                        }
+                                        if cull_cache_on {
+                                            cull_cache.push(Some(culled));
                                         }
                                         if culled {
                                             would_cull += 1;
@@ -4929,6 +4990,13 @@ impl Renderer {
                                     }
                                 }
                             }
+                            // (ledger 100: the batch was not drawn — rejected, or no
+                            // pipeline/first mesh — so the fallback below reuses the
+                            // scan's cull results for the evaluated prefix. A drawn
+                            // batch `continue`s above and never publishes a cache.)
+                            if cull_cache_on && !cull_cache.is_empty() {
+                                cull_cache_range = Some((strip_index, strip_index + cull_cache.len()));
+                            }
                             if strip_draw_probe_on {
                                 strip_draw_sample.batch_fallbacks = strip_draw_sample.batch_fallbacks.saturating_add(1);
                             }
@@ -4963,11 +5031,23 @@ impl Renderer {
                             // the redundant plain-mesh cull below is skipped)
                             strip_cull_probe.1 += 1;
                             if !plain_strip_cell_cull_is_redundant(plain_bounds_were_tested, m.cells) {
-                                let cull_t0 = measure_strip_cull.then(std::time::Instant::now);
-                                let culled = strip_cell_culled(m, &strip_cull);
-                                if let Some(t0) = cull_t0 {
-                                    strip_cull_probe.2 += t0.elapsed();
-                                }
+                                // (ledger 100: reuse the rejected batch scan's result
+                                // for this exact strip when cached; counts below are
+                                // unchanged, only the duplicate predicate work is saved)
+                                let cached = if cull_cache_on { strip_cull_cache_lookup(cull_cache_range, &cull_cache, strip_index) } else { None };
+                                let culled = if let Some(culled) = cached {
+                                    if strip_draw_probe_on {
+                                        strip_draw_sample.cull_cache_reuses = strip_draw_sample.cull_cache_reuses.saturating_add(1);
+                                    }
+                                    culled
+                                } else {
+                                    let cull_t0 = measure_strip_cull.then(std::time::Instant::now);
+                                    let culled = strip_cell_culled(m, &strip_cull);
+                                    if let Some(t0) = cull_t0 {
+                                        strip_cull_probe.2 += t0.elapsed();
+                                    }
+                                    culled
+                                };
                                 if culled {
                                     strip_cull_probe.0 += 1;
                                     if apply_strip_cell_cull {
@@ -6052,6 +6132,7 @@ mod stage_submit_tests {
             visibility_skips: 2,
             cell_cull_skips: 1,
             batch_fallbacks: 1,
+            cull_cache_reuses: 5,
             submitted_indices: 90,
             max_draw_indices: 60,
             triangles: 30,
@@ -6066,6 +6147,7 @@ mod stage_submit_tests {
             visibility_skips: 0,
             cell_cull_skips: 3,
             batch_fallbacks: 0,
+            cull_cache_reuses: 1,
             submitted_indices: 60,
             max_draw_indices: 45,
             triangles: 20,
@@ -6084,6 +6166,7 @@ mod stage_submit_tests {
             "visibility_skips=1.0/frame",
             "cell_cull_skips=2.0/frame",
             "batch_fallbacks=0.5/frame",
+            "cull_cache_reuses=3.0/frame",
             "indices=75.0/frame",
             "max_draw_indices=60",
             "triangles=25.0/frame",

@@ -19,7 +19,7 @@
 //! already in the ledger. `kumite_batch_ab.txt` always forces a run regardless.
 
 /// Bump when a round changes batching and the A/B must re-verify every stage once.
-pub const LEDGER_VERSION: u32 = 99; // ledger98 + opt-in no_particle_shadows fallback/blob/particle cost probe
+pub const LEDGER_VERSION: u32 = 100; // ledger99 + opt-in strip_fallback_cull_cache duplicate cull-predicate reuse
 
 /// What the gate decided for one stage load.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
