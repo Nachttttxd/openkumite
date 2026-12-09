@@ -1331,6 +1331,67 @@ fn shadow_scissor_rect(cull: &ShadowPictureCull, view_proj: Mat4, target: [u32; 
     shadow_screen_footprint(cull, view_proj, target, bounds)
 }
 
+/// (Ledger 104, DeepSeek glow footprint, Muse fixes: DeepSeek's form
+/// projected raw bounds with no floor transform and no behind-camera
+/// guard, and covered every static. Here bounds are local, so corners go
+/// through `floor` then `view_proj`; any corner with `w <= 0` or
+/// non-finite clip returns `None` (full target), as do floor cells
+/// (wrap positions unbounded by `bounds`) and a full-target rect.)
+/// Screen-space footprint in pixels of `target` containing every fragment
+/// the glow colour pass can write for geometry within local `bounds`.
+fn glow_scissor_rect(floor: Mat4, view_proj: Mat4, target: [u32; 2], bounds: [Vec3; 2], cells: bool) -> Option<[u32; 4]> {
+    if cells || target[0] == 0 || target[1] == 0 || !(floor.is_finite() && view_proj.is_finite() && bounds[0].is_finite() && bounds[1].is_finite()) {
+        return None;
+    }
+    let clip = view_proj * floor;
+    let (mut lo, mut hi) = ([f32::INFINITY; 2], [f32::NEG_INFINITY; 2]);
+    for i in 0..8u32 {
+        let c = Vec3::select(glam::BVec3::new(i & 1 != 0, i & 2 != 0, i & 4 != 0), bounds[1], bounds[0]);
+        let p = clip * c.extend(1.0);
+        if !(p.is_finite() && p.w > 0.0) {
+            return None;
+        }
+        let (nx, ny) = (p.x / p.w, p.y / p.w);
+        lo[0] = lo[0].min((nx * 0.5 + 0.5) * target[0] as f32);
+        lo[1] = lo[1].min((0.5 - ny * 0.5) * target[1] as f32);
+        hi[0] = hi[0].max((nx * 0.5 + 0.5) * target[0] as f32);
+        hi[1] = hi[1].max((0.5 - ny * 0.5) * target[1] as f32);
+    }
+    let x0 = (lo[0].floor() - 1.0).max(0.0);
+    let y0 = (lo[1].floor() - 1.0).max(0.0);
+    let x1 = (hi[0].ceil() + 1.0).min(target[0] as f32);
+    let y1 = (hi[1].ceil() + 1.0).min(target[1] as f32);
+    if !(x1 > x0 && y1 > y0) {
+        return None;
+    }
+    let rect = [x0 as u32, y0 as u32, (x1 - x0) as u32, (y1 - y0) as u32];
+    (rect != [0, 0, target[0], target[1]]).then_some(rect)
+}
+
+#[cfg(test)]
+mod glow_footprint_tests {
+    use super::*;
+
+    #[test]
+    fn centered_bounds_clip_to_middle() {
+        // Identity floor/projection: bounds x/y in -0.5..0.5 -> middle half.
+        let rect = glow_scissor_rect(Mat4::IDENTITY, Mat4::IDENTITY, [100, 100], [Vec3::new(-0.5, -0.5, 0.0), Vec3::new(0.5, 0.5, 0.5)], false);
+        assert_eq!(rect, Some([24, 24, 52, 52]));
+    }
+
+    #[test]
+    fn cells_full_and_behind_camera_fall_back() {
+        let b = [Vec3::new(-0.5, -0.5, 0.0), Vec3::new(0.5, 0.5, 0.5)];
+        assert_eq!(glow_scissor_rect(Mat4::IDENTITY, Mat4::IDENTITY, [100, 100], b, true), None);
+        let full = [Vec3::new(-2.0, -2.0, 0.0), Vec3::new(2.0, 2.0, 0.5)];
+        assert_eq!(glow_scissor_rect(Mat4::IDENTITY, Mat4::IDENTITY, [100, 100], full, false), None);
+        // A projection flipping w negative for these corners: no rect.
+        let flip = Mat4::from_cols(Vec4::X, Vec4::Y, Vec4::Z, Vec4::new(0.0, 0.0, 0.0, -1.0));
+        assert_eq!(glow_scissor_rect(Mat4::IDENTITY, flip, [100, 100], b, false), None);
+        assert_eq!(glow_scissor_rect(Mat4::IDENTITY, Mat4::IDENTITY, [0, 100], b, false), None);
+    }
+}
+
 #[cfg(test)]
 fn off_shadow_picture([lo, hi]: [Vec3; 2], floor: Mat4, shadow: [f32; 4], shadow_map: [f32; 4]) -> bool {
     let l = Vec3::new(shadow[0], 1.0, shadow[1]).normalize();
@@ -5731,6 +5792,33 @@ impl Renderer {
                 // the blur reads it.)
                 let mut pass = target(&mut enc, "glow", &gl.views[0], Some(pass_ops::load_depth_discard()), pass_ops::clear_color_store(wgpu::Color::BLACK), gpu_timing::Pass::GlowColour);
                 pass.set_bind_group(0, &self.globals_group, &[]);
+                // (ledger 104, opt-in `glow_footprint`): scissor to the visible
+                // blend-1 statics' footprint, but only when nothing else draws
+                // in this pass — sky blend-1 meshes turn about a pivot past
+                // their bounds and added particle/flat quads have no bounds
+                // here, so either present means full target. The depth pass
+                // is untouched; outside the rect this pass only clears black.
+                if tog.glow_footprint {
+                    let blocked = sky.iter().any(|m| m.blend == 1 && !m.flat)
+                        || flat_bufs.iter().any(|(pipe, _, _)| std::ptr::eq(*pipe, &pipes.particle_add))
+                        || particle_bufs.iter().flat_map(|(_, bufs)| bufs).any(|(pipe, _, _)| std::ptr::eq(*pipe, &pipes.particle_add) || std::ptr::eq(*pipe, &pipes.soft_add));
+                    if !blocked {
+                        let mut union: Option<[Vec3; 2]> = None;
+                        let mut cells = false;
+                        for (i, m) in statics.iter().enumerate() {
+                            if m.blend == 1 && !m.flat && visible[i] {
+                                cells |= m.cells;
+                                union = Some(match union {
+                                    Some(u) => [u[0].min(m.bounds[0]), u[1].max(m.bounds[1])],
+                                    None => m.bounds,
+                                });
+                            }
+                        }
+                        if let Some([sx, sy, sw, sh]) = union.and_then(|u| glow_scissor_rect(cam.floor, view_proj, gl.size, u, cells)) {
+                            pass.set_scissor_rect(sx, sy, sw, sh);
+                        }
+                    }
+                }
                 // (round 20: the layout split — the colour pass's statics draw under `gp.stage_blends`,
                 // the `vs_static` ones on the two-group layout and the sky ones on the three-group
                 // one; a sky item binds its own spin group at index 2, the particles after them

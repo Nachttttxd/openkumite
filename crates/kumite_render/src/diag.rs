@@ -267,6 +267,15 @@ pub struct PassToggles {
     /// cross-order and cross-pipeline binds still emit (mirrors the
     /// strips pass). Draws/order/state unchanged. Default off.
     pub main_batch_spin_dedup: bool,
+    /// Opt-in (ledger 104, DeepSeek): scissor the glow colour pass to the
+    /// on-screen footprint of its visible blend-1 statics. Only engages
+    /// when no sky blend-1 mesh and no added particle/flat buffer draws
+    /// in that pass (their extents are not bounded by static bounds) and
+    /// no candidate has floor cells; otherwise full target. Outside the
+    /// footprint the pass only clears black, so clipped fragments are
+    /// no-ops and the blur still spreads from the stored picture.
+    /// Default off.
+    pub glow_footprint: bool,
 }
 
 impl Default for PassToggles {
@@ -306,6 +315,7 @@ impl Default for PassToggles {
             render_scale_probe: false,
             alternate_shadows: false,
             main_batch_spin_dedup: false,
+            glow_footprint: false,
         }
     }
 }
@@ -352,6 +362,7 @@ impl PassToggles {
                 "render_scale_probe" => t.render_scale_probe = true,
                 "alternate_shadows" => t.alternate_shadows = true,
                 "main_batch_spin_dedup" => t.main_batch_spin_dedup = true,
+                "glow_footprint" => t.glow_footprint = true,
                 other => return Err(format!("unknown pass {other:?}")),
             }
         }
@@ -411,6 +422,7 @@ impl PassToggles {
             ("render_scale_probe", self.render_scale_probe),
             ("alternate_shadows", self.alternate_shadows),
             ("main_batch_spin_dedup", self.main_batch_spin_dedup),
+            ("glow_footprint", self.glow_footprint),
         ];
         all.iter().filter(|(_, on)| *on).map(|(name, _)| *name).collect()
     }
@@ -644,6 +656,17 @@ mod fast_static_cell_ops_toggle_tests {
         assert!(names.contains(&"fast_static_cell_ops"));
         assert!(names.contains(&"ordered"));
         assert!(PassToggles::parse("main_batch_spin_dedupp").is_err());
+    }
+
+    #[test]
+    fn glow_footprint_is_opt_in_and_composes() {
+        let default = PassToggles::default();
+        assert!(!default.glow_footprint);
+        assert!(default.active_names().is_empty());
+        let enabled = PassToggles::parse("glow_footprint").expect("known toggle");
+        assert!(enabled.glow_footprint);
+        assert_eq!(enabled.active_names(), vec!["glow_footprint"]);
+        assert!(PassToggles::parse("glow_footprintt").is_err());
     }
 
     #[test]
