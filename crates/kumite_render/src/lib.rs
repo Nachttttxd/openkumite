@@ -120,6 +120,13 @@ struct WriteCounts {
     probe_direct: AtomicU64,
     probe_total_us: AtomicU64,
     probe_max_us: AtomicU64,
+    tex_uploads: AtomicU64,
+    tex_bytes: AtomicU64,
+    tex_max_bytes: AtomicU64,
+    tex_max_width: AtomicU64,
+    tex_max_height: AtomicU64,
+    tex_total_us: AtomicU64,
+    tex_max_us: AtomicU64,
 }
 
 /// What one `update_bones` call did (round 31): the exact bytes were already
@@ -3376,6 +3383,28 @@ impl Renderer {
         self.upload(width, height, rgba, [&self.sampler_tiled[0], &self.sampler_tiled[1], &self.sampler_aniso[1]])
     }
 
+    /// Every `queue.write_texture` goes through here (ledger 106): with
+    /// `texture_upload_probe` + profiler on (non-wasm) it times the call
+    /// and records bytes/dimensions into atomics; otherwise exactly the
+    /// plain write, no clock read.
+    fn write_texture_counted(&self, info: wgpu::TexelCopyTextureInfo<'_>, data: &[u8], layout: wgpu::TexelCopyBufferLayout, size: wgpu::Extent3d) {
+        #[cfg(not(target_arch = "wasm32"))]
+        let t0 = (self.toggles.texture_upload_probe && self.profiler.is_some()).then(std::time::Instant::now);
+        self.queue.write_texture(info, data, layout, size);
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(t0) = t0 {
+            let us = t0.elapsed().as_micros() as u64;
+            let c = &self.counts;
+            c.tex_uploads.fetch_add(1, Relaxed);
+            c.tex_bytes.fetch_add(data.len() as u64, Relaxed);
+            c.tex_max_bytes.fetch_max(data.len() as u64, Relaxed);
+            c.tex_max_width.fetch_max(u64::from(size.width), Relaxed);
+            c.tex_max_height.fetch_max(u64::from(size.height), Relaxed);
+            c.tex_total_us.fetch_add(us, Relaxed);
+            c.tex_max_us.fetch_max(us, Relaxed);
+        }
+    }
+
     fn upload(&self, width: u32, height: u32, rgba: &[u8], [sharp, smooth, filtered]: [&wgpu::Sampler; 3]) -> Arc<Texture> {
         let size = wgpu::Extent3d { width, height, depth_or_array_layers: 1 };
         // (the levels by the setting when it is made; one for a texel)
@@ -3390,7 +3419,7 @@ impl Renderer {
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[wgpu::TextureFormat::Rgba8Unorm],
         });
-        self.queue.write_texture(
+        self.write_texture_counted(
             wgpu::TexelCopyTextureInfo { texture: &tex, mip_level: 0, origin: Default::default(), aspect: Default::default() },
             rgba,
             wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(4 * width), rows_per_image: Some(height) },
@@ -3419,7 +3448,7 @@ impl Renderer {
         let mut px = rgba.to_vec();
         for level in 1..texture.texture.mip_level_count() {
             let Some((nw, nh, out)) = halve(w, h, &px) else { return };
-            self.queue.write_texture(
+            self.write_texture_counted(
                 wgpu::TexelCopyTextureInfo { texture: &texture.texture, mip_level: level, origin: Default::default(), aspect: Default::default() },
                 &out,
                 wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(4 * nw), rows_per_image: Some(nh) },
@@ -3472,7 +3501,7 @@ impl Renderer {
             view_formats: &[wgpu::TextureFormat::Rgba8Unorm],
         });
         for (level, (w, h, px)) in levels.iter().enumerate() {
-            self.queue.write_texture(
+            self.write_texture_counted(
                 wgpu::TexelCopyTextureInfo { texture: &tex, mip_level: level as u32, origin: Default::default(), aspect: Default::default() },
                 px,
                 wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(4 * w), rows_per_image: Some(*h) },
@@ -3503,7 +3532,7 @@ impl Renderer {
     /// (round 29: the channels share one rebuild per texture per frame instead of one whole-texture
     /// rebuild per rectangle — the same final mips, since `write_mips` re-derives every level from the texels).
     pub fn update_texture_rect(&self, texture: &Texture, [x, y, w, h]: [u32; 4], rgba: &[u8]) -> bool {
-        self.queue.write_texture(
+        self.write_texture_counted(
             wgpu::TexelCopyTextureInfo { texture: &texture.texture, mip_level: 0, origin: wgpu::Origin3d { x, y, z: 0 }, aspect: Default::default() },
             rgba,
             wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(4 * w), rows_per_image: Some(h) },
@@ -3969,6 +3998,15 @@ impl Renderer {
                 direct: c.probe_direct.swap(0, Relaxed),
                 total_us: c.probe_total_us.swap(0, Relaxed),
                 max_us: c.probe_max_us.swap(0, Relaxed),
+            },
+            texture_probe: diag::TextureUploadCounters {
+                uploads: c.tex_uploads.swap(0, Relaxed),
+                bytes: c.tex_bytes.swap(0, Relaxed),
+                max_bytes: c.tex_max_bytes.swap(0, Relaxed),
+                max_width: c.tex_max_width.swap(0, Relaxed),
+                max_height: c.tex_max_height.swap(0, Relaxed),
+                total_us: c.tex_total_us.swap(0, Relaxed),
+                max_us: c.tex_max_us.swap(0, Relaxed),
             },
         }
     }

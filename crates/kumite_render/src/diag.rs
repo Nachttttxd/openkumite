@@ -282,6 +282,11 @@ pub struct PassToggles {
     /// `WriteCounters`. Needs the profiler/logging on, like the counters it
     /// rides with; no clock reads when off. Instrumentation only.
     pub bone_write_probe: bool,
+    /// Opt-in (ledger 106, DeepSeek): count/time every `queue.write_texture`
+    /// upload (initial, mip levels, filtered levels, rect updates; all
+    /// Rgba8UnormSrgb here), reported beside `WriteCounters`. Needs the
+    /// profiler/logging on; no clock reads when off. Instrumentation only.
+    pub texture_upload_probe: bool,
 }
 
 impl Default for PassToggles {
@@ -323,6 +328,7 @@ impl Default for PassToggles {
             main_batch_spin_dedup: false,
             glow_footprint: false,
             bone_write_probe: false,
+            texture_upload_probe: false,
         }
     }
 }
@@ -371,6 +377,7 @@ impl PassToggles {
                 "main_batch_spin_dedup" => t.main_batch_spin_dedup = true,
                 "glow_footprint" => t.glow_footprint = true,
                 "bone_write_probe" => t.bone_write_probe = true,
+                "texture_upload_probe" => t.texture_upload_probe = true,
                 other => return Err(format!("unknown pass {other:?}")),
             }
         }
@@ -432,6 +439,7 @@ impl PassToggles {
             ("main_batch_spin_dedup", self.main_batch_spin_dedup),
             ("glow_footprint", self.glow_footprint),
             ("bone_write_probe", self.bone_write_probe),
+            ("texture_upload_probe", self.texture_upload_probe),
         ];
         all.iter().filter(|(_, on)| *on).map(|(name, _)| *name).collect()
     }
@@ -488,6 +496,51 @@ impl BoneProbe {
             per(self.queued),
             per(self.bytes) / 1024.0,
             self.total_us as f64 / self.writes as f64,
+            self.max_us,
+            per(self.total_us) / 1000.0
+        ))
+    }
+}
+
+/// Opt-in (ledger 106) texture-upload window, reported alongside
+/// `WriteCounters`. The renderer records through atomics (its upload
+/// paths take `&self`); this is the taken snapshot. All uploads in this
+/// renderer are Rgba8UnormSrgb, so no format histogram is kept.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct TextureUploadCounters {
+    pub uploads: u64,
+    pub bytes: u64,
+    pub max_bytes: u64,
+    pub max_width: u64,
+    pub max_height: u64,
+    pub total_us: u64,
+    pub max_us: u64,
+}
+
+impl TextureUploadCounters {
+    pub fn record(&mut self, bytes: u64, width: u64, height: u64, us: u64) {
+        self.uploads = self.uploads.saturating_add(1);
+        self.bytes = self.bytes.saturating_add(bytes);
+        self.max_bytes = self.max_bytes.max(bytes);
+        self.max_width = self.max_width.max(width);
+        self.max_height = self.max_height.max(height);
+        self.total_us = self.total_us.saturating_add(us);
+        self.max_us = self.max_us.max(us);
+    }
+    pub fn summary(&self, frames: u32) -> Option<String> {
+        if self.uploads == 0 {
+            return None;
+        }
+        let n = f64::from(frames.max(1));
+        let per = |x: u64| x as f64 / n;
+        Some(format!(
+            "texture-upload-probe per frame: {:.2} uploads, {:.1} KB ({:.1} KB max single, {}x{} max), avg {:.1} us max {} us, {:.2} ms/frame",
+            per(self.uploads),
+            per(self.bytes) / 1024.0,
+            self.max_bytes as f64 / 1024.0,
+            self.max_width,
+            self.max_height,
+            self.total_us as f64 / self.uploads as f64,
             self.max_us,
             per(self.total_us) / 1000.0
         ))
@@ -1100,6 +1153,8 @@ pub struct WriteCounters {
     pub bone_copies: u64,
     /// Ledger 105 probe window (zero unless `bone_write_probe` + profiler).
     pub bone_probe: BoneProbe,
+    /// Ledger 106 probe window (zero unless `texture_upload_probe` + profiler).
+    pub texture_probe: TextureUploadCounters,
 }
 
 impl WriteCounters {
@@ -1124,6 +1179,10 @@ impl WriteCounters {
             base.push_str("; ");
             base.push_str(&probe);
         }
+        if let Some(probe) = self.texture_probe.summary(frames) {
+            base.push_str("; ");
+            base.push_str(&probe);
+        }
         base
     }
 }
@@ -1131,6 +1190,27 @@ impl WriteCounters {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn texture_upload_probe_is_opt_in_and_aggregates() {
+        let default = PassToggles::default();
+        assert!(!default.texture_upload_probe);
+        assert!(!default.active_names().contains(&"texture_upload_probe"));
+        let parsed = PassToggles::parse("texture_upload_probe,bone_write_probe").expect("known toggles");
+        assert!(parsed.texture_upload_probe && parsed.bone_write_probe);
+        assert!(PassToggles::parse("texture_upload_probe_typo").is_err());
+        let mut c = TextureUploadCounters::default();
+        assert!(c.summary(10).is_none());
+        c.record(1024, 32, 32, 100);
+        c.record(2048, 64, 16, 300);
+        assert_eq!((c.uploads, c.bytes, c.max_bytes, c.max_width, c.max_height, c.total_us, c.max_us), (2, 3072, 2048, 64, 32, 400, 300));
+        let s = c.summary(2).expect("uploads recorded");
+        assert!(s.contains("1.00 uploads"), "{s}");
+        assert!(s.contains("64x32 max"), "{s}");
+        let mut z = TextureUploadCounters { uploads: u64::MAX, bytes: u64::MAX, total_us: u64::MAX, ..Default::default() };
+        z.record(10, 1, 1, 5);
+        assert_eq!((z.uploads, z.bytes, z.total_us), (u64::MAX, u64::MAX, u64::MAX));
+    }
 
     #[test]
     fn profiler_averages_and_reports_every_n_frames() {
@@ -1288,6 +1368,7 @@ mod tests {
             bone_direct: 10,
             bone_copies: 20,
             bone_probe: BoneProbe { writes: 20, bytes: 20_480, queued: 10, direct: 10, total_us: 400, max_us: 50 },
+            texture_probe: TextureUploadCounters { uploads: 10, bytes: 10_240, max_bytes: 4096, max_width: 64, max_height: 64, total_us: 500, max_us: 100 },
         };
         let s = c.summary(10);
         assert!(
@@ -1295,6 +1376,7 @@ mod tests {
             "{s}"
         );
         assert!(s.contains("bone-write-probe per frame: 2.0 writes (1.0 direct + 1.0 queued)"), "{s}");
+        assert!(s.contains("texture-upload-probe per frame: 1.00 uploads"), "{s}");
         assert!(WriteCounters::default().summary(0).contains("0.0 direct"));
     }
 
