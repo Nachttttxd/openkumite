@@ -376,6 +376,28 @@ impl VertexPackProbe {
     }
 }
 
+/// Ledger 131 (Croli Opus): Uint16 index feasibility per upload.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct IndexWidthProbe {
+    pub vertices: u64,
+    pub indices: u64,
+    pub max_index: u32,
+}
+impl IndexWidthProbe {
+    pub fn record(&mut self, vertices: usize, indices: &[u32]) {
+        self.vertices = vertices as u64;
+        self.indices = indices.len() as u64;
+        self.max_index = indices.iter().copied().max().unwrap_or(0);
+    }
+    pub fn u16_ok(self) -> bool {
+        self.vertices <= 65_536 && self.max_index < 65_536
+    }
+    pub fn summary(self, kind: &str) -> String {
+        let saved = if self.u16_ok() { self.indices * 2 } else { 0 };
+        format!("index-width-probe: kind={kind} vertices={} indices={} max_index={} u16={} saved_bytes={saved}", self.vertices, self.indices, self.max_index, if self.u16_ok() { "yes" } else { "no" })
+    }
+}
+
 /// Passes to skip, to bisect a slow frame on device. `true` = skip it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PassToggles {
@@ -656,6 +678,8 @@ pub struct PassToggles {
     pub early_slim_varyings: bool,
     /// Opt-in (ledger 130): vertex packing range probe. Default off.
     pub vertex_pack_probe: bool,
+    /// Opt-in (ledger 131): index width probe. Default off.
+    pub index_width_probe: bool,
 }
 
 impl Default for PassToggles {
@@ -719,6 +743,7 @@ impl Default for PassToggles {
             shadow_slim_varyings: false,
             early_slim_varyings: false,
             vertex_pack_probe: false,
+            index_width_probe: false,
         }
     }
 }
@@ -789,6 +814,7 @@ impl PassToggles {
                 "shadow_slim_varyings" => t.shadow_slim_varyings = true,
                 "early_slim_varyings" => t.early_slim_varyings = true,
                 "vertex_pack_probe" => t.vertex_pack_probe = true,
+                "index_width_probe" => t.index_width_probe = true,
                 // (ledger 129, Croli Opus: preset word, expands to the seven slim toggles;
                 // active_names shows the expanded set, no hidden state)
                 "all_slim_varyings" => {
@@ -883,6 +909,7 @@ impl PassToggles {
             ("shadow_slim_varyings", self.shadow_slim_varyings),
             ("early_slim_varyings", self.early_slim_varyings),
             ("vertex_pack_probe", self.vertex_pack_probe),
+            ("index_width_probe", self.index_width_probe),
         ];
         all.iter().filter(|(_, on)| *on).map(|(name, _)| *name).collect()
     }
@@ -1740,6 +1767,16 @@ mod fast_static_cell_ops_toggle_tests {
         assert_eq!(p.color.f16_exact, 2);
         assert!(PassToggles::parse("vertex_pack_probe").expect("known").vertex_pack_probe);
         assert!(!PassToggles::default().vertex_pack_probe);
+    }
+
+    #[test]
+    fn index_width_probe_bounds() {
+        let mut p = super::IndexWidthProbe::default();
+        p.record(3, &[0, 1, 2]);
+        assert!(p.u16_ok());
+        p.record(70_000, &[0, 65_536]);
+        assert!(!p.u16_ok());
+        assert!(PassToggles::parse("index_width_probe").expect("known").index_width_probe);
     }
 
     #[test]
