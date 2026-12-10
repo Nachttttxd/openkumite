@@ -5528,7 +5528,8 @@ impl Renderer {
             let light_fast = ttt_light_fast && !want_early;
             let fast = ttt_frag_fast && !want_early;
             // (ledger 118: caller CPU-gates slim on Tag mode; never early)
-            let slim = skinned_slim && !want_early;
+            // (ledger 128: caller gates early slim; light_fast stays non-early)
+            let slim = skinned_slim;
             let opaque_pipeline = if slim && light_fast {
                 &pipes.skinned_pipeline_slim_light_fast
             } else if slim {
@@ -6148,7 +6149,17 @@ impl Renderer {
                 diag::mark(&mut self.profiler, "characters");
                 if !tog.fighters && is_early.iter().any(|&e| e) {
                     pass.set_bind_group(0, &self.globals_group, &[]);
-                    draw_skinned(&mut pass, is_early, true, tog.skinned_pipeline_same_layout, tog.ttt_frag_fast, tog.ttt_light_fast, false, &mut stats, &mut calls);
+                    draw_skinned(
+                        &mut pass,
+                        is_early,
+                        true,
+                        tog.skinned_pipeline_same_layout,
+                        tog.ttt_frag_fast,
+                        tog.ttt_light_fast,
+                        tog.skinned_slim_varyings && tog.early_slim_varyings && cam.light.is_some_and(|l| l.more.is_some()),
+                        &mut stats,
+                        &mut calls,
+                    );
                 }
             }
         }
@@ -6162,7 +6173,17 @@ impl Renderer {
             if !tog.fighters && is_early.iter().any(|&e| e) {
                 let mut pass = begin(&mut enc, ("early models", wgpu::LoadOp::Load, wgpu::LoadOp::Load, wgpu::StoreOp::Store), Some(gpu_timing::Pass::EarlyModels));
                 pass.set_bind_group(0, &self.globals_group, &[]);
-                draw_skinned(&mut pass, is_early, true, tog.skinned_pipeline_same_layout, tog.ttt_frag_fast, tog.ttt_light_fast, false, &mut stats, &mut calls);
+                draw_skinned(
+                    &mut pass,
+                    is_early,
+                    true,
+                    tog.skinned_pipeline_same_layout,
+                    tog.ttt_frag_fast,
+                    tog.ttt_light_fast,
+                    tog.skinned_slim_varyings && tog.early_slim_varyings && cam.light.is_some_and(|l| l.more.is_some()),
+                    &mut stats,
+                    &mut calls,
+                );
             }
         }
         // the 2D drawn behind the fighters, then the fighters over it
