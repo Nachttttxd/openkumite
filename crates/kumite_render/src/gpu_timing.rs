@@ -249,7 +249,7 @@ impl GpuTimestamps {
                                 let end_offset = (range.end as usize - 1) * 8;
                                 let start = u64::from_ne_bytes(mapped[start_offset..start_offset + 8].try_into().unwrap_or([0; 8]));
                                 let end = u64::from_ne_bytes(mapped[end_offset..end_offset + 8].try_into().unwrap_or([0; 8]));
-                                let elapsed_ms = end.saturating_sub(start) as f64 * period_ns / 1_000_000.0;
+                                let elapsed_ms = crate::diag::timestamp_ticks_to_ms(start, end, period_ns);
                                 samples[n] = (pass, elapsed_ms);
                                 n += 1;
                             }

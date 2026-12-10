@@ -354,6 +354,15 @@ pub struct PassToggles {
     /// happens inside the profiler); no clock reads when off.
     /// Instrumentation only.
     pub cpu_poll_probe: bool,
+    /// Opt-in (ledger 111, DeepSeek): time the CPU side of the GPU
+    /// timestamp readback that already runs under the profiler
+    /// (`gpu_timing`: 15 passes, resolve+copy encode, then
+    /// map+poll after submit), reported beside `WriteCounters`.
+    /// DeepSeek's generic query-set design duplicates that system, so
+    /// this probes its overhead instead; no extra queries, resolves,
+    /// maps or polls. Needs profiler/logging on; no clock reads when
+    /// off. Instrumentation only.
+    pub timestamp_probe: bool,
 }
 
 impl Default for PassToggles {
@@ -400,6 +409,7 @@ impl Default for PassToggles {
             finish_probe: false,
             present_probe: false,
             cpu_poll_probe: false,
+            timestamp_probe: false,
         }
     }
 }
@@ -453,6 +463,7 @@ impl PassToggles {
                 "finish_probe" => t.finish_probe = true,
                 "present_probe" => t.present_probe = true,
                 "cpu_poll_probe" => t.cpu_poll_probe = true,
+                "timestamp_probe" => t.timestamp_probe = true,
                 other => return Err(format!("unknown pass {other:?}")),
             }
         }
@@ -519,6 +530,7 @@ impl PassToggles {
             ("finish_probe", self.finish_probe),
             ("present_probe", self.present_probe),
             ("cpu_poll_probe", self.cpu_poll_probe),
+            ("timestamp_probe", self.timestamp_probe),
         ];
         all.iter().filter(|(_, on)| *on).map(|(name, _)| *name).collect()
     }
@@ -820,6 +832,64 @@ impl PresentAcquireCounters {
             "present-probe per frame: acquire {}; present {}",
             side(self.acquire_calls, self.acquire_total_us, self.acquire_max_us, self.acquire_min_us, self.acquire_max_jump_us, self.acquire_stalls, self.acquire_stall_total_us),
             side(self.present_calls, self.present_total_us, self.present_max_us, self.present_min_us, self.present_max_jump_us, self.present_stalls, self.present_stall_total_us)
+        ))
+    }
+}
+
+/// GPU timestamp ticks to milliseconds. `period_ns` is
+/// `Queue::get_timestamp_period()` (ns per tick), so ms =
+/// ticks * period_ns / 1e6: 400 ticks at 2.5 ns/tick is 0.001 ms,
+/// not 1 ms (DeepSeek's ledger-111 test was 1000x off). A bad
+/// period (non-finite / non-positive) or reversed pair yields 0.
+pub fn timestamp_ticks_to_ms(begin: u64, end: u64, period_ns: f64) -> f64 {
+    if !period_ns.is_finite() || period_ns <= 0.0 {
+        return 0.0;
+    }
+    end.saturating_sub(begin) as f64 * period_ns / 1_000_000.0
+}
+
+/// Opt-in (ledger 111) CPU cost of the existing GPU timestamp
+/// readback, reported alongside `WriteCounters`. The renderer
+/// records through atomics; this is the taken snapshot. `encode`
+/// is resolve+copy recording into the frame encoder; `map` is
+/// `map_async` + the one nonblocking `device.poll` after submit
+/// (the async callback itself is not timed). Passes = timestamped
+/// passes in the readback mask.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct TimestampReadbackCounters {
+    pub readbacks: u64,
+    pub passes: u64,
+    pub encode_total_us: u64,
+    pub encode_max_us: u64,
+    pub map_total_us: u64,
+    pub map_max_us: u64,
+}
+
+impl TimestampReadbackCounters {
+    pub fn record_encode(&mut self, passes: u64, us: u64) {
+        self.readbacks = self.readbacks.saturating_add(1);
+        self.passes = self.passes.saturating_add(passes);
+        self.encode_total_us = self.encode_total_us.saturating_add(us);
+        self.encode_max_us = self.encode_max_us.max(us);
+    }
+    pub fn record_map(&mut self, us: u64) {
+        self.map_total_us = self.map_total_us.saturating_add(us);
+        self.map_max_us = self.map_max_us.max(us);
+    }
+    pub fn summary(&self, frames: u32) -> Option<String> {
+        if self.readbacks == 0 {
+            return None;
+        }
+        let n = f64::from(frames.max(1));
+        Some(format!(
+            "timestamp-probe per frame: {:.2} readbacks ({:.1} passes), encode avg {:.1} us max {} us, map+poll avg {:.1} us max {} us, {:.2} ms/frame",
+            self.readbacks as f64 / n,
+            self.passes as f64 / n,
+            self.encode_total_us as f64 / self.readbacks as f64,
+            self.encode_max_us,
+            self.map_total_us as f64 / self.readbacks as f64,
+            self.map_max_us,
+            (self.encode_total_us.saturating_add(self.map_total_us)) as f64 / n / 1000.0
         ))
     }
 }
@@ -1486,6 +1556,8 @@ pub struct WriteCounters {
     pub finish_probe: FinishCounters,
     /// Ledger 109 probe window (zero unless `present_probe` + profiler).
     pub present_probe: PresentAcquireCounters,
+    /// Ledger 111 probe window (zero unless `timestamp_probe` + profiler).
+    pub timestamp_probe: TimestampReadbackCounters,
 }
 
 impl WriteCounters {
@@ -1523,6 +1595,10 @@ impl WriteCounters {
             base.push_str(&probe);
         }
         if let Some(probe) = self.present_probe.summary(frames) {
+            base.push_str("; ");
+            base.push_str(&probe);
+        }
+        if let Some(probe) = self.timestamp_probe.summary(frames) {
             base.push_str("; ");
             base.push_str(&probe);
         }
@@ -1622,6 +1698,37 @@ mod tests {
         let mut z = PresentAcquireCounters { acquire_calls: u64::MAX, acquire_total_us: u64::MAX, ..Default::default() };
         z.record_acquire(5);
         assert_eq!((z.acquire_calls, z.acquire_total_us), (u64::MAX, u64::MAX));
+    }
+
+    #[test]
+    fn timestamp_probe_is_opt_in_tick_math_and_aggregates() {
+        let default = PassToggles::default();
+        assert!(!default.timestamp_probe);
+        assert!(!default.active_names().contains(&"timestamp_probe"));
+        let parsed = PassToggles::parse("timestamp_probe,cpu_poll_probe").expect("known toggles");
+        assert!(parsed.timestamp_probe && parsed.cpu_poll_probe);
+        assert!(PassToggles::parse("timestamp_probe_typo").is_err());
+        // Tick math (flagged in DeepSeek's reply): period is ns/tick.
+        assert!((timestamp_ticks_to_ms(0, 400, 2.5) - 0.001).abs() < 1e-12);
+        assert!((timestamp_ticks_to_ms(0, 400_000, 2.5) - 1.0).abs() < 1e-12);
+        assert!((timestamp_ticks_to_ms(0, 800_000, 2.5) - 2.0).abs() < 1e-12);
+        assert_eq!(timestamp_ticks_to_ms(800_000, 0, 2.5), 0.0);
+        assert_eq!(timestamp_ticks_to_ms(0, 400_000, f64::NAN), 0.0);
+        assert_eq!(timestamp_ticks_to_ms(0, 400_000, 0.0), 0.0);
+        let mut c = TimestampReadbackCounters::default();
+        assert!(c.summary(10).is_none());
+        c.record_encode(15, 100);
+        c.record_map(300);
+        c.record_encode(10, 200);
+        c.record_map(100);
+        assert_eq!((c.readbacks, c.passes, c.encode_total_us, c.encode_max_us, c.map_total_us, c.map_max_us), (2, 25, 300, 200, 400, 300));
+        let s = c.summary(2).expect("readbacks recorded");
+        assert!(s.contains("timestamp-probe per frame: 1.00 readbacks (12.5 passes)"), "{s}");
+        assert!(s.contains("encode avg 150.0 us max 200 us, map+poll avg 200.0 us max 300 us, 0.35 ms/frame"), "{s}");
+        let mut z = TimestampReadbackCounters { readbacks: u64::MAX, passes: u64::MAX, encode_total_us: u64::MAX, map_total_us: u64::MAX, ..Default::default() };
+        z.record_encode(15, 5);
+        z.record_map(5);
+        assert_eq!((z.readbacks, z.passes, z.encode_total_us, z.map_total_us), (u64::MAX, u64::MAX, u64::MAX, u64::MAX));
     }
 
     #[test]
@@ -1845,6 +1952,7 @@ mod tests {
                 present_min_us: 50,
                 ..Default::default()
             },
+            timestamp_probe: TimestampReadbackCounters { readbacks: 10, passes: 150, encode_total_us: 1000, encode_max_us: 200, map_total_us: 2000, map_max_us: 400 },
         };
         let s = c.summary(10);
         assert!(
@@ -1856,6 +1964,7 @@ mod tests {
         assert!(s.contains("submit-probe per frame: 1.00 submits"), "{s}");
         assert!(s.contains("finish-probe per frame: 1.00 finishes"), "{s}");
         assert!(s.contains("present-probe per frame: acquire 1.00 calls"), "{s}");
+        assert!(s.contains("timestamp-probe per frame: 1.00 readbacks (15.0 passes)"), "{s}");
         assert!(WriteCounters::default().summary(0).contains("0.0 direct"));
     }
 

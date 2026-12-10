@@ -150,6 +150,12 @@ struct WriteCounts {
     pre_pres_stalls: AtomicU64,
     pre_pres_stall_us: AtomicU64,
     pre_pres_last_us: AtomicU64,
+    ts_readbacks: AtomicU64,
+    ts_passes: AtomicU64,
+    ts_encode_total_us: AtomicU64,
+    ts_encode_max_us: AtomicU64,
+    ts_map_total_us: AtomicU64,
+    ts_map_max_us: AtomicU64,
 }
 
 impl Default for WriteCounts {
@@ -210,6 +216,12 @@ impl WriteCounts {
             pre_pres_stalls: AtomicU64::new(0),
             pre_pres_stall_us: AtomicU64::new(0),
             pre_pres_last_us: AtomicU64::new(0),
+            ts_readbacks: AtomicU64::new(0),
+            ts_passes: AtomicU64::new(0),
+            ts_encode_total_us: AtomicU64::new(0),
+            ts_encode_max_us: AtomicU64::new(0),
+            ts_map_total_us: AtomicU64::new(0),
+            ts_map_max_us: AtomicU64::new(0),
         }
     }
 
@@ -4204,6 +4216,14 @@ impl Renderer {
                 present_stall_total_us: c.pre_pres_stall_us.swap(0, Relaxed),
                 last_present_us: c.pre_pres_last_us.swap(0, Relaxed),
             },
+            timestamp_probe: diag::TimestampReadbackCounters {
+                readbacks: c.ts_readbacks.swap(0, Relaxed),
+                passes: c.ts_passes.swap(0, Relaxed),
+                encode_total_us: c.ts_encode_total_us.swap(0, Relaxed),
+                encode_max_us: c.ts_encode_max_us.swap(0, Relaxed),
+                map_total_us: c.ts_map_total_us.swap(0, Relaxed),
+                map_max_us: c.ts_map_max_us.swap(0, Relaxed),
+            },
         }
     }
 
@@ -6221,7 +6241,20 @@ impl Renderer {
         let timestamp_mask = timestamp_mask.get();
         if let (Some(slot), Some(timestamps)) = (timestamp_slot, self.gpu_timestamps.as_ref()) {
             if timestamp_mask != 0 {
+                // Ledger 111: time the resolve+copy encode only when
+                // the probe + profiler are on (non-wasm); else plain.
+                #[cfg(not(target_arch = "wasm32"))]
+                let ts_t0 = (self.toggles.timestamp_probe && self.profiler.is_some()).then(std::time::Instant::now);
                 timestamps.encode_readback(slot, timestamp_mask, &mut enc);
+                #[cfg(not(target_arch = "wasm32"))]
+                if let Some(ts_t0) = ts_t0 {
+                    let us = ts_t0.elapsed().as_micros() as u64;
+                    let c = &self.counts;
+                    c.ts_readbacks.fetch_add(1, Relaxed);
+                    c.ts_passes.fetch_add(u64::from(timestamp_mask.count_ones()), Relaxed);
+                    c.ts_encode_total_us.fetch_add(us, Relaxed);
+                    c.ts_encode_max_us.fetch_max(us, Relaxed);
+                }
             } else {
                 timestamps.cancel(slot);
             }
@@ -6280,7 +6313,18 @@ impl Renderer {
         }
         if let (Some(slot), Some(timestamps)) = (timestamp_slot, self.gpu_timestamps.as_mut()) {
             if timestamp_mask != 0 {
+                // Ledger 111: time map_async + the one nonblocking
+                // poll inside map_submitted, probe + profiler only.
+                #[cfg(not(target_arch = "wasm32"))]
+                let ts_t0 = (self.toggles.timestamp_probe && self.profiler.is_some()).then(std::time::Instant::now);
                 timestamps.map_submitted(slot, timestamp_mask, &self.device);
+                #[cfg(not(target_arch = "wasm32"))]
+                if let Some(ts_t0) = ts_t0 {
+                    let us = ts_t0.elapsed().as_micros() as u64;
+                    let c = &self.counts;
+                    c.ts_map_total_us.fetch_add(us, Relaxed);
+                    c.ts_map_max_us.fetch_max(us, Relaxed);
+                }
             }
         }
         if redraw_shadow_picture {
