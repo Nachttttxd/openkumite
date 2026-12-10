@@ -152,6 +152,62 @@ fn create_render_pipeline_counted(device: &wgpu::Device, desc: &wgpu::RenderPipe
     pipeline
 }
 
+/// Ledger 114 shader-module counters: both `create_shader_module`
+/// sites are in the constructor before toggles exist, so timing is
+/// recorded at startup (2 clock reads, none per frame, none on
+/// wasm) and only reported when `shader_module_probe` is on.
+#[derive(Default)]
+struct ShaderModuleProbeCounts {
+    creates: AtomicU64,
+    total_us: AtomicU64,
+    max_us: AtomicU64,
+    max_label: std::sync::Mutex<&'static str>,
+    total_bytes: AtomicU64,
+    max_bytes: AtomicU64,
+}
+impl ShaderModuleProbeCounts {
+    #[cfg(not(target_arch = "wasm32"))]
+    fn record(&self, us: u64, label: &'static str, bytes: u64) {
+        self.creates.fetch_add(1, Relaxed);
+        self.total_us.fetch_add(us, Relaxed);
+        self.total_bytes.fetch_add(bytes, Relaxed);
+        if us > self.max_us.fetch_max(us, Relaxed) {
+            if let Ok(mut held) = self.max_label.lock() {
+                *held = label;
+            }
+            self.max_bytes.store(bytes, Relaxed);
+        }
+    }
+    fn take(&self, report: bool) -> diag::ShaderModuleCounters {
+        let taken = diag::ShaderModuleCounters {
+            creates: self.creates.swap(0, Relaxed),
+            total_us: self.total_us.swap(0, Relaxed),
+            max_us: self.max_us.swap(0, Relaxed),
+            max_label: self.max_label.lock().map(|mut held| std::mem::take(&mut *held)).unwrap_or_default(),
+            total_bytes: self.total_bytes.swap(0, Relaxed),
+            max_bytes: self.max_bytes.swap(0, Relaxed),
+        };
+        if report {
+            taken
+        } else {
+            diag::ShaderModuleCounters::default()
+        }
+    }
+}
+
+/// Every renderer `create_shader_module` goes here (ledger 114).
+fn create_shader_module_counted(device: &wgpu::Device, label: &'static str, source: std::borrow::Cow<'_, str>, counts: &ShaderModuleProbeCounts) -> wgpu::ShaderModule {
+    let bytes = source.len() as u64;
+    #[cfg(not(target_arch = "wasm32"))]
+    let t0 = std::time::Instant::now();
+    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some(label), source: wgpu::ShaderSource::Wgsl(source) });
+    #[cfg(not(target_arch = "wasm32"))]
+    counts.record(t0.elapsed().as_micros() as u64, label, bytes);
+    #[cfg(target_arch = "wasm32")]
+    let _ = (label, bytes, counts);
+    module
+}
+
 /// Counters of the animation's queue traffic, read once a second by the app's log
 /// (only counted while profiling). Round 29, Claude reply #12.
 struct WriteCounts {
@@ -2246,6 +2302,8 @@ pub struct Renderer {
     counts: WriteCounts,
     /// Ledger 113 pipeline-create counters (shared with `make_pipes`).
     pipeline_counts: Arc<PipelineProbeCounts>,
+    /// Ledger 114 shader-module-create counters (constructor sites).
+    shader_module_counts: Arc<ShaderModuleProbeCounts>,
     /// The write-cost probe (round 28): made on first use, only with the `write_probe`
     /// toggle and profiling on. Native only — wasm keeps the per-mesh writes.
     #[cfg(not(target_arch = "wasm32"))]
@@ -2846,7 +2904,8 @@ impl Renderer {
         let blit_linear =
             device.create_sampler(&wgpu::SamplerDescriptor { label: Some("blit linear"), mag_filter: wgpu::FilterMode::Linear, min_filter: wgpu::FilterMode::Linear, ..Default::default() });
         let pipeline_counts = Arc::new(PipelineProbeCounts::default());
-        let blit_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("blit"), source: wgpu::ShaderSource::Wgsl(BLIT_WGSL.into()) });
+        let shader_module_counts = Arc::new(ShaderModuleProbeCounts::default());
+        let blit_shader = create_shader_module_counted(&device, "blit", BLIT_WGSL.into(), &shader_module_counts);
         let blit_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("blit"), bind_group_layouts: &[Some(&texture_layout)], immediate_size: 0 });
         let blit_pipeline = create_render_pipeline_counted(
             &device,
@@ -2899,7 +2958,7 @@ impl Renderer {
         // perspective; the w trick (shade * w and w, divided per pixel) would match it, if WebGL ever needs it exact
         let source = include_str!("shader.wgsl");
         let source = if cfg!(target_arch = "wasm32") && info.backend == wgpu::Backend::Gl { source.replace("@interpolate(linear) ", "").into() } else { source.into() };
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("openkumite"), source: wgpu::ShaderSource::Wgsl(source) });
+        let shader = create_shader_module_counted(&device, "openkumite", source, &shader_module_counts);
         let layout = |groups: &[Option<&wgpu::BindGroupLayout>]| device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: None, bind_group_layouts: groups, immediate_size: 0 });
         let skinned_layout = layout(&[Some(&globals_layout), Some(&texture_layout), Some(&bones_layout)]);
         // (round 20, the layout split: only `vs_sky` reads the spin group (shader.wgsl:478, 494) —
@@ -3235,6 +3294,7 @@ impl Renderer {
             bone_staging: None,
             counts: Default::default(),
             pipeline_counts,
+            shader_module_counts,
             #[cfg(not(target_arch = "wasm32"))]
             probe: None,
             #[cfg(not(target_arch = "wasm32"))]
@@ -4338,6 +4398,7 @@ impl Renderer {
             },
             bind_group_create_probe: diag::BindGroupCreateCounters { creates: c.bg_creates.swap(0, Relaxed), total_us: c.bg_total_us.swap(0, Relaxed), max_us: c.bg_max_us.swap(0, Relaxed) },
             pipeline_probe: self.pipeline_counts.take(self.toggles.pipeline_probe),
+            shader_module_probe: self.shader_module_counts.take(self.toggles.shader_module_probe),
         }
     }
 

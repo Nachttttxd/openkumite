@@ -381,6 +381,15 @@ pub struct PassToggles {
     /// first taken window then holds the startup compile cost.
     /// Instrumentation only.
     pub pipeline_probe: bool,
+    /// Opt-in (ledger 114): report `create_shader_module` CPU time
+    /// beside `WriteCounters`, with the slowest module's label and
+    /// WGSL source size. Exactly two sites exist, both in the
+    /// renderer constructor (`blit`, `openkumite`) before toggles
+    /// are read, so timing is recorded at startup (2 clock reads,
+    /// none per frame; none on wasm) and only reported when this
+    /// is on — the first taken window holds the startup cost.
+    /// wgpu creation is infallible. Instrumentation only.
+    pub shader_module_probe: bool,
 }
 
 impl Default for PassToggles {
@@ -430,6 +439,7 @@ impl Default for PassToggles {
             timestamp_probe: false,
             bind_group_create_probe: false,
             pipeline_probe: false,
+            shader_module_probe: false,
         }
     }
 }
@@ -486,6 +496,7 @@ impl PassToggles {
                 "timestamp_probe" => t.timestamp_probe = true,
                 "bind_group_create_probe" => t.bind_group_create_probe = true,
                 "pipeline_probe" => t.pipeline_probe = true,
+                "shader_module_probe" => t.shader_module_probe = true,
                 other => return Err(format!("unknown pass {other:?}")),
             }
         }
@@ -555,6 +566,7 @@ impl PassToggles {
             ("timestamp_probe", self.timestamp_probe),
             ("bind_group_create_probe", self.bind_group_create_probe),
             ("pipeline_probe", self.pipeline_probe),
+            ("shader_module_probe", self.shader_module_probe),
         ];
         all.iter().filter(|(_, on)| *on).map(|(name, _)| *name).collect()
     }
@@ -797,6 +809,50 @@ impl PipelineCounters {
             self.total_us as f64 / self.attempts as f64,
             self.max_us,
             if self.max_label.is_empty() { "unlabelled" } else { self.max_label },
+            self.total_us as f64 / 1000.0,
+            self.total_us as f64 / n / 1000.0
+        ))
+    }
+}
+
+/// Opt-in (ledger 114) shader-module-create window, reported
+/// alongside `WriteCounters`. Renderer records through shared
+/// atomics (both creations are in the constructor, before toggles
+/// exist); this is the taken snapshot. `max_label`/`max_bytes`
+/// name/size the slowest single module's WGSL source.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct ShaderModuleCounters {
+    pub creates: u64,
+    pub total_us: u64,
+    pub max_us: u64,
+    pub max_label: &'static str,
+    pub total_bytes: u64,
+    pub max_bytes: u64,
+}
+impl ShaderModuleCounters {
+    pub fn record(&mut self, us: u64, label: &'static str, bytes: u64) {
+        self.creates = self.creates.saturating_add(1);
+        self.total_us = self.total_us.saturating_add(us);
+        self.total_bytes = self.total_bytes.saturating_add(bytes);
+        if us > self.max_us {
+            self.max_us = us;
+            self.max_label = label;
+            self.max_bytes = bytes;
+        }
+    }
+    pub fn summary(&self, frames: u32) -> Option<String> {
+        if self.creates == 0 {
+            return None;
+        }
+        let n = f64::from(frames.max(1));
+        Some(format!(
+            "shader-module-probe: {} creates ({:.1} KB source), avg {:.1} us max {} us ({} {:.1} KB), total {:.2} ms, {:.2} ms/frame",
+            self.creates,
+            self.total_bytes as f64 / 1024.0,
+            self.total_us as f64 / self.creates as f64,
+            self.max_us,
+            if self.max_label.is_empty() { "unlabelled" } else { self.max_label },
+            self.max_bytes as f64 / 1024.0,
             self.total_us as f64 / 1000.0,
             self.total_us as f64 / n / 1000.0
         ))
@@ -1655,6 +1711,9 @@ pub struct WriteCounters {
     /// Ledger 113 probe window (reported only with `pipeline_probe`;
     /// the first window holds the constructor compile cost).
     pub pipeline_probe: PipelineCounters,
+    /// Ledger 114 probe window (reported only with
+    /// `shader_module_probe`; first window holds constructor cost).
+    pub shader_module_probe: ShaderModuleCounters,
 }
 
 impl WriteCounters {
@@ -1704,6 +1763,10 @@ impl WriteCounters {
             base.push_str(&probe);
         }
         if let Some(probe) = self.pipeline_probe.summary(frames) {
+            base.push_str("; ");
+            base.push_str(&probe);
+        }
+        if let Some(probe) = self.shader_module_probe.summary(frames) {
             base.push_str("; ");
             base.push_str(&probe);
         }
@@ -2066,6 +2129,27 @@ mod tests {
     }
 
     #[test]
+    fn shader_module_probe_is_opt_in_and_aggregates() {
+        let default = PassToggles::default();
+        assert!(!default.shader_module_probe);
+        assert!(!default.active_names().contains(&"shader_module_probe"));
+        let parsed = PassToggles::parse("shader_module_probe,pipeline_probe").expect("known toggles");
+        assert!(parsed.shader_module_probe && parsed.pipeline_probe);
+        assert!(PassToggles::parse("shader_module_probe_typo").is_err());
+        let mut c = ShaderModuleCounters::default();
+        assert!(c.summary(10).is_none());
+        c.record(100, "blit", 1024);
+        c.record(900, "openkumite", 102_400);
+        c.record(900, "blit", 2048);
+        assert_eq!((c.creates, c.total_us, c.max_us, c.max_label, c.total_bytes, c.max_bytes), (3, 1900, 900, "openkumite", 105_472, 102_400));
+        let s = c.summary(10).expect("summary");
+        assert!(s.contains("3 creates (103.0 KB source), avg 633.3 us max 900 us (openkumite 100.0 KB), total 1.90 ms, 0.19 ms/frame"), "{s}");
+        let mut z = ShaderModuleCounters { creates: u64::MAX, total_us: u64::MAX, total_bytes: u64::MAX, ..Default::default() };
+        z.record(5, "blit", 10);
+        assert_eq!((z.creates, z.total_us, z.total_bytes, z.max_label), (u64::MAX, u64::MAX, u64::MAX, "blit"));
+    }
+
+    #[test]
     fn write_counters_report_per_frame_averages() {
         let c = WriteCounters {
             direct: 20,
@@ -2097,6 +2181,7 @@ mod tests {
             timestamp_probe: TimestampReadbackCounters { readbacks: 10, passes: 150, encode_total_us: 1000, encode_max_us: 200, map_total_us: 2000, map_max_us: 400 },
             bind_group_create_probe: BindGroupCreateCounters { creates: 10, total_us: 1000, max_us: 200 },
             pipeline_probe: PipelineCounters { attempts: 10, total_us: 5000, max_us: 900, max_label: "skinned" },
+            shader_module_probe: ShaderModuleCounters { creates: 2, total_us: 4000, max_us: 3900, max_label: "openkumite", total_bytes: 105_472, max_bytes: 102_400 },
         };
         let s = c.summary(10);
         assert!(
@@ -2111,6 +2196,7 @@ mod tests {
         assert!(s.contains("timestamp-probe per frame: 1.00 readbacks (15.0 passes)"), "{s}");
         assert!(s.contains("bind-group-create-probe per frame: 1.00 creates"), "{s}");
         assert!(s.contains("pipeline-probe: 10 attempts, avg 500.0 us max 900 us (skinned), total 5.00 ms"), "{s}");
+        assert!(s.contains("shader-module-probe: 2 creates (103.0 KB source), avg 2000.0 us max 3900 us (openkumite 100.0 KB), total 4.00 ms"), "{s}");
         assert!(WriteCounters::default().summary(0).contains("0.0 direct"));
     }
 
