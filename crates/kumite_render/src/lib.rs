@@ -713,6 +713,8 @@ struct Pipes {
     static_pipeline: wgpu::RenderPipeline,
     static_z_pipeline: wgpu::RenderPipeline,
     static_fringe_pipeline: wgpu::RenderPipeline,
+    static_pipeline_slim: wgpu::RenderPipeline,
+    static_z_pipeline_slim: wgpu::RenderPipeline,
     sky_pipeline: wgpu::RenderPipeline,
     /// The drum with depth (`Camera::sky_depth`).
     sky_depth_pipeline: wgpu::RenderPipeline,
@@ -3189,6 +3191,8 @@ impl Renderer {
             let static_z_pipeline = make("static z", &static_layout, "vs_static", "fs_static_z", &static_vb, true, Less, tri, None);
             let static_fringe_pipeline =
                 make("static fringe", &static_layout, "vs_static", "fs_static_fringe", &static_vb, false, Less, tri, Some(wgpu::BlendState { color: blend.color, alpha: keep_alpha }));
+            let static_pipeline_slim = make("static slim", &static_layout, "vs_static_slim", "fs_static_slim", &static_vb, true, Less, tri, None);
+            let static_z_pipeline_slim = make("static z slim", &static_layout, "vs_static_slim", "fs_static_z_slim", &static_vb, true, Less, tri, None);
             let sky_pipeline = make("sky", &sky_layout, "vs_sky", "fs_unlit", &static_vb, false, Always, tri, None);
             let sky_depth_pipeline = make("sky depth", &sky_layout, "vs_sky", "fs_unlit", &static_vb, true, Less, tri, None);
             // (what is drawn kept as it is: the blends' alpha)
@@ -3291,6 +3295,8 @@ impl Renderer {
                 static_pipeline,
                 static_z_pipeline,
                 static_fringe_pipeline,
+                static_pipeline_slim,
+                static_z_pipeline_slim,
                 sky_pipeline,
                 sky_depth_pipeline,
                 stage_blends,
@@ -5500,11 +5506,19 @@ impl Renderer {
             let mut binder = SpinBinder::new();
             for (pipeline, meshes) in order {
                 // (the grass's full texels: a sky mesh's cut as the drum's)
-                let full = if std::ptr::eq(pipeline, &pipes.static_pipeline) { &pipes.static_z_pipeline } else { pipeline };
+                let slim_statics = std::ptr::eq(pipeline, &pipes.static_pipeline) && tog.static_slim_varyings;
+                let pipeline = if slim_statics { &pipes.static_pipeline_slim } else { pipeline };
+                let full = if slim_statics {
+                    &pipes.static_z_pipeline_slim
+                } else if std::ptr::eq(pipeline, &pipes.static_pipeline) {
+                    &pipes.static_z_pipeline
+                } else {
+                    pipeline
+                };
                 // (a stage mesh the camera cannot see is not drawn: its bounds through the floor — never a
                 // floor-cell mesh, whose vertices the shader moves by whole windows, and never the drum's
                 // meshes, which are placed by the sky, not the floor)
-                let is_statics = std::ptr::eq(pipeline, &pipes.static_pipeline);
+                let is_statics = slim_statics || std::ptr::eq(pipeline, &pipes.static_pipeline);
                 let ordered = if is_statics && !tog.statics { batched.and_then(|bs| bs.ordered()) } else { None };
                 let batch_cull = (!(tog.no_cull || tog.no_cell_cull)).then_some(&frame_cull);
                 for (blend, pipeline) in [(0, pipeline), (5, pipeline), (4, full)] {

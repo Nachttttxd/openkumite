@@ -399,6 +399,38 @@ fn vs_static(@location(0) pos: vec3<f32>, @location(1) uv: vec2<f32>, @location(
 
 // A/B variant used only by static stage strips. The vertex layout and all outputs
 // are identical; non-cell vertices avoid evaluating cell_shift and distance.
+// Ledger 122 opt-in slim statics: normal/env varyings dropped; env_uv and
+// every other value preserved exactly via static_vertex conversion.
+struct VsOutStaticSlim {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) @interpolate(perspective, centroid) uv: vec2<f32>,
+    @location(1) color: vec4<f32>,
+    @location(2) world: vec3<f32>,
+    @location(3) dropped: f32,
+    @location(4) fog: f32,
+    @location(5) @interpolate(linear) shade: f32,
+};
+@vertex
+fn vs_static_slim(@location(0) pos: vec3<f32>, @location(1) uv: vec2<f32>, @location(2) color: vec4<f32>,
+                  @location(3) cell: vec4<f32>, @location(4) normal: vec4<f32>) -> VsOutStaticSlim {
+    let d = static_vertex(pos, uv, color, cell, normal, g.floor, false);
+    var o: VsOutStaticSlim;
+    o.clip = d.clip; o.uv = d.uv; o.color = d.color; o.world = d.world;
+    o.dropped = d.dropped; o.fog = d.fog; o.shade = d.shade;
+    return o;
+}
+fn slim_to_vsout(i: VsOutStaticSlim) -> VsOut {
+    var o: VsOut;
+    o.clip = i.clip; o.uv = i.uv; o.color = i.color; o.world = i.world;
+    o.normal = vec3(0.0); o.dropped = i.dropped; o.fog = i.fog;
+    o.env = vec4(0.0); o.shade = i.shade;
+    return o;
+}
+@fragment
+fn fs_static_slim(i: VsOutStaticSlim) -> @location(0) vec4<f32> { let t = static_texel(slim_to_vsout(i)); return vec4(t.rgb, cut(t.a)); }
+@fragment
+fn fs_static_z_slim(i: VsOutStaticSlim) -> @location(0) vec4<f32> { let t = static_texel(slim_to_vsout(i)); if (t.a * i.color.a < 254.5 / 255.0) { discard; } return vec4(t.rgb, 1.0); }
+
 @vertex
 fn vs_static_fast(@location(0) pos: vec3<f32>, @location(1) uv: vec2<f32>, @location(2) color: vec4<f32>,
                   @location(3) cell: vec4<f32>, @location(4) normal: vec4<f32>) -> VsOut {

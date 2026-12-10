@@ -446,6 +446,9 @@ pub struct PassToggles {
     /// Opt-in (ledger 121, Croli Opus): at skinned-model upload, log exact
     /// rigid [1,0,0,0] weight share. Read-only. Default off.
     pub skin_weight_probe: bool,
+    /// Opt-in (ledger 122, Croli Opus adapted): main statics through slim
+    /// varyings (normal/env dropped, env_uv preserved). Default off.
+    pub static_slim_varyings: bool,
 }
 
 impl Default for PassToggles {
@@ -501,6 +504,7 @@ impl Default for PassToggles {
             strip_bind_dedup: false,
             main_character_timestamp_probe: false,
             skin_weight_probe: false,
+            static_slim_varyings: false,
         }
     }
 }
@@ -563,6 +567,7 @@ impl PassToggles {
                 "strip_bind_dedup" => t.strip_bind_dedup = true,
                 "main_character_timestamp_probe" => t.main_character_timestamp_probe = true,
                 "skin_weight_probe" => t.skin_weight_probe = true,
+                "static_slim_varyings" => t.static_slim_varyings = true,
                 other => return Err(format!("unknown pass {other:?}")),
             }
         }
@@ -638,6 +643,7 @@ impl PassToggles {
             ("strip_bind_dedup", self.strip_bind_dedup),
             ("main_character_timestamp_probe", self.main_character_timestamp_probe),
             ("skin_weight_probe", self.skin_weight_probe),
+            ("static_slim_varyings", self.static_slim_varyings),
         ];
         all.iter().filter(|(_, on)| *on).map(|(name, _)| *name).collect()
     }
@@ -1421,6 +1427,14 @@ mod fast_static_cell_ops_toggle_tests {
         probe.record(&[rigid, neg, nan]);
         assert_eq!((probe.vertices, probe.rigid_exact, probe.blended), (3, 1, 2));
         assert!(probe.summary().contains("rigid_percent=33.33"));
+    }
+
+    #[test]
+    fn static_slim_varyings_is_opt_in_and_composes() {
+        assert!(!PassToggles::default().static_slim_varyings);
+        let enabled = PassToggles::parse("static_slim_varyings").expect("known toggle");
+        assert!(enabled.static_slim_varyings);
+        assert_eq!(enabled.active_names(), vec!["static_slim_varyings"]);
     }
 
     #[test]
