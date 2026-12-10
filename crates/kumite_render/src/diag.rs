@@ -817,6 +817,16 @@ impl PassToggles {
                 "index_width_probe" => t.index_width_probe = true,
                 // (ledger 132, Croli Opus: combined candidate preset; expands only,
                 // active_names shows the real set)
+                "probe_preset" => {
+                    t.main_character_timestamp_probe = true;
+                    t.strip_draw_probe = true;
+                    t.skin_weight_probe = true;
+                    t.static_vertex_probe = true;
+                    t.vertex_pack_probe = true;
+                    t.index_width_probe = true;
+                    t.render_scale_probe = true;
+                    t.shadow_picture_probe = true;
+                }
                 "perf_preset" => {
                     t.strip_mega_batches = true;
                     t.strip_bind_dedup = true;
@@ -1800,6 +1810,22 @@ mod fast_static_cell_ops_toggle_tests {
         assert!(t.skinned_slim_varyings && t.static_slim_varyings && t.strip_slim_varyings && t.sky_slim_varyings && t.particle_slim_varyings && t.shadow_slim_varyings && t.early_slim_varyings);
         assert!(!t.ttt_frag_fast && !t.ttt_light_fast && !t.present_no_vsync && !t.no_particle_shadows);
         assert!(!t.active_names().contains(&"perf_preset"));
+    }
+
+    #[test]
+    fn probe_preset_expands() {
+        let t = PassToggles::parse("probe_preset").expect("known");
+        assert!(
+            t.main_character_timestamp_probe
+                && t.strip_draw_probe
+                && t.skin_weight_probe
+                && t.static_vertex_probe
+                && t.vertex_pack_probe
+                && t.index_width_probe
+                && t.render_scale_probe
+                && t.shadow_picture_probe
+        );
+        assert!(!t.active_names().contains(&"probe_preset"));
     }
 
     #[test]
