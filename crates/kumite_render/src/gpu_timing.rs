@@ -14,7 +14,9 @@ use std::{
 
 const SLOT_COUNT: usize = 3;
 const PASS_COUNT: usize = 15;
-const QUERY_COUNT: u32 = (PASS_COUNT * 2) as u32;
+const MARKER_COUNT: u32 = 4;
+const MARKER_BASE: u32 = (PASS_COUNT * 2) as u32;
+const QUERY_COUNT: u32 = MARKER_BASE + MARKER_COUNT;
 const READBACK_BYTES: u64 = QUERY_COUNT as u64 * 8;
 const RESOLVE_BYTES: u64 = wgpu::QUERY_RESOLVE_BUFFER_ALIGNMENT;
 
@@ -87,6 +89,54 @@ impl Pass {
     }
 }
 
+/// Ledger 120 opt-in markers inside existing passes, outside every Pass
+/// pair so old indices/semantics are unchanged.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub(super) enum Marker {
+    StageBegin = 0,
+    StripsEnd = 1,
+    CharactersBegin = 2,
+    CharactersEnd = 3,
+}
+impl Marker {
+    #[cfg(test)]
+    pub(super) const ALL: [Self; MARKER_COUNT as usize] = [Self::StageBegin, Self::StripsEnd, Self::CharactersBegin, Self::CharactersEnd];
+    pub(super) const fn query_index(self) -> u32 {
+        MARKER_BASE + self as u32
+    }
+    pub(super) const fn bit(self) -> u8 {
+        1 << self as u8
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Region {
+    StageAndStrips,
+    Between,
+    Characters,
+}
+impl Region {
+    pub(super) const ALL: [Self; 3] = [Self::StageAndStrips, Self::Between, Self::Characters];
+    const fn endpoints(self) -> (Marker, Marker) {
+        match self {
+            Self::StageAndStrips => (Marker::StageBegin, Marker::StripsEnd),
+            Self::Between => (Marker::StripsEnd, Marker::CharactersBegin),
+            Self::Characters => (Marker::CharactersBegin, Marker::CharactersEnd),
+        }
+    }
+    const fn label(self) -> &'static str {
+        match self {
+            Self::StageAndStrips => "main-stage-strips",
+            Self::Between => "main-between",
+            Self::Characters => "main-characters",
+        }
+    }
+    pub(super) const fn complete(self, marker_mask: u8) -> bool {
+        let (begin, end) = self.endpoints();
+        marker_mask & begin.bit() != 0 && marker_mask & end.bit() != 0
+    }
+}
+
 pub(super) fn writes(query_set: &wgpu::QuerySet, pass: Pass) -> wgpu::RenderPassTimestampWrites<'_> {
     let range = pass.query_range();
     wgpu::RenderPassTimestampWrites { query_set, beginning_of_pass_write_index: Some(range.start), end_of_pass_write_index: Some(range.end - 1) }
@@ -106,19 +156,23 @@ struct Slot {
 struct Agg {
     window_start: Instant,
     samples_ms: [Vec<f64>; PASS_COUNT],
+    regions_ms: [Vec<f64>; 3],
     frames: u32,
 }
 
 impl Agg {
     fn new() -> Self {
-        Self { window_start: Instant::now(), samples_ms: std::array::from_fn(|_| Vec::new()), frames: 0 }
+        Self { window_start: Instant::now(), samples_ms: std::array::from_fn(|_| Vec::new()), regions_ms: std::array::from_fn(|_| Vec::new()), frames: 0 }
     }
 
     /// Add one frame's samples; returns the summary line when the 1-second window closes.
-    fn add(&mut self, samples: &[(Pass, f64)], skipped_total: u64) -> Option<String> {
+    fn add(&mut self, samples: &[(Pass, f64)], regions: &[(Region, f64)], skipped_total: u64) -> Option<String> {
         self.frames += 1;
         for &(pass, ms) in samples {
             self.samples_ms[pass as usize].push(ms);
+        }
+        for &(region, ms) in regions {
+            self.regions_ms[region as usize].push(ms);
         }
         if self.window_start.elapsed() < Duration::from_secs(1) {
             return None;
@@ -132,6 +186,16 @@ impl Agg {
                 let median = if n % 2 == 1 { v[n / 2] } else { (v[n / 2 - 1] + v[n / 2]) / 2.0 };
                 let mean = v.iter().sum::<f64>() / n as f64;
                 line.push_str(&format!(" {}={:.2}/{:.2}/{:.2}ms n={}", pass.label(), median, mean, v[n - 1], n));
+            }
+        }
+        for region in Region::ALL {
+            let v = &mut self.regions_ms[region as usize];
+            if !v.is_empty() {
+                v.sort_by(f64::total_cmp);
+                let n = v.len();
+                let median = if n % 2 == 1 { v[n / 2] } else { (v[n / 2 - 1] + v[n / 2]) / 2.0 };
+                let mean = v.iter().sum::<f64>() / n as f64;
+                line.push_str(&format!(" {}={:.2}/{:.2}/{:.2}ms n={}", region.label(), median, mean, v[n - 1], n));
             }
         }
         *self = Self::new();
@@ -208,7 +272,7 @@ impl GpuTimestamps {
 
     /// Resolve the selected pass pairs and copy each pair into its stable
     /// eight-byte-indexed readback location in the same frame encoder.
-    pub(super) fn encode_readback(&self, slot: usize, mask: u16, encoder: &mut wgpu::CommandEncoder) {
+    pub(super) fn encode_readback(&self, slot: usize, mask: u16, marker_mask: u8, encoder: &mut wgpu::CommandEncoder) {
         let resources = &self.slots[slot];
         for pass in Pass::ALL {
             if mask & pass.mask() == 0 {
@@ -219,11 +283,22 @@ impl GpuTimestamps {
             encoder.resolve_query_set(&resources.queries, range, &resources.resolve, 0);
             encoder.copy_buffer_to_buffer(&resources.resolve, 0, &resources.readback, destination_offset, 16);
         }
+        for region in Region::ALL {
+            if !region.complete(marker_mask) {
+                continue;
+            }
+            let (begin, end) = region.endpoints();
+            for marker in [begin, end] {
+                let query = marker.query_index();
+                encoder.resolve_query_set(&resources.queries, query..query + 1, &resources.resolve, 0);
+                encoder.copy_buffer_to_buffer(&resources.resolve, 0, &resources.readback, u64::from(query) * 8, 8);
+            }
+        }
     }
 
     /// Begin mapping only after the queue submission. The callback receives the
     /// originating submission's frame ID, reads and unmaps, then releases the slot.
-    pub(super) fn map_submitted(&mut self, slot: usize, mask: u16, device: &wgpu::Device) {
+    pub(super) fn map_submitted(&mut self, slot: usize, mask: u16, marker_mask: u8, device: &wgpu::Device) {
         let frame_id = self.next_frame_id;
         self.next_frame_id = self.next_frame_id.wrapping_add(1);
         let resources = &self.slots[slot];
@@ -253,8 +328,22 @@ impl GpuTimestamps {
                                 samples[n] = (pass, elapsed_ms);
                                 n += 1;
                             }
+                            let mut regions = [(Region::StageAndStrips, 0.0f64); 3];
+                            let mut region_count = 0usize;
+                            for region in Region::ALL {
+                                if !region.complete(marker_mask) {
+                                    continue;
+                                }
+                                let (begin, end) = region.endpoints();
+                                let bo = begin.query_index() as usize * 8;
+                                let eo = end.query_index() as usize * 8;
+                                let start = u64::from_ne_bytes(mapped[bo..bo + 8].try_into().unwrap_or([0; 8]));
+                                let end = u64::from_ne_bytes(mapped[eo..eo + 8].try_into().unwrap_or([0; 8]));
+                                regions[region_count] = (region, crate::diag::timestamp_ticks_to_ms(start, end, period_ns));
+                                region_count += 1;
+                            }
                             let _ = frame_id;
-                            let summary = agg.lock().unwrap_or_else(|e| e.into_inner()).add(&samples[..n], dropped_full.load(Ordering::Relaxed));
+                            let summary = agg.lock().unwrap_or_else(|e| e.into_inner()).add(&samples[..n], &regions[..region_count], dropped_full.load(Ordering::Relaxed));
                             if let Some(line) = summary {
                                 log::info!("{line}");
                             }
@@ -292,29 +381,41 @@ mod tests {
             assert_eq!(masks & pass.mask(), 0);
             masks |= pass.mask();
         }
-        assert_eq!(seen, (1u32 << QUERY_COUNT) - 1);
+        assert_eq!(seen, (1u32 << MARKER_BASE) - 1);
         assert_eq!(masks, (1 << PASS_COUNT) - 1);
     }
 
     #[test]
     fn aggregation_emits_one_summary_per_window() {
         let mut agg = Agg::new();
-        assert!(agg.add(&[(Pass::Main, 10.0), (Pass::Characters, 20.0)], 3).is_none());
+        assert!(agg.add(&[(Pass::Main, 10.0), (Pass::Characters, 20.0)], &[], 3).is_none());
         agg.window_start -= Duration::from_secs(2);
-        let line = agg.add(&[(Pass::Main, 14.0)], 5).expect("window closed");
+        let line = agg.add(&[(Pass::Main, 14.0)], &[(Region::Characters, 7.0)], 5).expect("window closed");
         assert!(line.contains("frames=2"), "{line}");
         assert!(line.contains("skipped_total=5"), "{line}");
         assert!(line.contains("main-stage=12.00/12.00/14.00ms n=2"), "{line}");
         assert!(line.contains("characters=20.00/20.00/20.00ms n=1"), "{line}");
+        assert!(line.contains("main-characters=7.00/7.00/7.00ms n=1"), "{line}");
+        assert!(!line.contains("main-stage-strips="), "{line}");
         assert_eq!(agg.frames, 0);
     }
 
     #[test]
     fn readback_layout_fits_query_pairs_and_resolve_alignment_is_met() {
-        assert_eq!(READBACK_BYTES, PASS_COUNT as u64 * 16);
+        assert_eq!(READBACK_BYTES, u64::from(QUERY_COUNT) * 8);
         assert_eq!(RESOLVE_BYTES % wgpu::QUERY_RESOLVE_BUFFER_ALIGNMENT, 0);
         for pass in Pass::ALL {
             assert!(u64::from(pass.query_range().start) * 8 + 16 <= READBACK_BYTES);
         }
+        for marker in Marker::ALL {
+            assert!(u64::from(marker.query_index()) * 8 + 8 <= READBACK_BYTES);
+        }
+    }
+
+    #[test]
+    fn incomplete_marker_regions_are_not_complete() {
+        assert!(!Region::StageAndStrips.complete(0));
+        assert!(!Region::StageAndStrips.complete(Marker::StageBegin.bit()));
+        assert!(Region::StageAndStrips.complete(Marker::StageBegin.bit() | Marker::StripsEnd.bit()));
     }
 }

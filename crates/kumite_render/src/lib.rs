@@ -5268,6 +5268,15 @@ impl Renderer {
         let timestamp_slot = if self.profiler.is_some() { self.gpu_timestamps.as_mut().and_then(gpu_timing::GpuTimestamps::reserve) } else { None };
         let timestamp_queries = timestamp_slot.and_then(|slot| self.gpu_timestamps.as_ref().map(|timestamps| timestamps.query_set(slot).clone()));
         let timestamp_mask = std::cell::Cell::new(0u16);
+        let marker_mask = std::cell::Cell::new(0u8);
+        let write_marker = |pass: &mut wgpu::RenderPass<'static>, marker: gpu_timing::Marker| {
+            if tog.main_character_timestamp_probe {
+                if let Some(queries) = timestamp_queries.as_ref() {
+                    pass.write_timestamp(queries, marker.query_index());
+                    marker_mask.set(marker_mask.get() | marker.bit());
+                }
+            }
+        };
         // (round 28: the frame's gathered sky ranges, recorded before any pass reads an
         // index buffer — one write into the staging buffer, then the GPU copies)
         diag::mark(&mut self.profiler, "sky-upload");
@@ -5448,6 +5457,7 @@ impl Renderer {
         diag::mark(&mut self.profiler, "stage");
         {
             let mut pass = begin(&mut enc, pass_desc("stage", true), Some(gpu_timing::Pass::Main));
+            write_marker(&mut pass, gpu_timing::Marker::StageBegin);
             // (round 54, ChatGPT stage-pass: one pass-local DrawState for backdrop,
             // sky-first and the main buckets; strips keep their own fresh state)
             let mut draw_state = crate::draw_state::DrawState::default();
@@ -5938,6 +5948,7 @@ impl Renderer {
                         strip_draw_sample.bind_index_sets = strip_draw_sample.bind_index_sets.saturating_add(strip_bind_cache.index_sets);
                         strip_draw_sample.bind_index_skips = strip_draw_sample.bind_index_skips.saturating_add(strip_bind_cache.index_skips);
                     }
+                    write_marker(pass, gpu_timing::Marker::StripsEnd);
                     strip_cull_probe
                 };
                 #[cfg(test)]
@@ -5953,6 +5964,7 @@ impl Renderer {
                 drop(draw_strips);
                 strip_probe
             } else {
+                write_marker(&mut pass, gpu_timing::Marker::StripsEnd);
                 (0, 0, std::time::Duration::ZERO)
             };
             // (ledger 89: aggregate, one line per second — the per-frame line flooded
@@ -6087,6 +6099,7 @@ impl Renderer {
                 stats.draw_calls += 1;
             }
             if !tog.fighters {
+                write_marker(&mut pass, gpu_timing::Marker::CharactersBegin);
                 draw_skinned(
                     &mut pass,
                     is_early,
@@ -6098,6 +6111,7 @@ impl Renderer {
                     &mut stats,
                     &mut calls,
                 );
+                write_marker(&mut pass, gpu_timing::Marker::CharactersEnd);
             }
             // Tekken Tag's: the floor darkened under the shadow picture, after the fighters: its depth, a hair nearer
             // than the floor's, would hide their feet where they meet it
@@ -6629,13 +6643,14 @@ impl Renderer {
         let profiling = self.profiler.is_some();
         let t_submit = profiling.then(std::time::Instant::now);
         let timestamp_mask = timestamp_mask.get();
+        let marker_mask = marker_mask.get();
         if let (Some(slot), Some(timestamps)) = (timestamp_slot, self.gpu_timestamps.as_ref()) {
-            if timestamp_mask != 0 {
+            if timestamp_mask != 0 || marker_mask != 0 {
                 // Ledger 111: time the resolve+copy encode only when
                 // the probe + profiler are on (non-wasm); else plain.
                 #[cfg(not(target_arch = "wasm32"))]
                 let ts_t0 = (self.toggles.timestamp_probe && self.profiler.is_some()).then(std::time::Instant::now);
-                timestamps.encode_readback(slot, timestamp_mask, &mut enc);
+                timestamps.encode_readback(slot, timestamp_mask, marker_mask, &mut enc);
                 #[cfg(not(target_arch = "wasm32"))]
                 if let Some(ts_t0) = ts_t0 {
                     let us = ts_t0.elapsed().as_micros() as u64;
@@ -6702,12 +6717,12 @@ impl Renderer {
             }
         }
         if let (Some(slot), Some(timestamps)) = (timestamp_slot, self.gpu_timestamps.as_mut()) {
-            if timestamp_mask != 0 {
+            if timestamp_mask != 0 || marker_mask != 0 {
                 // Ledger 111: time map_async + the one nonblocking
                 // poll inside map_submitted, probe + profiler only.
                 #[cfg(not(target_arch = "wasm32"))]
                 let ts_t0 = (self.toggles.timestamp_probe && self.profiler.is_some()).then(std::time::Instant::now);
-                timestamps.map_submitted(slot, timestamp_mask, &self.device);
+                timestamps.map_submitted(slot, timestamp_mask, marker_mask, &self.device);
                 #[cfg(not(target_arch = "wasm32"))]
                 if let Some(ts_t0) = ts_t0 {
                     let us = ts_t0.elapsed().as_micros() as u64;

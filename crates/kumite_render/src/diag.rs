@@ -409,6 +409,10 @@ pub struct PassToggles {
     /// skipped. Draw order/pipeline/groups unchanged. Skips surface
     /// in the `strip_draw_probe` line. Default off.
     pub strip_bind_dedup: bool,
+    /// Opt-in (ledger 120, Croli Opus): four in-pass timestamp markers
+    /// (stage begin, strips end, characters begin/end) reported in the
+    /// gpu-timestamp 1s line; incomplete regions omitted. Default off.
+    pub main_character_timestamp_probe: bool,
 }
 
 impl Default for PassToggles {
@@ -462,6 +466,7 @@ impl Default for PassToggles {
             shader_module_probe: false,
             strip_mega_batches: false,
             strip_bind_dedup: false,
+            main_character_timestamp_probe: false,
         }
     }
 }
@@ -522,6 +527,7 @@ impl PassToggles {
                 "shader_module_probe" => t.shader_module_probe = true,
                 "strip_mega_batches" => t.strip_mega_batches = true,
                 "strip_bind_dedup" => t.strip_bind_dedup = true,
+                "main_character_timestamp_probe" => t.main_character_timestamp_probe = true,
                 other => return Err(format!("unknown pass {other:?}")),
             }
         }
@@ -595,6 +601,7 @@ impl PassToggles {
             ("shader_module_probe", self.shader_module_probe),
             ("strip_mega_batches", self.strip_mega_batches),
             ("strip_bind_dedup", self.strip_bind_dedup),
+            ("main_character_timestamp_probe", self.main_character_timestamp_probe),
         ];
         all.iter().filter(|(_, on)| *on).map(|(name, _)| *name).collect()
     }
@@ -1351,6 +1358,17 @@ mod fast_static_cell_ops_toggle_tests {
         let composed = PassToggles::parse("strip_draw_probe, strip_mega_batches, strip_bind_dedup").expect("known toggles");
         assert!(composed.strip_draw_probe && composed.strip_mega_batches && composed.strip_bind_dedup);
         assert!(PassToggles::parse("strip_bind_dedupp").is_err());
+    }
+
+    #[test]
+    fn main_character_timestamp_probe_is_opt_in_and_composes() {
+        let default = PassToggles::default();
+        assert!(!default.main_character_timestamp_probe);
+        let enabled = PassToggles::parse("main_character_timestamp_probe").expect("known toggle");
+        assert!(enabled.main_character_timestamp_probe);
+        assert_eq!(enabled.active_names(), vec!["main_character_timestamp_probe"]);
+        let composed = PassToggles::parse("strip_bind_dedup, main_character_timestamp_probe").expect("known toggles");
+        assert!(composed.strip_bind_dedup && composed.main_character_timestamp_probe);
     }
 
     #[test]
