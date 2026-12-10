@@ -390,6 +390,15 @@ pub struct PassToggles {
     /// is on — the first taken window holds the startup cost.
     /// wgpu creation is infallible. Instrumentation only.
     pub shader_module_probe: bool,
+    /// Opt-in (ledger 116, Arena slice 2): mega strip batches — one
+    /// buffer per contiguous same-blend/same-texture segment with
+    /// per-member index sub-ranges, so visible members draw as
+    /// coalesced sub-range draws and a culled member no longer kills
+    /// the whole run (legacy batches are all-or-nothing). Exact
+    /// legacy fallback when off/unmatched; order/blend/texture/
+    /// triangle order unchanged. Buffers build at stage load only
+    /// when this is on. Default off.
+    pub strip_mega_batches: bool,
 }
 
 impl Default for PassToggles {
@@ -440,6 +449,7 @@ impl Default for PassToggles {
             bind_group_create_probe: false,
             pipeline_probe: false,
             shader_module_probe: false,
+            strip_mega_batches: false,
         }
     }
 }
@@ -497,6 +507,7 @@ impl PassToggles {
                 "bind_group_create_probe" => t.bind_group_create_probe = true,
                 "pipeline_probe" => t.pipeline_probe = true,
                 "shader_module_probe" => t.shader_module_probe = true,
+                "strip_mega_batches" => t.strip_mega_batches = true,
                 other => return Err(format!("unknown pass {other:?}")),
             }
         }
@@ -567,6 +578,7 @@ impl PassToggles {
             ("bind_group_create_probe", self.bind_group_create_probe),
             ("pipeline_probe", self.pipeline_probe),
             ("shader_module_probe", self.shader_module_probe),
+            ("strip_mega_batches", self.strip_mega_batches),
         ];
         all.iter().filter(|(_, on)| *on).map(|(name, _)| *name).collect()
     }

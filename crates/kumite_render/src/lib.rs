@@ -2202,6 +2202,9 @@ pub struct Renderer {
     toggles: diag::PassToggles,
     /// Cached compatible static-strip runs built once from stage source geometry.
     strip_batches: std::cell::RefCell<Vec<strip_batch::StripBatch>>,
+    /// Ledger 116 opt-in mega strip segments; built at stage load only
+    /// when `strip_mega_batches` is on, empty (legacy) otherwise.
+    mega_strip_batches: std::cell::RefCell<Vec<strip_batch::MegaStripBatch>>,
     /// Recreate the pre-round-34 stage/strip pass boundary for the GPU picture A/B only.
     #[cfg(test)]
     separate_stage_strips_for_test: bool,
@@ -2499,6 +2502,9 @@ struct StripDrawProbeSample {
     cell_cull_skips: u64,
     batch_fallbacks: u64,
     cull_cache_reuses: u64,
+    mega_draws: u64,
+    mega_members_skipped: u64,
+    mega_fallbacks: u64,
     submitted_indices: u64,
     max_draw_indices: u64,
     triangles: u64,
@@ -2540,6 +2546,9 @@ impl StripCullSplit {
         add!(cell_cull_skips);
         add!(batch_fallbacks);
         add!(cull_cache_reuses);
+        add!(mega_draws);
+        add!(mega_members_skipped);
+        add!(mega_fallbacks);
         add!(submitted_indices);
         add!(triangles);
         add!(cpu_us);
@@ -2570,7 +2579,7 @@ impl StripCullSplit {
             let n = self.probe_frames as f64;
             let p = self.probe;
             format!(
-                "strip-draw-probe: 1s summary frames={} static_candidates={:.1}/frame sky_candidates={:.1}/frame batch_draws={:.1}/frame static_draws={:.1}/frame sky_draws={:.1}/frame visibility_skips={:.1}/frame cell_cull_skips={:.1}/frame batch_fallbacks={:.1}/frame cull_cache_reuses={:.1}/frame indices={:.1}/frame max_draw_indices={} triangles={:.1}/frame cpu_us={:.1}/frame",
+                "strip-draw-probe: 1s summary frames={} static_candidates={:.1}/frame sky_candidates={:.1}/frame batch_draws={:.1}/frame static_draws={:.1}/frame sky_draws={:.1}/frame visibility_skips={:.1}/frame cell_cull_skips={:.1}/frame batch_fallbacks={:.1}/frame cull_cache_reuses={:.1}/frame mega_draws={:.1}/frame mega_members_skipped={:.1}/frame mega_fallbacks={:.1}/frame indices={:.1}/frame max_draw_indices={} triangles={:.1}/frame cpu_us={:.1}/frame",
                 self.probe_frames,
                 p.static_candidates as f64 / n,
                 p.sky_candidates as f64 / n,
@@ -2581,6 +2590,9 @@ impl StripCullSplit {
                 p.cell_cull_skips as f64 / n,
                 p.batch_fallbacks as f64 / n,
                 p.cull_cache_reuses as f64 / n,
+                p.mega_draws as f64 / n,
+                p.mega_members_skipped as f64 / n,
+                p.mega_fallbacks as f64 / n,
                 p.submitted_indices as f64 / n,
                 p.max_draw_indices,
                 p.triangles as f64 / n,
@@ -3256,6 +3268,7 @@ impl Renderer {
             settings: RenderSettings::default(),
             toggles: Default::default(),
             strip_batches: Default::default(),
+            mega_strip_batches: Default::default(),
             #[cfg(test)]
             separate_stage_strips_for_test: false,
             profiler: None,
@@ -3466,12 +3479,17 @@ impl Renderer {
     pub fn build_strip_batches(&self, statics: &[StaticMesh], sky: &[StaticMesh], source_vertices: &[Vec<StaticVertex>], source_indices: &[&[u32]]) -> strip_batch::StripBatchStats {
         let (batches, stats) = strip_batch::build(&self.device, statics, sky, source_vertices, source_indices);
         *self.strip_batches.borrow_mut() = batches;
+        // Ledger 116: mega buffers only when opted in at stage load;
+        // enabling later leaves this empty and the draw loop falls
+        // back to the exact legacy path.
+        *self.mega_strip_batches.borrow_mut() = if self.toggles.strip_mega_batches { strip_batch::build_mega(&self.device, statics, sky, source_vertices, source_indices).0 } else { Vec::new() };
         stats
     }
 
     /// Release the previous scene's cached strip buffers before loading a new stage.
     pub fn clear_strip_batches(&self) {
         self.strip_batches.borrow_mut().clear();
+        self.mega_strip_batches.borrow_mut().clear();
     }
 
     /// Per-phase timings for a device bisect run, reported every `every` frames
@@ -5531,6 +5549,9 @@ impl Renderer {
                     // groups because the new layout may require a fresh binding.)
                     let mut state = crate::draw_state::DrawState::default();
                     let strip_batches = self.strip_batches.borrow();
+                    let mega_batches = self.mega_strip_batches.borrow();
+                    let use_mega_batches = tog.strip_mega_batches && !tog.no_strip_batches && !mega_batches.is_empty();
+                    let mut mega_cursor = 0usize;
                     // (round 54: pass invariants hoisted; batch starts strictly increase, so
                     // one monotonic cursor replaces a binary search per strip)
                     let use_strip_batches = !tog.no_strip_batches && !strip_batches.is_empty();
@@ -5545,6 +5566,87 @@ impl Renderer {
                     let mut cull_cache_range: Option<(usize, usize)> = None;
                     let mut strip_index = 0;
                     while strip_index < strips.len() {
+                        // Ledger 116 opt-in mega segment: exact per-member
+                        // culls (same predicate as the legacy batch scan),
+                        // coalesced visible sub-range draws. Any mismatch
+                        // falls through to the legacy path below before
+                        // any draw side effect.
+                        if use_mega_batches {
+                            if let Some(mega_index) = next_strip_batch_index(mega_batches.as_slice(), &mut mega_cursor, strip_index, |batch| batch.start) {
+                                let mega = &mega_batches[mega_index];
+                                let pipeline = if tog.fast_static_cell_ops {
+                                    fast_static_strip_pipeline_index(mega.blend).and_then(|index| pipes.stage_blends.get(index))
+                                } else if mega.blend == 4 {
+                                    Some(&pipes.static_fringe_pipeline)
+                                } else {
+                                    pipes.stage_blends.get(usize::from(mega.blend) - 1)
+                                };
+                                let first_mesh = mega.members.first().and_then(|first| statics.get(first.mesh_index));
+                                if mega.matches_view(strips, statics) {
+                                    if let (Some(m), Some(pipeline)) = (first_mesh, pipeline) {
+                                        let mut member_visible: Vec<bool> = Vec::with_capacity(mega.members.len());
+                                        let mut would_cull = 0usize;
+                                        let mut evaluated = 0usize;
+                                        for member in &mega.members {
+                                            if !visible[member.mesh_index] {
+                                                member_visible.push(false);
+                                                continue;
+                                            }
+                                            let Some(mesh) = statics.get(member.mesh_index) else {
+                                                member_visible.push(false);
+                                                continue;
+                                            };
+                                            evaluated += 1;
+                                            if plain_strip_cell_cull_is_redundant(plain_bounds_were_tested, mesh.cells) {
+                                                member_visible.push(true);
+                                            } else {
+                                                let cull_t0 = measure_strip_cull.then(std::time::Instant::now);
+                                                let culled = strip_cell_culled(mesh, &strip_cull);
+                                                if let Some(t0) = cull_t0 {
+                                                    strip_cull_probe.2 += t0.elapsed();
+                                                }
+                                                if culled {
+                                                    would_cull += 1;
+                                                }
+                                                member_visible.push(!(culled && apply_strip_cell_cull));
+                                            }
+                                        }
+                                        let ranges = strip_batch::plan_visible_ranges(&mega.members, &member_visible);
+                                        strip_cull_probe.0 += would_cull;
+                                        strip_cull_probe.1 += evaluated;
+                                        if strip_draw_probe_on {
+                                            strip_draw_sample.static_candidates = strip_draw_sample.static_candidates.saturating_add(mega.members.len() as u64);
+                                            strip_draw_sample.mega_draws = strip_draw_sample.mega_draws.saturating_add(ranges.len() as u64);
+                                            let skipped = member_visible.iter().filter(|&&v| !v).count() as u64;
+                                            strip_draw_sample.mega_members_skipped = strip_draw_sample.mega_members_skipped.saturating_add(skipped);
+                                            for &(_, count) in &ranges {
+                                                let indices = u64::from(count);
+                                                strip_draw_sample.submitted_indices = strip_draw_sample.submitted_indices.saturating_add(indices);
+                                                strip_draw_sample.max_draw_indices = strip_draw_sample.max_draw_indices.max(indices);
+                                                strip_draw_sample.triangles = strip_draw_sample.triangles.saturating_add(u64::from(count / 3));
+                                            }
+                                        }
+                                        if !ranges.is_empty() {
+                                            state.pipeline(pass, pipeline);
+                                            state.group(pass, 1, m.texture.group(smooth));
+                                            pass.set_vertex_buffer(0, mega.vbuf.slice(..));
+                                            pass.set_index_buffer(mega.ibuf.slice(..), wgpu::IndexFormat::Uint32);
+                                            for &(start, count) in &ranges {
+                                                pass.draw_indexed(start..start + count, 0, 0..1);
+                                                stats.draw_calls += 1;
+                                                calls.strips += 1;
+                                                stats.triangles += count / 3;
+                                            }
+                                        }
+                                        strip_index += mega.len;
+                                        continue;
+                                    }
+                                }
+                                if strip_draw_probe_on {
+                                    strip_draw_sample.mega_fallbacks = strip_draw_sample.mega_fallbacks.saturating_add(1);
+                                }
+                            }
+                        }
                         if let Some(batch_index) = if use_strip_batches { next_strip_batch_index(strip_batches.as_slice(), &mut batch_cursor, strip_index, |batch| batch.start) } else { None } {
                             let batch = &strip_batches[batch_index];
                             cull_cache_range = None;
@@ -6827,6 +6929,7 @@ mod stage_submit_tests {
             max_draw_indices: 60,
             triangles: 30,
             cpu_us: 100,
+            ..Default::default()
         });
         s.record_draw_probe(StripDrawProbeSample {
             static_candidates: 6,
@@ -6842,6 +6945,7 @@ mod stage_submit_tests {
             max_draw_indices: 45,
             triangles: 20,
             cpu_us: 200,
+            ..Default::default()
         });
         assert!(s.check_flush(t0).is_none());
         assert!(s.check_flush(t0 + std::time::Duration::from_millis(500)).is_none());

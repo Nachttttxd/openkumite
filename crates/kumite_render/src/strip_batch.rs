@@ -232,7 +232,7 @@ pub struct MegaStripStats {
 }
 
 impl MegaStripPlan {
-    #[allow(dead_code)] // slice 2 renderer wiring consumes this
+    #[allow(dead_code)] // slice-1 predicate; uploaded batch carries its own
     pub(crate) fn matches_view(&self, strips: &[(usize, bool, usize)], statics: MeshList<'_, StaticMesh>) -> bool {
         let Some(entries) = strips.get(self.start..self.start.saturating_add(self.len)) else { return false };
         if entries.len() != self.len || self.members.len() != self.len || self.mesh_keys.len() != self.len {
@@ -376,6 +376,76 @@ pub fn plan_visible_ranges(members: &[MegaMember], visible: &[bool]) -> Vec<(u32
     }
     close(&mut open, &mut ranges);
     ranges
+}
+
+/// Ledger 116 (slice 2): a slice-1 plan uploaded to GPU buffers.
+/// `members` tile the index buffer; visible members draw as coalesced
+/// sub-ranges (`plan_visible_ranges`), culled members are skipped
+/// without killing the segment. Plans with `len < 2` are never
+/// uploaded (no draw saved, geometry duplicated) — legacy draws them.
+pub struct MegaStripBatch {
+    pub start: usize,
+    pub len: usize,
+    pub blend: u8,
+    pub texture_key: usize,
+    pub mesh_keys: Vec<usize>,
+    pub members: Vec<MegaMember>,
+    pub vbuf: wgpu::Buffer,
+    pub ibuf: wgpu::Buffer,
+}
+
+impl MegaStripBatch {
+    /// Same predicate as `MegaStripPlan::matches_view`, on the uploaded
+    /// batch. A stale/mismatched batch must fall back to legacy draws
+    /// before any draw side effect.
+    pub(crate) fn matches_view(&self, strips: &[(usize, bool, usize)], statics: MeshList<'_, StaticMesh>) -> bool {
+        let Some(entries) = strips.get(self.start..self.start.saturating_add(self.len)) else { return false };
+        if entries.len() != self.len || self.members.len() != self.len || self.mesh_keys.len() != self.len {
+            return false;
+        }
+        entries.iter().zip(&self.members).zip(&self.mesh_keys).enumerate().all(|(offset, ((&(base, is_sky, index), member), &mesh_key))| {
+            let Some(mesh) = statics.get(member.mesh_index) else { return false };
+            base == 0
+                && !is_sky
+                && index == member.mesh_index
+                && member.strip_index == self.start + offset
+                && mesh.blend == self.blend
+                && Arc::as_ptr(&mesh.texture) as usize == self.texture_key
+                && std::ptr::from_ref(&mesh.vbuf) as usize == mesh_key
+                && mesh.sorted.is_none()
+                && mesh.spin.is_none()
+                && !mesh.late
+                && !mesh.first
+        })
+    }
+}
+
+/// Upload slice-1 plans with at least two members. Stats count only
+/// uploaded batches, so `max_saved_draws` is the real ceiling.
+pub fn build_mega(device: &wgpu::Device, statics: &[StaticMesh], sky: &[StaticMesh], source_vertices: &[Vec<StaticVertex>], source_indices: &[&[u32]]) -> (Vec<MegaStripBatch>, MegaStripStats) {
+    let (plans, _) = build_mega_plans(statics, sky, source_vertices, source_indices);
+    let mut batches = Vec::new();
+    let mut stats = MegaStripStats::default();
+    for plan in plans {
+        if plan.len < 2 || plan.indices.is_empty() || plan.vertices.is_empty() {
+            continue;
+        }
+        let vbuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("mega stage-strip segment vertices"),
+            contents: bytemuck::cast_slice(&plan.vertices),
+            usage: wgpu::BufferUsages::VERTEX,
+        });
+        let ibuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("mega stage-strip segment indices"),
+            contents: bytemuck::cast_slice(&plan.indices),
+            usage: wgpu::BufferUsages::INDEX,
+        });
+        stats.source_draws += plan.len;
+        stats.plans += 1;
+        stats.max_saved_draws += plan.len - 1;
+        batches.push(MegaStripBatch { start: plan.start, len: plan.len, blend: plan.blend, texture_key: plan.texture_key, mesh_keys: plan.mesh_keys, members: plan.members, vbuf, ibuf });
+    }
+    (batches, stats)
 }
 
 #[cfg(test)]
