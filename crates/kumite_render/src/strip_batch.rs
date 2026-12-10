@@ -470,4 +470,84 @@ mod tests {
         assert!(compact_mesh(&vertices, &[0, 1, 2, 0]).is_none());
         assert!(compact_mesh(&vertices, &[0, 1, 3]).is_none());
     }
+
+    // Ledger 117 (Arena slice 3, adapted to the real slice-1/2 API):
+    // MegaMember / plan_visible_ranges / build_mega_plans /
+    // MegaStripPlan::matches_view. StaticMesh needs GPU buffers, so
+    // matches_view is exercised on its stale/mismatched rejections,
+    // which must fall back to legacy draws before any side effect.
+    fn member(strip_index: usize, index_start: u32, index_count: u32) -> MegaMember {
+        MegaMember { strip_index, mesh_index: strip_index, index_start, index_count }
+    }
+
+    fn tiling_members() -> Vec<MegaMember> {
+        vec![member(0, 0, 6), member(1, 6, 3), member(2, 9, 12), member(3, 21, 3)]
+    }
+
+    #[test]
+    fn mega_visible_ranges_coalesce_all_visible_into_one_draw() {
+        assert_eq!(plan_visible_ranges(&tiling_members(), &[true, true, true, true]), vec![(0, 24)]);
+    }
+
+    #[test]
+    fn mega_visible_ranges_culled_member_splits_without_killing_run() {
+        // The whole point of strip_mega_batches: one culled member no
+        // longer rejects the segment; neighbours still coalesce.
+        assert_eq!(plan_visible_ranges(&tiling_members(), &[true, false, true, true]), vec![(0, 6), (9, 15)]);
+        assert_eq!(plan_visible_ranges(&tiling_members(), &[false, true, true, false]), vec![(6, 15)]);
+        assert_eq!(plan_visible_ranges(&tiling_members(), &[true, false, false, true]), vec![(0, 6), (21, 3)]);
+    }
+
+    #[test]
+    fn mega_visible_ranges_empty_and_all_culled_draw_nothing() {
+        assert!(plan_visible_ranges(&[], &[]).is_empty());
+        assert!(plan_visible_ranges(&tiling_members(), &[false, false, false, false]).is_empty());
+        // Missing visibility flags count as culled, never as visible.
+        assert_eq!(plan_visible_ranges(&tiling_members(), &[true]), vec![(0, 6)]);
+        assert!(plan_visible_ranges(&tiling_members(), &[]).is_empty());
+    }
+
+    #[test]
+    fn mega_visible_ranges_never_merge_across_gap_zero_or_overflow() {
+        // Non-adjacent index ranges stay separate draws.
+        let gapped = vec![member(0, 0, 3), member(1, 9, 3)];
+        assert_eq!(plan_visible_ranges(&gapped, &[true, true]), vec![(0, 3), (9, 3)]);
+        // A zero-length member draws nothing and does not break adjacency.
+        let zero = vec![member(0, 0, 6), member(1, 6, 0), member(2, 6, 3)];
+        assert_eq!(plan_visible_ranges(&zero, &[true, true, true]), vec![(0, 9)]);
+        // An overflowing member is never drawn and closes the open range.
+        let overflow = vec![member(0, 0, 6), member(1, u32::MAX - 2, 6), member(2, 6, 3)];
+        assert_eq!(plan_visible_ranges(&overflow, &[true, true, true]), vec![(0, 6), (6, 3)]);
+    }
+
+    #[test]
+    fn mega_build_plans_empty_input_is_empty() {
+        let (plans, stats) = build_mega_plans(&[], &[], &[], &[]);
+        assert!(plans.is_empty());
+        assert_eq!(stats, MegaStripStats::default());
+    }
+
+    fn plan(start: usize, len: usize, members: Vec<MegaMember>, mesh_keys: Vec<usize>) -> MegaStripPlan {
+        MegaStripPlan { start, len, blend: 1, texture_key: 0, mesh_keys, members, vertices: Vec::new(), indices: Vec::new() }
+    }
+
+    #[test]
+    fn mega_plan_matches_view_rejects_stale_and_mismatched() {
+        let strips = [(0usize, false, 0usize), (0, false, 1)];
+        let empty_statics: &[StaticMesh] = &[];
+        // Members point at meshes that no longer exist.
+        let stale = plan(0, 2, vec![member(0, 0, 3), member(1, 3, 3)], vec![1, 2]);
+        assert!(!stale.matches_view(&strips, MeshList::slice(empty_statics)));
+        // Start beyond the strip list.
+        let out_of_range = plan(5, 2, vec![member(5, 0, 3), member(6, 3, 3)], vec![1, 2]);
+        assert!(!out_of_range.matches_view(&strips, MeshList::slice(empty_statics)));
+        // Member/key counts disagreeing with len.
+        let short_members = plan(0, 2, vec![member(0, 0, 3)], vec![1, 2]);
+        assert!(!short_members.matches_view(&strips, MeshList::slice(empty_statics)));
+        let short_keys = plan(0, 2, vec![member(0, 0, 3), member(1, 3, 3)], vec![1]);
+        assert!(!short_keys.matches_view(&strips, MeshList::slice(empty_statics)));
+        // Empty plan against empty strips is vacuously consistent only
+        // when len is really zero; a len-2 plan never matches nothing.
+        assert!(!stale.matches_view(&[], MeshList::slice(empty_statics)));
+    }
 }

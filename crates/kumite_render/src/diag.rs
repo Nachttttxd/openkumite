@@ -1302,6 +1302,19 @@ mod fast_static_cell_ops_toggle_tests {
     }
 
     #[test]
+    fn strip_mega_batches_is_opt_in_and_composes() {
+        let default = PassToggles::default();
+        assert!(!default.strip_mega_batches);
+        assert!(default.active_names().is_empty());
+        let enabled = PassToggles::parse("strip_mega_batches").expect("known toggle");
+        assert!(enabled.strip_mega_batches);
+        assert_eq!(enabled.active_names(), vec!["strip_mega_batches"]);
+        let composed = PassToggles::parse("strip_draw_probe, strip_mega_batches").expect("known toggles");
+        assert!(composed.strip_draw_probe && composed.strip_mega_batches);
+        assert!(PassToggles::parse("strip_mega_batchess").is_err());
+    }
+
+    #[test]
     fn alternate_shadows_is_opt_in_and_composes() {
         let default = PassToggles::default();
         assert!(!default.alternate_shadows);
