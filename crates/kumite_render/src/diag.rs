@@ -815,6 +815,20 @@ impl PassToggles {
                 "early_slim_varyings" => t.early_slim_varyings = true,
                 "vertex_pack_probe" => t.vertex_pack_probe = true,
                 "index_width_probe" => t.index_width_probe = true,
+                // (ledger 132, Croli Opus: combined candidate preset; expands only,
+                // active_names shows the real set)
+                "perf_preset" => {
+                    t.strip_mega_batches = true;
+                    t.strip_bind_dedup = true;
+                    t.skinned_pipeline_same_layout = true;
+                    t.skinned_slim_varyings = true;
+                    t.static_slim_varyings = true;
+                    t.strip_slim_varyings = true;
+                    t.sky_slim_varyings = true;
+                    t.particle_slim_varyings = true;
+                    t.shadow_slim_varyings = true;
+                    t.early_slim_varyings = true;
+                }
                 // (ledger 129, Croli Opus: preset word, expands to the seven slim toggles;
                 // active_names shows the expanded set, no hidden state)
                 "all_slim_varyings" => {
@@ -1777,6 +1791,15 @@ mod fast_static_cell_ops_toggle_tests {
         p.record(70_000, &[0, 65_536]);
         assert!(!p.u16_ok());
         assert!(PassToggles::parse("index_width_probe").expect("known").index_width_probe);
+    }
+
+    #[test]
+    fn perf_preset_expands() {
+        let t = PassToggles::parse("perf_preset").expect("known");
+        assert!(t.strip_mega_batches && t.strip_bind_dedup && t.skinned_pipeline_same_layout);
+        assert!(t.skinned_slim_varyings && t.static_slim_varyings && t.strip_slim_varyings && t.sky_slim_varyings && t.particle_slim_varyings && t.shadow_slim_varyings && t.early_slim_varyings);
+        assert!(!t.ttt_frag_fast && !t.ttt_light_fast && !t.present_no_vsync && !t.no_particle_shadows);
+        assert!(!t.active_names().contains(&"perf_preset"));
     }
 
     #[test]
