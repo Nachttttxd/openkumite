@@ -673,6 +673,17 @@ impl PassToggles {
                 "particle_slim_varyings" => t.particle_slim_varyings = true,
                 "shadow_slim_varyings" => t.shadow_slim_varyings = true,
                 "early_slim_varyings" => t.early_slim_varyings = true,
+                // (ledger 129, Croli Opus: preset word, expands to the seven slim toggles;
+                // active_names shows the expanded set, no hidden state)
+                "all_slim_varyings" => {
+                    t.skinned_slim_varyings = true;
+                    t.static_slim_varyings = true;
+                    t.strip_slim_varyings = true;
+                    t.sky_slim_varyings = true;
+                    t.particle_slim_varyings = true;
+                    t.shadow_slim_varyings = true;
+                    t.early_slim_varyings = true;
+                }
                 other => return Err(format!("unknown pass {other:?}")),
             }
         }
@@ -1587,6 +1598,17 @@ mod fast_static_cell_ops_toggle_tests {
     fn early_slim_varyings_is_opt_in() {
         assert!(!PassToggles::default().early_slim_varyings);
         assert!(PassToggles::parse("early_slim_varyings").expect("known").early_slim_varyings);
+    }
+
+    #[test]
+    fn all_slim_varyings_preset_expands() {
+        let t = PassToggles::parse("all_slim_varyings").expect("known");
+        assert!(t.skinned_slim_varyings && t.static_slim_varyings && t.strip_slim_varyings && t.sky_slim_varyings && t.particle_slim_varyings && t.shadow_slim_varyings && t.early_slim_varyings);
+        let names = t.active_names();
+        for n in ["skinned_slim_varyings", "static_slim_varyings", "strip_slim_varyings", "sky_slim_varyings", "particle_slim_varyings", "shadow_slim_varyings", "early_slim_varyings"] {
+            assert!(names.contains(&n), "{n}");
+        }
+        assert!(!names.contains(&"all_slim_varyings"));
     }
 
     #[test]
