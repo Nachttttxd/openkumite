@@ -188,6 +188,82 @@ impl SkinWeightProbe {
     }
 }
 
+/// Ledger 124: StaticVertex distribution for packed/f16 decision.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StaticVertexProbe {
+    pub vertices: u64,
+    pub bytes: u64,
+    pub cell_all_zero: u64,
+    pub cell_w_zero: u64,
+    pub normal_w_zero: u64,
+    pub normal_xyz_zero: u64,
+    pub color_one: u64,
+    pub color_alpha_one: u64,
+    pub uv_in_unit: u64,
+    pub pos_le_16: u64,
+    pub pos_le_256: u64,
+    pub pos_gt_f16_max: u64,
+    pub negative_zero: u64,
+    pub nan: u64,
+    pub max_abs_pos_bits: u32,
+}
+impl StaticVertexProbe {
+    pub fn record(&mut self, vertices: &[crate::StaticVertex]) {
+        let stride = std::mem::size_of::<crate::StaticVertex>() as u64;
+        self.vertices = self.vertices.saturating_add(vertices.len() as u64);
+        self.bytes = self.bytes.saturating_add((vertices.len() as u64).saturating_mul(stride));
+        for v in vertices {
+            for f in v.pos.iter().chain(&v.uv).chain(&v.color).chain(&v.cell).chain(&v.normal) {
+                if f.to_bits() == (-0.0f32).to_bits() {
+                    self.negative_zero = self.negative_zero.saturating_add(1);
+                }
+                if f.is_nan() {
+                    self.nan = self.nan.saturating_add(1);
+                }
+            }
+            if v.cell.iter().all(|f| f.to_bits() == 0) {
+                self.cell_all_zero = self.cell_all_zero.saturating_add(1);
+            }
+            if v.cell[3] == 0.0 {
+                self.cell_w_zero = self.cell_w_zero.saturating_add(1);
+            }
+            if v.normal[3] == 0.0 {
+                self.normal_w_zero = self.normal_w_zero.saturating_add(1);
+            }
+            if v.normal[..3].iter().all(|f| *f == 0.0) {
+                self.normal_xyz_zero = self.normal_xyz_zero.saturating_add(1);
+            }
+            if v.color.iter().all(|f| f.to_bits() == 1.0f32.to_bits()) {
+                self.color_one = self.color_one.saturating_add(1);
+            }
+            if v.color[3].to_bits() == 1.0f32.to_bits() {
+                self.color_alpha_one = self.color_alpha_one.saturating_add(1);
+            }
+            if v.uv.iter().all(|f| (0.0..=1.0).contains(f)) {
+                self.uv_in_unit = self.uv_in_unit.saturating_add(1);
+            }
+            let m = v.pos.iter().map(|f| f.abs()).fold(0.0f32, f32::max);
+            self.max_abs_pos_bits = f32::from_bits(self.max_abs_pos_bits).max(m).to_bits();
+            if m <= 16.0 {
+                self.pos_le_16 = self.pos_le_16.saturating_add(1);
+            }
+            if m <= 256.0 {
+                self.pos_le_256 = self.pos_le_256.saturating_add(1);
+            }
+            if m > 65_504.0 {
+                self.pos_gt_f16_max = self.pos_gt_f16_max.saturating_add(1);
+            }
+        }
+    }
+    pub fn summary(self) -> String {
+        format!("static-vertex-probe: vertices={} bytes={} cell_all_zero={} cell_w_zero={} normal_w_zero={} normal_xyz_zero={} color_one={} color_alpha_one={} uv_in_unit={} pos_le_16={} pos_le_256={} pos_gt_f16_max={} max_abs_pos={:?} negative_zero={} nan={}",
+            self.vertices, self.bytes, self.cell_all_zero, self.cell_w_zero, self.normal_w_zero,
+            self.normal_xyz_zero, self.color_one, self.color_alpha_one, self.uv_in_unit,
+            self.pos_le_16, self.pos_le_256, self.pos_gt_f16_max,
+            f32::from_bits(self.max_abs_pos_bits), self.negative_zero, self.nan)
+    }
+}
+
 /// Passes to skip, to bisect a slow frame on device. `true` = skip it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PassToggles {
@@ -452,6 +528,9 @@ pub struct PassToggles {
     /// Opt-in (ledger 123, Croli Opus): static strips slim varyings.
     /// Default off.
     pub strip_slim_varyings: bool,
+    /// Opt-in (ledger 124, Croli Opus): classify StaticVertex uploads.
+    /// Read-only. Default off.
+    pub static_vertex_probe: bool,
 }
 
 impl Default for PassToggles {
@@ -509,6 +588,7 @@ impl Default for PassToggles {
             skin_weight_probe: false,
             static_slim_varyings: false,
             strip_slim_varyings: false,
+            static_vertex_probe: false,
         }
     }
 }
@@ -573,6 +653,7 @@ impl PassToggles {
                 "skin_weight_probe" => t.skin_weight_probe = true,
                 "static_slim_varyings" => t.static_slim_varyings = true,
                 "strip_slim_varyings" => t.strip_slim_varyings = true,
+                "static_vertex_probe" => t.static_vertex_probe = true,
                 other => return Err(format!("unknown pass {other:?}")),
             }
         }
@@ -650,6 +731,7 @@ impl PassToggles {
             ("skin_weight_probe", self.skin_weight_probe),
             ("static_slim_varyings", self.static_slim_varyings),
             ("strip_slim_varyings", self.strip_slim_varyings),
+            ("static_vertex_probe", self.static_vertex_probe),
         ];
         all.iter().filter(|(_, on)| *on).map(|(name, _)| *name).collect()
     }
@@ -1448,6 +1530,16 @@ mod fast_static_cell_ops_toggle_tests {
         assert!(!PassToggles::default().strip_slim_varyings);
         let enabled = PassToggles::parse("strip_slim_varyings, strip_mega_batches").expect("known toggles");
         assert!(enabled.strip_slim_varyings && enabled.strip_mega_batches);
+    }
+
+    #[test]
+    fn static_vertex_probe_is_opt_in_and_counts() {
+        assert!(!PassToggles::default().static_vertex_probe);
+        assert!(PassToggles::parse("static_vertex_probe").expect("known").static_vertex_probe);
+        let v = crate::StaticVertex { pos: [1.0, -0.0, 0.0], uv: [0.5, 0.5], color: [1.0; 4], cell: [0.0; 4], normal: [0.0; 4] };
+        let mut probe = super::StaticVertexProbe::default();
+        probe.record(&[v]);
+        assert_eq!((probe.vertices, probe.cell_all_zero, probe.color_one, probe.negative_zero), (1, 1, 1, 1));
     }
 
     #[test]

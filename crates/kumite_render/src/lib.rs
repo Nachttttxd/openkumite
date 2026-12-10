@@ -4334,6 +4334,11 @@ impl Renderer {
     }
 
     pub fn static_mesh(&self, vertices: &[StaticVertex], indices: &[u32], texture: Arc<Texture>) -> StaticMesh {
+        if self.toggles.static_vertex_probe {
+            let mut probe = diag::StaticVertexProbe::default();
+            probe.record(vertices);
+            log::info!("{}", probe.summary());
+        }
         let summary = summarize_static_vertices(vertices);
         StaticMesh {
             vbuf: self.buffer(bytemuck::cast_slice(vertices), wgpu::BufferUsages::VERTEX),
@@ -4363,6 +4368,11 @@ impl Renderer {
     /// A mesh drawn without depth whose triangles are put in order each frame, the farthest first (the original
     /// hardware's ordering table, by each polygon's average depth): the backdrop drum, whose panels overlap.
     pub fn sorted_mesh(&self, vertices: &[StaticVertex], indices: &[u32], texture: Arc<Texture>) -> StaticMesh {
+        if self.toggles.static_vertex_probe {
+            let mut probe = diag::StaticVertexProbe::default();
+            probe.record(vertices);
+            log::info!("{}", probe.summary());
+        }
         let positions = vertices.iter().map(|v| Vec3::from_array(v.pos)).collect();
         let tris = indices.as_chunks::<3>().0.to_vec();
         let summary = summarize_static_vertices(vertices);
