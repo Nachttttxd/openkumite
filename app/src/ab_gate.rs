@@ -19,7 +19,7 @@
 //! already in the ledger. `kumite_batch_ab.txt` always forces a run regardless.
 
 /// Bump when a round changes batching and the A/B must re-verify every stage once.
-pub const LEDGER_VERSION: u32 = 111; // ledger110 + opt-in timestamp_probe readback CPU timing
+pub const LEDGER_VERSION: u32 = 112; // ledger111 + opt-in bind_group_create_probe timing
 
 /// What the gate decided for one stage load.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

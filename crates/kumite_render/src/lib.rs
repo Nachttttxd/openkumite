@@ -156,6 +156,9 @@ struct WriteCounts {
     ts_encode_max_us: AtomicU64,
     ts_map_total_us: AtomicU64,
     ts_map_max_us: AtomicU64,
+    bg_creates: AtomicU64,
+    bg_total_us: AtomicU64,
+    bg_max_us: AtomicU64,
 }
 
 impl Default for WriteCounts {
@@ -222,6 +225,9 @@ impl WriteCounts {
             ts_encode_max_us: AtomicU64::new(0),
             ts_map_total_us: AtomicU64::new(0),
             ts_map_max_us: AtomicU64::new(0),
+            bg_creates: AtomicU64::new(0),
+            bg_total_us: AtomicU64::new(0),
+            bg_max_us: AtomicU64::new(0),
         }
     }
 
@@ -3166,8 +3172,25 @@ impl Renderer {
         self
     }
 
+    /// Renderer `create_bind_group` calls after construction go here
+    /// (ledger 112): timed only with probe + profiler (non-wasm).
+    fn create_bind_group_counted(&self, desc: &wgpu::BindGroupDescriptor<'_>) -> wgpu::BindGroup {
+        #[cfg(not(target_arch = "wasm32"))]
+        let t0 = (self.toggles.bind_group_create_probe && self.profiler.is_some()).then(std::time::Instant::now);
+        let group = self.device.create_bind_group(desc);
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(t0) = t0 {
+            let us = t0.elapsed().as_micros() as u64;
+            let c = &self.counts;
+            c.bg_creates.fetch_add(1, Relaxed);
+            c.bg_total_us.fetch_add(us, Relaxed);
+            c.bg_max_us.fetch_max(us, Relaxed);
+        }
+        group
+    }
+
     fn bind(&self, view: &wgpu::TextureView, sampler: &wgpu::Sampler) -> wgpu::BindGroup {
-        self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+        self.create_bind_group_counted(&wgpu::BindGroupDescriptor {
             label: None,
             layout: &self.texture_layout,
             entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(view) }, wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(sampler) }],
@@ -3756,7 +3779,7 @@ impl Renderer {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let bones_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+        let bones_group = self.create_bind_group_counted(&wgpu::BindGroupDescriptor {
             label: Some("bones"),
             layout: &self.bones_layout,
             entries: &[wgpu::BindGroupEntry { binding: 0, resource: bones.as_entire_binding() }],
@@ -4111,7 +4134,7 @@ impl Renderer {
             fresh = true;
             let buffer =
                 self.device.create_buffer(&wgpu::BufferDescriptor { label: Some("spin"), size: 64, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
-            let group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            let group = self.create_bind_group_counted(&wgpu::BindGroupDescriptor {
                 label: Some("spin"),
                 layout: &self.spin_layout,
                 entries: &[wgpu::BindGroupEntry { binding: 1, resource: buffer.as_entire_binding() }],
@@ -4224,6 +4247,7 @@ impl Renderer {
                 map_total_us: c.ts_map_total_us.swap(0, Relaxed),
                 map_max_us: c.ts_map_max_us.swap(0, Relaxed),
             },
+            bind_group_create_probe: diag::BindGroupCreateCounters { creates: c.bg_creates.swap(0, Relaxed), total_us: c.bg_total_us.swap(0, Relaxed), max_us: c.bg_max_us.swap(0, Relaxed) },
         }
     }
 

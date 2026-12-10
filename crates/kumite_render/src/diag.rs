@@ -363,6 +363,13 @@ pub struct PassToggles {
     /// maps or polls. Needs profiler/logging on; no clock reads when
     /// off. Instrumentation only.
     pub timestamp_probe: bool,
+    /// Opt-in (ledger 112, DeepSeek toggle): time the renderer's own
+    /// `create_bind_group` calls after construction (texture `bind()`,
+    /// skinned bones, first spin group; constructor/shadow-picture
+    /// free-fn groups have no toggles/profiler yet and are excluded),
+    /// reported beside `WriteCounters`. Needs profiler/logging on;
+    /// no clock reads when off. Instrumentation only.
+    pub bind_group_create_probe: bool,
 }
 
 impl Default for PassToggles {
@@ -410,6 +417,7 @@ impl Default for PassToggles {
             present_probe: false,
             cpu_poll_probe: false,
             timestamp_probe: false,
+            bind_group_create_probe: false,
         }
     }
 }
@@ -464,6 +472,7 @@ impl PassToggles {
                 "present_probe" => t.present_probe = true,
                 "cpu_poll_probe" => t.cpu_poll_probe = true,
                 "timestamp_probe" => t.timestamp_probe = true,
+                "bind_group_create_probe" => t.bind_group_create_probe = true,
                 other => return Err(format!("unknown pass {other:?}")),
             }
         }
@@ -531,6 +540,7 @@ impl PassToggles {
             ("present_probe", self.present_probe),
             ("cpu_poll_probe", self.cpu_poll_probe),
             ("timestamp_probe", self.timestamp_probe),
+            ("bind_group_create_probe", self.bind_group_create_probe),
         ];
         all.iter().filter(|(_, on)| *on).map(|(name, _)| *name).collect()
     }
@@ -705,6 +715,35 @@ impl FinishCounters {
             "finish-probe per frame: {:.2} finishes, avg {:.1} us max {} us, {:.2} ms/frame",
             self.finishes as f64 / n,
             self.total_us as f64 / self.finishes as f64,
+            self.max_us,
+            self.total_us as f64 / n / 1000.0
+        ))
+    }
+}
+
+/// Opt-in (ledger 112) bind-group-create window, reported alongside
+/// `WriteCounters`. Renderer records through atomics; taken snapshot.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct BindGroupCreateCounters {
+    pub creates: u64,
+    pub total_us: u64,
+    pub max_us: u64,
+}
+impl BindGroupCreateCounters {
+    pub fn record(&mut self, us: u64) {
+        self.creates = self.creates.saturating_add(1);
+        self.total_us = self.total_us.saturating_add(us);
+        self.max_us = self.max_us.max(us);
+    }
+    pub fn summary(&self, frames: u32) -> Option<String> {
+        if self.creates == 0 {
+            return None;
+        }
+        let n = f64::from(frames.max(1));
+        Some(format!(
+            "bind-group-create-probe per frame: {:.2} creates, avg {:.1} us max {} us, {:.2} ms/frame",
+            self.creates as f64 / n,
+            self.total_us as f64 / self.creates as f64,
             self.max_us,
             self.total_us as f64 / n / 1000.0
         ))
@@ -1558,6 +1597,8 @@ pub struct WriteCounters {
     pub present_probe: PresentAcquireCounters,
     /// Ledger 111 probe window (zero unless `timestamp_probe` + profiler).
     pub timestamp_probe: TimestampReadbackCounters,
+    /// Ledger 112 probe window (zero unless `bind_group_create_probe` + profiler).
+    pub bind_group_create_probe: BindGroupCreateCounters,
 }
 
 impl WriteCounters {
@@ -1599,6 +1640,10 @@ impl WriteCounters {
             base.push_str(&probe);
         }
         if let Some(probe) = self.timestamp_probe.summary(frames) {
+            base.push_str("; ");
+            base.push_str(&probe);
+        }
+        if let Some(probe) = self.bind_group_create_probe.summary(frames) {
             base.push_str("; ");
             base.push_str(&probe);
         }
@@ -1924,6 +1969,22 @@ mod tests {
     }
 
     #[test]
+    fn bind_group_create_probe_is_opt_in_and_aggregates() {
+        let default = PassToggles::default();
+        assert!(!default.bind_group_create_probe);
+        assert!(!default.active_names().contains(&"bind_group_create_probe"));
+        let parsed = PassToggles::parse("bind_group_create_probe,timestamp_probe").expect("known toggles");
+        assert!(parsed.bind_group_create_probe && parsed.timestamp_probe);
+        assert!(PassToggles::parse("bind_group_create_probe_typo").is_err());
+        let mut c = BindGroupCreateCounters::default();
+        assert!(c.summary(10).is_none());
+        c.record(100);
+        c.record(300);
+        let s = c.summary(10).expect("summary");
+        assert!(s.contains("0.20 creates, avg 200.0 us max 300 us, 0.04 ms/frame"), "{s}");
+    }
+
+    #[test]
     fn write_counters_report_per_frame_averages() {
         let c = WriteCounters {
             direct: 20,
@@ -1953,6 +2014,7 @@ mod tests {
                 ..Default::default()
             },
             timestamp_probe: TimestampReadbackCounters { readbacks: 10, passes: 150, encode_total_us: 1000, encode_max_us: 200, map_total_us: 2000, map_max_us: 400 },
+            bind_group_create_probe: BindGroupCreateCounters { creates: 10, total_us: 1000, max_us: 200 },
         };
         let s = c.summary(10);
         assert!(
@@ -1965,6 +2027,7 @@ mod tests {
         assert!(s.contains("finish-probe per frame: 1.00 finishes"), "{s}");
         assert!(s.contains("present-probe per frame: acquire 1.00 calls"), "{s}");
         assert!(s.contains("timestamp-probe per frame: 1.00 readbacks (15.0 passes)"), "{s}");
+        assert!(s.contains("bind-group-create-probe per frame: 1.00 creates"), "{s}");
         assert!(WriteCounters::default().summary(0).contains("0.0 direct"));
     }
 
