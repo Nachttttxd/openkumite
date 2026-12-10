@@ -731,6 +731,12 @@ struct Pipes {
     particle_add: wgpu::RenderPipeline,
     soft_alpha: wgpu::RenderPipeline,
     soft_add: wgpu::RenderPipeline,
+    particle_alpha_slim: wgpu::RenderPipeline,
+    particle_add_slim: wgpu::RenderPipeline,
+    soft_alpha_slim: wgpu::RenderPipeline,
+    soft_add_slim: wgpu::RenderPipeline,
+    floor_shadow_pipeline_slim: wgpu::RenderPipeline,
+    blob_pipeline_slim: wgpu::RenderPipeline,
     /// Anti-aliased: the resolved picture drawn back into the samples (after the HUD under the fighters).
     reload: wgpu::RenderPipeline,
 }
@@ -3302,6 +3308,16 @@ impl Renderer {
             let floor_shadow_pipeline = make("floor shadow", &static_layout, "vs_floor_shadow", "fs_floor_shadow", &static_vb, true, Less, tri, Some(wgpu::BlendState { color: times, alpha: keep }));
             // blobs: the frame times the fragment's factor
             let blob_pipeline = make("blob shadows", &static_layout, "vs_world", "fs_blob", &static_vb, false, Less, tri, Some(wgpu::BlendState { color: times, alpha: keep }));
+            let particle_alpha_slim = make("particles alpha slim", &static_layout, "vs_particle_slim", "fs_particle_alpha_slim", &static_vb, false, Less, tri, Some(wgpu::BlendState::ALPHA_BLENDING));
+            let particle_add_slim =
+                make("particles add slim", &static_layout, "vs_particle_slim", "fs_particle_add_slim", &static_vb, false, Less, tri, Some(wgpu::BlendState { color: add, alpha: keep }));
+            let soft_alpha_slim =
+                make("particles soft alpha slim", &static_layout, "vs_particle_slim", "fs_particle_soft_alpha_slim", &static_vb, false, Less, tri, Some(wgpu::BlendState::ALPHA_BLENDING));
+            let soft_add_slim =
+                make("particles soft add slim", &static_layout, "vs_particle_slim", "fs_particle_soft_add_slim", &static_vb, false, Less, tri, Some(wgpu::BlendState { color: add, alpha: keep }));
+            let floor_shadow_pipeline_slim =
+                make("floor shadow slim", &static_layout, "vs_floor_shadow_slim", "fs_floor_shadow_slim", &static_vb, true, Less, tri, Some(wgpu::BlendState { color: times, alpha: keep }));
+            let blob_pipeline_slim = make("blob shadows slim", &static_layout, "vs_world_slim", "fs_blob_slim", &static_vb, false, Less, tri, Some(wgpu::BlendState { color: times, alpha: keep }));
             // anti-aliased: the picture so far (with the HUD drawn under the fighters) back into the samples
             let reload = create_render_pipeline_counted(
                 device,
@@ -3363,6 +3379,12 @@ impl Renderer {
                 particle_add,
                 soft_alpha,
                 soft_add,
+                particle_alpha_slim,
+                particle_add_slim,
+                soft_alpha_slim,
+                soft_add_slim,
+                floor_shadow_pipeline_slim,
+                blob_pipeline_slim,
                 reload,
             }
         };
@@ -5306,18 +5328,25 @@ impl Renderer {
         let flat_bufs: Vec<(&wgpu::RenderPipeline, wgpu::Buffer, u32)> = particles
             .filter(|_| !tog.no_particle_shadows)
             .map(|p| {
-                [(&pipes.particle_alpha, p.flat_alpha), (&pipes.particle_add, p.flat_add)]
-                    .into_iter()
-                    .filter(|(_, v)| !v.is_empty())
-                    .map(|(pipe, v)| (pipe, self.stage(bytemuck::cast_slice(v)), v.len() as u32))
-                    .collect()
+                [
+                    (if tog.particle_slim_varyings { &pipes.particle_alpha_slim } else { &pipes.particle_alpha }, p.flat_alpha),
+                    (if tog.particle_slim_varyings { &pipes.particle_add_slim } else { &pipes.particle_add }, p.flat_add),
+                ]
+                .into_iter()
+                .filter(|(_, v)| !v.is_empty())
+                .map(|(pipe, v)| (pipe, self.stage(bytemuck::cast_slice(v)), v.len() as u32))
+                .collect()
             })
             .unwrap_or_default();
         let bufs = |list: Vec<(&'static str, &[StaticVertex])>| -> Vec<(&wgpu::RenderPipeline, wgpu::Buffer, u32)> {
-            let pipe = |k: &str| match k {
-                "alpha" => &pipes.particle_alpha,
-                "add" => &pipes.particle_add,
-                "soft_alpha" => &pipes.soft_alpha,
+            let pipe = |k: &str| match (k, tog.particle_slim_varyings) {
+                ("alpha", true) => &pipes.particle_alpha_slim,
+                ("add", true) => &pipes.particle_add_slim,
+                ("soft_alpha", true) => &pipes.soft_alpha_slim,
+                (_, true) => &pipes.soft_add_slim,
+                ("alpha", false) => &pipes.particle_alpha,
+                ("add", false) => &pipes.particle_add,
+                ("soft_alpha", false) => &pipes.soft_alpha,
                 _ => &pipes.soft_add,
             };
             list.into_iter().filter(|(_, v)| !v.is_empty()).map(|(k, v)| (pipe(k), self.stage(bytemuck::cast_slice(v)), v.len() as u32)).collect()
@@ -6193,7 +6222,7 @@ impl Renderer {
                 }
             }
             if let (Some((buf, n)), Some(white)) = (&blob_buf, self.white.as_ref()) {
-                pass.set_pipeline(&pipes.blob_pipeline);
+                pass.set_pipeline(if tog.particle_slim_varyings { &pipes.blob_pipeline_slim } else { &pipes.blob_pipeline });
                 pass.set_bind_group(1, white.group(frame_texture_filter(0, plain_gamma)), &[]);
                 pass.set_vertex_buffer(0, buf.slice(..));
                 pass.draw(0..*n, 0..1);
@@ -6217,7 +6246,7 @@ impl Renderer {
             // Tekken Tag's: the floor darkened under the shadow picture, after the fighters: its depth, a hair nearer
             // than the floor's, would hide their feet where they meet it
             if !tog.floor_shadow && !tog.shadow_picture && map_shadow.is_some() {
-                pass.set_pipeline(&pipes.floor_shadow_pipeline);
+                pass.set_pipeline(if tog.particle_slim_varyings { &pipes.floor_shadow_pipeline_slim } else { &pipes.floor_shadow_pipeline });
                 // (round 20: the cull's per-frame part, worked out once — the old call
                 // recomputed the light basis and allocated a Vec per mesh)
                 let shadow_cull = ShadowPictureCull::new(cam.floor, g.shadow, g.shadow_map);
@@ -6652,7 +6681,12 @@ impl Renderer {
                     calls.glow += 1;
                 }
                 // (the particles' added kinds, in the glow's pipelines)
-                let added = |pipe: &wgpu::RenderPipeline| [(&pipes.particle_add, &gp.particle_add), (&pipes.soft_add, &gp.soft_add)].into_iter().find(|(p, _)| std::ptr::eq(*p, pipe)).map(|(_, g)| g);
+                let added = |pipe: &wgpu::RenderPipeline| {
+                    [(&pipes.particle_add, &gp.particle_add), (&pipes.soft_add, &gp.soft_add), (&pipes.particle_add_slim, &gp.particle_add), (&pipes.soft_add_slim, &gp.soft_add)]
+                        .into_iter()
+                        .find(|(p, _)| std::ptr::eq(*p, pipe))
+                        .map(|(_, g)| g)
+                };
                 // (group 1 is bound raw below, outside the cache: forget cached bindings
                 // so no later state.group could skip a needed rebind; pipeline/vertex
                 // dedupe stays valid across the raw group binds)

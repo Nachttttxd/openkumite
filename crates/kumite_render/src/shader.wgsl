@@ -435,6 +435,72 @@ fn slim_to_vsout(i: VsOutStaticSlim) -> VsOut {
     o.env = vec4(0.0); o.shade = i.shade;
     return o;
 }
+fn to_slim(d: VsOut) -> VsOutStaticSlim {
+    var o: VsOutStaticSlim;
+    o.clip = d.clip; o.uv = d.uv; o.color = d.color; o.world = d.world;
+    o.dropped = d.dropped; o.fog = d.fog; o.shade = d.shade;
+    return o;
+}
+@vertex
+fn vs_particle_slim(@location(0) pos: vec3<f32>, @location(1) uv: vec2<f32>, @location(2) color: vec4<f32>,
+                    @location(3) cell: vec4<f32>, @location(4) normal: vec4<f32>) -> VsOutStaticSlim {
+    return to_slim(static_vertex(pos, uv, color, cell, normal, mat4x4<f32>(vec4(1.0, 0.0, 0.0, 0.0), vec4(0.0, 1.0, 0.0, 0.0), vec4(0.0, 0.0, 1.0, 0.0), vec4(0.0, 0.0, 0.0, 1.0)), false));
+}
+@vertex
+fn vs_floor_shadow_slim(@location(0) pos: vec3<f32>, @location(1) uv: vec2<f32>, @location(2) color: vec4<f32>,
+                        @location(3) cell: vec4<f32>, @location(4) normal: vec4<f32>) -> VsOutStaticSlim {
+    var d = static_vertex(pos, uv, color, cell, normal, g.floor, false);
+    d.clip.z = d.clip.z - 0.00002 * d.clip.w;
+    if (g.grass_info.w > 0.5 && cell.w > 0.5 && cell.z > 0.5) { d.dropped = 1.0; }
+    return to_slim(d);
+}
+@vertex
+fn vs_world_slim(@location(0) pos: vec3<f32>, @location(1) uv: vec2<f32>, @location(2) color: vec4<f32>) -> VsOutStaticSlim {
+    var o: VsOutStaticSlim;
+    o.clip = g.view_proj * vec4(pos, 1.0); o.uv = uv; o.color = color; o.world = pos;
+    return o;
+}
+@fragment
+fn fs_floor_shadow_slim(i: VsOutStaticSlim) -> @location(0) vec4<f32> {
+    let n = cross(dpdx(i.world), dpdy(i.world));
+    let h = i.world.y - g.shadow.z;
+    if (i.dropped > 0.0 || (n.y * n.y < 0.25 * dot(n, n) && h > 0.5)) { discard; }
+    let uv = 0.5 + 0.5 * shadow_picture_at(i.world);
+    var f = shadow_at(uv, h);
+    if (g.enhance.x > 0.5) {
+        let d = 0.5 * 0.015 * g.shadow_map.z;
+        f = 0.25 * (shadow_at(uv + vec2(-d, -d), h) + shadow_at(uv + vec2(d, -d), h) + shadow_at(uv + vec2(-d, d), h) + shadow_at(uv + vec2(d, d), h));
+    }
+    return vec4(select(srgb_to_linear(vec3(f)), vec3(f), g.gamma.x > 0.5), 1.0);
+}
+@fragment
+fn fs_blob_slim(i: VsOutStaticSlim) -> @location(0) vec4<f32> {
+    let grey = 0.5;
+    let k = srgb_to_linear(max(vec3(grey) - i.color.rgb, vec3(0.0))) / srgb_to_linear(vec3(grey));
+    return vec4(k, 1.0);
+}
+@fragment
+fn fs_particle_add_slim(i: VsOutStaticSlim) -> @location(0) vec4<f32> {
+    let t = texel(i.uv);
+    if (t.a < 0.5) { discard; }
+    return vec4(t.rgb * i.color.rgb, 0.0);
+}
+@fragment
+fn fs_particle_alpha_slim(i: VsOutStaticSlim) -> @location(0) vec4<f32> {
+    let t = texel(i.uv);
+    if (t.a < 0.5) { discard; }
+    return vec4(t.rgb * i.color.rgb, i.color.a);
+}
+@fragment
+fn fs_particle_soft_alpha_slim(i: VsOutStaticSlim) -> @location(0) vec4<f32> {
+    let t = texel(i.uv);
+    return vec4(t.rgb * i.color.rgb, t.a * i.color.a);
+}
+@fragment
+fn fs_particle_soft_add_slim(i: VsOutStaticSlim) -> @location(0) vec4<f32> {
+    let t = texel(i.uv);
+    return vec4(t.rgb * i.color.rgb, 0.0);
+}
 @fragment
 fn fs_static_slim(i: VsOutStaticSlim) -> @location(0) vec4<f32> { let t = static_texel(slim_to_vsout(i)); return vec4(t.rgb, cut(t.a)); }
 @fragment
