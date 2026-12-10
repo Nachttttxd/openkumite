@@ -531,6 +531,9 @@ pub struct PassToggles {
     /// Opt-in (ledger 124, Croli Opus): classify StaticVertex uploads.
     /// Read-only. Default off.
     pub static_vertex_probe: bool,
+    /// Opt-in (ledger 125, Croli Opus): sky/backdrop slim varyings.
+    /// Default off.
+    pub sky_slim_varyings: bool,
 }
 
 impl Default for PassToggles {
@@ -589,6 +592,7 @@ impl Default for PassToggles {
             static_slim_varyings: false,
             strip_slim_varyings: false,
             static_vertex_probe: false,
+            sky_slim_varyings: false,
         }
     }
 }
@@ -654,6 +658,7 @@ impl PassToggles {
                 "static_slim_varyings" => t.static_slim_varyings = true,
                 "strip_slim_varyings" => t.strip_slim_varyings = true,
                 "static_vertex_probe" => t.static_vertex_probe = true,
+                "sky_slim_varyings" => t.sky_slim_varyings = true,
                 other => return Err(format!("unknown pass {other:?}")),
             }
         }
@@ -732,6 +737,7 @@ impl PassToggles {
             ("static_slim_varyings", self.static_slim_varyings),
             ("strip_slim_varyings", self.strip_slim_varyings),
             ("static_vertex_probe", self.static_vertex_probe),
+            ("sky_slim_varyings", self.sky_slim_varyings),
         ];
         all.iter().filter(|(_, on)| *on).map(|(name, _)| *name).collect()
     }
@@ -1540,6 +1546,12 @@ mod fast_static_cell_ops_toggle_tests {
         let mut probe = super::StaticVertexProbe::default();
         probe.record(&[v]);
         assert_eq!((probe.vertices, probe.cell_all_zero, probe.color_one, probe.negative_zero), (1, 1, 1, 1));
+    }
+
+    #[test]
+    fn sky_slim_varyings_is_opt_in() {
+        assert!(!PassToggles::default().sky_slim_varyings);
+        assert!(PassToggles::parse("sky_slim_varyings").expect("known").sky_slim_varyings);
     }
 
     #[test]

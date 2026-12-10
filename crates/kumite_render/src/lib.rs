@@ -722,6 +722,10 @@ struct Pipes {
     stage_blends: Vec<wgpu::RenderPipeline>,
     backdrop_pipeline: wgpu::RenderPipeline,
     negative_pipeline: wgpu::RenderPipeline,
+    sky_pipeline_slim: wgpu::RenderPipeline,
+    sky_depth_pipeline_slim: wgpu::RenderPipeline,
+    backdrop_pipeline_slim: wgpu::RenderPipeline,
+    negative_pipeline_slim: wgpu::RenderPipeline,
     line_pipeline: wgpu::RenderPipeline,
     particle_alpha: wgpu::RenderPipeline,
     particle_add: wgpu::RenderPipeline,
@@ -3211,6 +3215,10 @@ impl Renderer {
             let backdrop_pipeline = make("backdrop", &static_layout, "vs_backdrop", "fs_unlit", &static_vb, false, Always, tri, None);
             let sub = wgpu::BlendComponent { src_factor: wgpu::BlendFactor::One, dst_factor: wgpu::BlendFactor::One, operation: wgpu::BlendOperation::Subtract };
             let negative_pipeline = make("negative", &static_layout, "vs_backdrop", "fs_unlit", &static_vb, false, Always, tri, Some(wgpu::BlendState { color: sub, alpha: keep }));
+            let sky_pipeline_slim = make("sky slim", &sky_layout, "vs_sky_slim", "fs_unlit_slim", &static_vb, false, Always, tri, None);
+            let sky_depth_pipeline_slim = make("sky depth slim", &sky_layout, "vs_sky_slim", "fs_unlit_slim", &static_vb, true, Less, tri, None);
+            let backdrop_pipeline_slim = make("backdrop slim", &static_layout, "vs_backdrop_slim", "fs_unlit_slim", &static_vb, false, Always, tri, None);
+            let negative_pipeline_slim = make("negative slim", &static_layout, "vs_backdrop_slim", "fs_unlit_slim", &static_vb, false, Always, tri, Some(wgpu::BlendState { color: sub, alpha: keep }));
             let line_pipeline = make("lines", &line_layout, "vs_line", "fs_line", &line_vb, false, Always, wgpu::PrimitiveTopology::LineList, None);
             // particles: depth-tested against the scene, never written
             let particle_alpha = make("particles alpha", &static_layout, "vs_particle", "fs_particle_alpha", &static_vb, false, Less, tri, Some(wgpu::BlendState::ALPHA_BLENDING));
@@ -3270,6 +3278,21 @@ impl Renderer {
                     make("static fringe slim", &static_layout, vs, "fs_static_fringe_slim", &static_vb, false, Less, tri, Some(wgpu::BlendState { color: blend.color, alpha: keep_alpha })),
                 ]);
             }
+            stage_blends.extend([
+                make("sky strips slim add", &sky_layout, "vs_sky_slim", "fs_stage_add_slim", &static_vb, false, LessEqual, tri, Some(wgpu::BlendState { color: add, alpha: keep })),
+                make("sky strips slim shade", &sky_layout, "vs_sky_slim", "fs_stage_shade_slim", &static_vb, false, LessEqual, tri, Some(wgpu::BlendState { color: shade, alpha: keep })),
+                make(
+                    "sky strips slim blend",
+                    &sky_layout,
+                    "vs_sky_slim",
+                    "fs_stage_blend_slim",
+                    &static_vb,
+                    false,
+                    LessEqual,
+                    tri,
+                    Some(wgpu::BlendState { color: wgpu::BlendState::ALPHA_BLENDING.color, alpha: keep }),
+                ),
+            ]);
             let shadow_pipeline = make("shadows", &skinned_layout, "vs_shadow", "fs_shadow", &skin_vb, false, Less, tri, None);
             // the frame times a fragment's factor (the floor's shadow, the blobs)
             let times = wgpu::BlendComponent { src_factor: wgpu::BlendFactor::Zero, dst_factor: wgpu::BlendFactor::Src, operation: wgpu::BlendOperation::Add };
@@ -3331,6 +3354,10 @@ impl Renderer {
                 stage_blends,
                 backdrop_pipeline,
                 negative_pipeline,
+                sky_pipeline_slim,
+                sky_depth_pipeline_slim,
+                backdrop_pipeline_slim,
+                negative_pipeline_slim,
                 line_pipeline,
                 particle_alpha,
                 particle_add,
@@ -5517,13 +5544,13 @@ impl Renderer {
             for (texture, vertices) in &self.backdrop {
                 let vertices: Vec<StaticVertex> = vertices.iter().map(|v| StaticVertex { pos: [v.pos[0] * squeeze, v.pos[1], 0.0], ..*v }).collect();
                 let vbuf = self.stage(bytemuck::cast_slice(&vertices));
-                draw_state.pipeline(&mut pass, &pipes.backdrop_pipeline);
+                draw_state.pipeline(&mut pass, if tog.sky_slim_varyings { &pipes.backdrop_pipeline_slim } else { &pipes.backdrop_pipeline });
                 draw_state.group(&mut pass, 1, texture.group(smooth));
                 pass.set_vertex_buffer(0, vbuf.slice(..));
                 pass.draw(0..vertices.len() as u32, 0..1);
                 stats.draw_calls += 1;
             }
-            draw_state.pipeline(&mut pass, &pipes.sky_pipeline);
+            draw_state.pipeline(&mut pass, if tog.sky_slim_varyings { &pipes.sky_pipeline_slim } else { &pipes.sky_pipeline });
             let mut binder = SpinBinder::new();
             for m in sky.iter().filter(|m| m.first) {
                 draw_state.group(&mut pass, 1, m.texture.group(smooth));
@@ -5540,7 +5567,17 @@ impl Renderer {
             }
             // the drum goes after the floor without depth (the game's OT 1010 vs 1021), or first on the stage
             // stages.json names; a model with depth after the floor, against its depth
-            let drum = if sky_depth { &pipes.sky_depth_pipeline } else { &pipes.sky_pipeline };
+            let drum = if tog.sky_slim_varyings {
+                if sky_depth {
+                    &pipes.sky_depth_pipeline_slim
+                } else {
+                    &pipes.sky_pipeline_slim
+                }
+            } else if sky_depth {
+                &pipes.sky_depth_pipeline
+            } else {
+                &pipes.sky_pipeline
+            };
             let order = if cam.sky_first { [(drum, sky), (&pipes.static_pipeline, statics)] } else { [(&pipes.static_pipeline, statics), (drum, sky)] };
             let mut binder = SpinBinder::new();
             for (pipeline, meshes) in order {
@@ -5965,6 +6002,7 @@ impl Renderer {
                         let pipeline = match (base, m.blend) {
                             (usize::MAX, _) => Some(opaque),
                             (0, blend) if tog.strip_slim_varyings => slim_static_strip_pipeline_index(blend, tog.fast_static_cell_ops).and_then(|index| pipes.stage_blends.get(index)),
+                            (3, blend) if tog.sky_slim_varyings && (1..=3).contains(&blend) => pipes.stage_blends.get(18 + usize::from(blend) - 1),
                             (0, blend) if tog.fast_static_cell_ops => fast_static_strip_pipeline_index(blend).and_then(|index| pipes.stage_blends.get(index)),
                             // the grass's other texels (a sky mesh's were cut with the drum)
                             (0, 4) => Some(&pipes.static_fringe_pipeline),
@@ -6428,7 +6466,7 @@ impl Renderer {
             if let (Some(c), Some(white)) = (self.negative, self.white.as_ref()) {
                 let v = |x: f32, y: f32| StaticVertex { pos: [x, y, 0.0], uv: [0.0; 2], color: [c[0], c[1], c[2], 1.0], cell: [0.0; 4], normal: [0.0; 4] };
                 let vbuf = self.stage(bytemuck::cast_slice(&[v(-1.0, -1.0), v(3.0, -1.0), v(-1.0, 3.0)]));
-                particle_state.pipeline_same_layout(&mut pass, &pipes.negative_pipeline);
+                particle_state.pipeline_same_layout(&mut pass, if tog.sky_slim_varyings { &pipes.negative_pipeline_slim } else { &pipes.negative_pipeline });
                 particle_state.group(&mut pass, 1, white.group(frame_texture_filter(0, plain_gamma)));
                 pass.set_vertex_buffer(0, vbuf.slice(..));
                 pass.draw(0..3, 0..1);
@@ -7971,7 +8009,7 @@ mod tests {
     #[test]
     fn vs_sky_uses_only_the_spun_normal() {
         let src = include_str!("shader.wgsl");
-        let start = src.find("fn vs_sky").expect("vs_sky exists");
+        let start = src.find("fn sky_vertex").expect("sky_vertex exists");
         let body_start = start + src[start..].find('{').expect("vs_sky has a body");
         let rest = &src[body_start..];
         let end = ["\nfn ", "\n@vertex", "\n@fragment"].iter().filter_map(|m| rest.find(m)).min().unwrap_or(rest.len());

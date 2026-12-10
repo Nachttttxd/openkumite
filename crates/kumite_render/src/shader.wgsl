@@ -632,9 +632,7 @@ fn vs_backdrop(@location(0) pos: vec3<f32>, @location(1) uv: vec2<f32>, @locatio
 }
 
 // The backdrop drum: rotation-only view, so it stays centred on the camera; drawn first, no depth.
-@vertex
-fn vs_sky(@location(0) pos: vec3<f32>, @location(1) uv: vec2<f32>, @location(2) color: vec4<f32>,
-          @location(3) cell: vec4<f32>, @location(4) normal: vec4<f32>) -> VsOut {
+fn sky_vertex(pos: vec3<f32>, uv: vec2<f32>, color: vec4<f32>, cell: vec4<f32>, normal: vec4<f32>) -> VsOut {
     var o: VsOut;
     // (a turning part's vertices turned by its frame's matrix; the matrix is the identity for a mesh that never
     // moves, so this is exact there — and the ground and reflection tests below use the turned position, as the
@@ -665,6 +663,34 @@ fn vs_sky(@location(0) pos: vec3<f32>, @location(1) uv: vec2<f32>, @location(2) 
     return o;
 }
 
+@vertex
+fn vs_sky(@location(0) pos: vec3<f32>, @location(1) uv: vec2<f32>, @location(2) color: vec4<f32>,
+          @location(3) cell: vec4<f32>, @location(4) normal: vec4<f32>) -> VsOut {
+    return sky_vertex(pos, uv, color, cell, normal);
+}
+@vertex
+fn vs_sky_slim(@location(0) pos: vec3<f32>, @location(1) uv: vec2<f32>, @location(2) color: vec4<f32>,
+               @location(3) cell: vec4<f32>, @location(4) normal: vec4<f32>) -> VsOutStaticSlim {
+    let d = sky_vertex(pos, uv, color, cell, normal);
+    var o: VsOutStaticSlim;
+    o.clip = d.clip; o.uv = d.uv; o.color = d.color; o.world = d.world;
+    o.dropped = d.dropped; o.fog = d.fog; o.shade = d.shade;
+    return o;
+}
+@vertex
+fn vs_backdrop_slim(@location(0) pos: vec3<f32>, @location(1) uv: vec2<f32>, @location(2) color: vec4<f32>) -> VsOutStaticSlim {
+    var o: VsOutStaticSlim;
+    o.clip = vec4(pos.xy, 0.0, 1.0); o.uv = uv; o.color = color;
+    return o;
+}
+@fragment
+fn fs_unlit_slim(i: VsOutStaticSlim) -> @location(0) vec4<f32> {
+    if (i.dropped > 0.0) { discard; }
+    let t = texel(i.uv);
+    let a = cut(t.a);
+    let rgb = select(t.rgb * i.color.rgb, srgb_to_linear(linear_to_srgb(t.rgb) * i.color.rgb), g.gamma.y > 0.5 && g.gamma.z < 0.5);
+    return vec4(mix(rgb, g.fog_colour.rgb, i.fog), a);
+}
 @fragment
 fn fs_unlit(i: VsOut) -> @location(0) vec4<f32> {
     if (i.dropped > 0.0) { discard; }
