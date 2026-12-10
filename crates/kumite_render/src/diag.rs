@@ -264,6 +264,118 @@ impl StaticVertexProbe {
     }
 }
 
+/// Ledger 130 (Croli Opus): exact packing evidence per candidate field.
+fn f16_exact(v: f32) -> bool {
+    // Exact f16 representability: zero, or normal/subnormal with 10-bit mantissa.
+    let bits = v.to_bits();
+    let exp = ((bits >> 23) & 0xff) as i32 - 127;
+    let mant = bits & 0x7f_ffff;
+    if v == 0.0 {
+        return true;
+    }
+    if (-14..=15).contains(&exp) {
+        return mant & 0x1fff == 0;
+    }
+    if (-24..-14).contains(&exp) {
+        // subnormal f16: value = mantissa10 * 2^-24, mantissa10 integer
+        let scaled = v.abs() * 16_777_216.0;
+        return scaled.fract() == 0.0 && scaled < 1024.0;
+    }
+    false
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct FieldPack {
+    pub finite: u64,
+    pub nan: u64,
+    pub inf: u64,
+    pub min: f32,
+    pub max: f32,
+    pub unorm8_exact: u64,
+    pub snorm8_exact: u64,
+    pub f16_exact: u64,
+}
+impl FieldPack {
+    fn record(&mut self, v: f32) {
+        if v.is_nan() {
+            self.nan += 1;
+            return;
+        }
+        if v.is_infinite() {
+            self.inf += 1;
+            return;
+        }
+        if self.finite == 0 {
+            self.min = v;
+            self.max = v;
+        } else {
+            self.min = self.min.min(v);
+            self.max = self.max.max(v);
+        }
+        self.finite += 1;
+        if (0.0..=1.0).contains(&v) && ((v * 255.0).round() / 255.0).to_bits() == v.to_bits() {
+            self.unorm8_exact += 1;
+        }
+        if (-1.0..=1.0).contains(&v) && ((v * 127.0).round() / 127.0).to_bits() == v.to_bits() {
+            self.snorm8_exact += 1;
+        }
+        if f16_exact(v) {
+            self.f16_exact += 1;
+        }
+    }
+    fn fmt(&self, name: &str) -> String {
+        format!("{name}[n={} min={:?} max={:?} nan={} inf={} u8={} s8={} f16={}]", self.finite, self.min, self.max, self.nan, self.inf, self.unorm8_exact, self.snorm8_exact, self.f16_exact)
+    }
+}
+#[derive(Clone, Copy, Debug, Default)]
+pub struct VertexPackProbe {
+    pub color: FieldPack,
+    pub cell: FieldPack,
+    pub static_normal: FieldPack,
+    pub weights: FieldPack,
+    pub look: FieldPack,
+    pub skin_normal: FieldPack,
+}
+impl VertexPackProbe {
+    pub fn record_static(&mut self, vertices: &[crate::StaticVertex]) {
+        for v in vertices {
+            for f in v.color {
+                self.color.record(f);
+            }
+            for f in v.cell {
+                self.cell.record(f);
+            }
+            for f in v.normal {
+                self.static_normal.record(f);
+            }
+        }
+    }
+    pub fn record_skinned(&mut self, vertices: &[crate::SkinVertex]) {
+        for v in vertices {
+            for f in v.weights {
+                self.weights.record(f);
+            }
+            for f in v.look {
+                self.look.record(f);
+            }
+            for f in v.normal {
+                self.skin_normal.record(f);
+            }
+        }
+    }
+    pub fn summary(self) -> String {
+        format!(
+            "vertex-pack-probe: {} {} {} {} {} {}",
+            self.color.fmt("color"),
+            self.cell.fmt("cell"),
+            self.static_normal.fmt("static_normal"),
+            self.weights.fmt("weights"),
+            self.look.fmt("look"),
+            self.skin_normal.fmt("skin_normal")
+        )
+    }
+}
+
 /// Passes to skip, to bisect a slow frame on device. `true` = skip it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PassToggles {
@@ -542,6 +654,8 @@ pub struct PassToggles {
     /// Opt-in (ledger 128, Croli Opus): early models use slim pipelines too
     /// (requires skinned_slim_varyings + Tag gate). Default off.
     pub early_slim_varyings: bool,
+    /// Opt-in (ledger 130): vertex packing range probe. Default off.
+    pub vertex_pack_probe: bool,
 }
 
 impl Default for PassToggles {
@@ -604,6 +718,7 @@ impl Default for PassToggles {
             particle_slim_varyings: false,
             shadow_slim_varyings: false,
             early_slim_varyings: false,
+            vertex_pack_probe: false,
         }
     }
 }
@@ -673,6 +788,7 @@ impl PassToggles {
                 "particle_slim_varyings" => t.particle_slim_varyings = true,
                 "shadow_slim_varyings" => t.shadow_slim_varyings = true,
                 "early_slim_varyings" => t.early_slim_varyings = true,
+                "vertex_pack_probe" => t.vertex_pack_probe = true,
                 // (ledger 129, Croli Opus: preset word, expands to the seven slim toggles;
                 // active_names shows the expanded set, no hidden state)
                 "all_slim_varyings" => {
@@ -766,6 +882,7 @@ impl PassToggles {
             ("particle_slim_varyings", self.particle_slim_varyings),
             ("shadow_slim_varyings", self.shadow_slim_varyings),
             ("early_slim_varyings", self.early_slim_varyings),
+            ("vertex_pack_probe", self.vertex_pack_probe),
         ];
         all.iter().filter(|(_, on)| *on).map(|(name, _)| *name).collect()
     }
@@ -1609,6 +1726,20 @@ mod fast_static_cell_ops_toggle_tests {
             assert!(names.contains(&n), "{n}");
         }
         assert!(!names.contains(&"all_slim_varyings"));
+    }
+
+    #[test]
+    fn vertex_pack_probe_exactness() {
+        let mut p = super::VertexPackProbe::default();
+        p.color.record(1.0);
+        p.color.record(0.5);
+        p.color.record(f32::NAN);
+        assert_eq!(p.color.finite, 2);
+        assert_eq!(p.color.nan, 1);
+        assert_eq!(p.color.unorm8_exact, 1);
+        assert_eq!(p.color.f16_exact, 2);
+        assert!(PassToggles::parse("vertex_pack_probe").expect("known").vertex_pack_probe);
+        assert!(!PassToggles::default().vertex_pack_probe);
     }
 
     #[test]

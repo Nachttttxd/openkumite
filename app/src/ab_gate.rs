@@ -19,7 +19,7 @@
 //! already in the ledger. `kumite_batch_ab.txt` always forces a run regardless.
 
 /// Bump when a round changes batching and the A/B must re-verify every stage once.
-pub const LEDGER_VERSION: u32 = 129; // ledger128 + all_slim_varyings preset
+pub const LEDGER_VERSION: u32 = 130; // ledger129 + vertex_pack_probe
 
 /// What the gate decided for one stage load.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -4142,6 +4142,11 @@ impl Renderer {
             probe.record(vertices);
             log::info!("{}", probe.summary());
         }
+        if self.toggles.vertex_pack_probe {
+            let mut probe = diag::VertexPackProbe::default();
+            probe.record_skinned(vertices);
+            log::info!("{}", probe.summary());
+        }
         let vbuf = self.buffer(bytemuck::cast_slice(vertices), wgpu::BufferUsages::VERTEX);
         let ibuf = self.buffer(bytemuck::cast_slice(indices), wgpu::BufferUsages::INDEX);
         let bones = self.device.create_buffer(&wgpu::BufferDescriptor {
@@ -4418,6 +4423,11 @@ impl Renderer {
             probe.record(vertices);
             log::info!("{}", probe.summary());
         }
+        if self.toggles.vertex_pack_probe {
+            let mut probe = diag::VertexPackProbe::default();
+            probe.record_static(vertices);
+            log::info!("{}", probe.summary());
+        }
         let summary = summarize_static_vertices(vertices);
         StaticMesh {
             vbuf: self.buffer(bytemuck::cast_slice(vertices), wgpu::BufferUsages::VERTEX),
@@ -4450,6 +4460,11 @@ impl Renderer {
         if self.toggles.static_vertex_probe {
             let mut probe = diag::StaticVertexProbe::default();
             probe.record(vertices);
+            log::info!("{}", probe.summary());
+        }
+        if self.toggles.vertex_pack_probe {
+            let mut probe = diag::VertexPackProbe::default();
+            probe.record_static(vertices);
             log::info!("{}", probe.summary());
         }
         let positions = vertices.iter().map(|v| Vec3::from_array(v.pos)).collect();
