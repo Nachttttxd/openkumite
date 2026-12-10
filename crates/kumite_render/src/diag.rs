@@ -1829,6 +1829,18 @@ mod fast_static_cell_ops_toggle_tests {
     }
 
     #[test]
+    fn presets_equal_spelled_out() {
+        let slim = "skinned_slim_varyings,static_slim_varyings,strip_slim_varyings,sky_slim_varyings,particle_slim_varyings,shadow_slim_varyings,early_slim_varyings";
+        assert_eq!(PassToggles::parse("all_slim_varyings").unwrap().active_names(), PassToggles::parse(slim).unwrap().active_names());
+        let perf = format!("strip_mega_batches,strip_bind_dedup,skinned_pipeline_same_layout,{slim}");
+        assert_eq!(PassToggles::parse("perf_preset").unwrap().active_names(), PassToggles::parse(&perf).unwrap().active_names());
+        let probe = "main_character_timestamp_probe,strip_draw_probe,skin_weight_probe,static_vertex_probe,vertex_pack_probe,index_width_probe,render_scale_probe,shadow_picture_probe";
+        assert_eq!(PassToggles::parse("probe_preset").unwrap().active_names(), PassToggles::parse(probe).unwrap().active_names());
+        assert_eq!(PassToggles::parse("perf_preset,probe_preset").unwrap().active_names(), PassToggles::parse("probe_preset,perf_preset").unwrap().active_names());
+        assert!(PassToggles::parse("perf_presetz").is_err());
+    }
+
+    #[test]
     fn alternate_shadows_is_opt_in_and_composes() {
         let default = PassToggles::default();
         assert!(!default.alternate_shadows);
