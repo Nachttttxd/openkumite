@@ -419,6 +419,15 @@ fn vs_static_slim(@location(0) pos: vec3<f32>, @location(1) uv: vec2<f32>, @loca
     o.dropped = d.dropped; o.fog = d.fog; o.shade = d.shade;
     return o;
 }
+@vertex
+fn vs_static_slim_fast(@location(0) pos: vec3<f32>, @location(1) uv: vec2<f32>, @location(2) color: vec4<f32>,
+                       @location(3) cell: vec4<f32>, @location(4) normal: vec4<f32>) -> VsOutStaticSlim {
+    let d = static_vertex(pos, uv, color, cell, normal, g.floor, true);
+    var o: VsOutStaticSlim;
+    o.clip = d.clip; o.uv = d.uv; o.color = d.color; o.world = d.world;
+    o.dropped = d.dropped; o.fog = d.fog; o.shade = d.shade;
+    return o;
+}
 fn slim_to_vsout(i: VsOutStaticSlim) -> VsOut {
     var o: VsOut;
     o.clip = i.clip; o.uv = i.uv; o.color = i.color; o.world = i.world;
@@ -430,6 +439,32 @@ fn slim_to_vsout(i: VsOutStaticSlim) -> VsOut {
 fn fs_static_slim(i: VsOutStaticSlim) -> @location(0) vec4<f32> { let t = static_texel(slim_to_vsout(i)); return vec4(t.rgb, cut(t.a)); }
 @fragment
 fn fs_static_z_slim(i: VsOutStaticSlim) -> @location(0) vec4<f32> { let t = static_texel(slim_to_vsout(i)); if (t.a * i.color.a < 254.5 / 255.0) { discard; } return vec4(t.rgb, 1.0); }
+@fragment
+fn fs_stage_add_slim(i: VsOutStaticSlim) -> @location(0) vec4<f32> {
+    if (i.dropped > 0.0) { discard; }
+    let t = texel(i.uv);
+    return vec4(mix(t.rgb * i.color.rgb, g.fog_colour.rgb, i.fog) * t.a * i.color.a, 0.0);
+}
+@fragment
+fn fs_stage_blend_slim(i: VsOutStaticSlim) -> @location(0) vec4<f32> {
+    if (i.dropped > 0.0) { discard; }
+    let t = texel(i.uv);
+    return vec4(mix(t.rgb * i.color.rgb, g.fog_colour.rgb, i.fog), t.a * i.color.a);
+}
+@fragment
+fn fs_stage_shade_slim(i: VsOutStaticSlim) -> @location(0) vec4<f32> {
+    if (i.dropped > 0.0) { discard; }
+    let t = texel(i.uv);
+    let a = t.a * i.color.a;
+    return vec4(vec3(max(a - 1.0, 0.0)), min(a, 1.0));
+}
+@fragment
+fn fs_static_fringe_slim(i: VsOutStaticSlim) -> @location(0) vec4<f32> {
+    let t = static_texel(slim_to_vsout(i));
+    let a = t.a * i.color.a;
+    if (a >= 254.5 / 255.0) { discard; }
+    return vec4(t.rgb, a);
+}
 
 @vertex
 fn vs_static_fast(@location(0) pos: vec3<f32>, @location(1) uv: vec2<f32>, @location(2) color: vec4<f32>,

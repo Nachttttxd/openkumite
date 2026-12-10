@@ -1902,9 +1902,17 @@ fn fast_static_strip_pipeline_index(blend: u8) -> Option<usize> {
     }
 }
 
+// Ledger 123: slim static strips at 10..14, slim+fast at 14..18.
+fn slim_static_strip_pipeline_index(blend: u8, fast: bool) -> Option<usize> {
+    match blend {
+        1..=4 => Some(if fast { 14 } else { 10 } + usize::from(blend) - 1),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod fast_static_strip_pipeline_tests {
-    use super::fast_static_strip_pipeline_index;
+    use super::{fast_static_strip_pipeline_index, slim_static_strip_pipeline_index};
 
     #[test]
     fn fast_pipeline_slots_cover_only_static_strip_blends() {
@@ -1914,6 +1922,9 @@ mod fast_static_strip_pipeline_tests {
         assert_eq!(fast_static_strip_pipeline_index(4), Some(9));
         assert_eq!(fast_static_strip_pipeline_index(0), None);
         assert_eq!(fast_static_strip_pipeline_index(5), None);
+        assert_eq!(slim_static_strip_pipeline_index(1, false), Some(10));
+        assert_eq!(slim_static_strip_pipeline_index(4, true), Some(17));
+        assert_eq!(slim_static_strip_pipeline_index(0, false), None);
     }
 }
 
@@ -3241,6 +3252,24 @@ impl Renderer {
                 ),
                 make("static fringe fast", &static_layout, "vs_static_fast", "fs_static_fringe", &static_vb, false, Less, tri, Some(wgpu::BlendState { color: blend.color, alpha: keep_alpha })),
             ]);
+            for vs in ["vs_static_slim", "vs_static_slim_fast"] {
+                stage_blends.extend([
+                    make("stage strips slim add", &static_layout, vs, "fs_stage_add_slim", &static_vb, false, LessEqual, tri, Some(wgpu::BlendState { color: add, alpha: keep })),
+                    make("stage strips slim shade", &static_layout, vs, "fs_stage_shade_slim", &static_vb, false, LessEqual, tri, Some(wgpu::BlendState { color: shade, alpha: keep })),
+                    make(
+                        "stage strips slim blend",
+                        &static_layout,
+                        vs,
+                        "fs_stage_blend_slim",
+                        &static_vb,
+                        false,
+                        LessEqual,
+                        tri,
+                        Some(wgpu::BlendState { color: wgpu::BlendState::ALPHA_BLENDING.color, alpha: keep }),
+                    ),
+                    make("static fringe slim", &static_layout, vs, "fs_static_fringe_slim", &static_vb, false, Less, tri, Some(wgpu::BlendState { color: blend.color, alpha: keep_alpha })),
+                ]);
+            }
             let shadow_pipeline = make("shadows", &skinned_layout, "vs_shadow", "fs_shadow", &skin_vb, false, Less, tri, None);
             // the frame times a fragment's factor (the floor's shadow, the blobs)
             let times = wgpu::BlendComponent { src_factor: wgpu::BlendFactor::Zero, dst_factor: wgpu::BlendFactor::Src, operation: wgpu::BlendOperation::Add };
@@ -5700,7 +5729,9 @@ impl Renderer {
                         if use_mega_batches {
                             if let Some(mega_index) = next_strip_batch_index(mega_batches.as_slice(), &mut mega_cursor, strip_index, |batch| batch.start) {
                                 let mega = &mega_batches[mega_index];
-                                let pipeline = if tog.fast_static_cell_ops {
+                                let pipeline = if tog.strip_slim_varyings {
+                                    slim_static_strip_pipeline_index(mega.blend, tog.fast_static_cell_ops).and_then(|index| pipes.stage_blends.get(index))
+                                } else if tog.fast_static_cell_ops {
                                     fast_static_strip_pipeline_index(mega.blend).and_then(|index| pipes.stage_blends.get(index))
                                 } else if mega.blend == 4 {
                                     Some(&pipes.static_fringe_pipeline)
@@ -5818,7 +5849,9 @@ impl Renderer {
                                     }
                                 }
                                 if all_visible {
-                                    let pipeline = if tog.fast_static_cell_ops {
+                                    let pipeline = if tog.strip_slim_varyings {
+                                        slim_static_strip_pipeline_index(batch.blend, tog.fast_static_cell_ops).and_then(|index| pipes.stage_blends.get(index))
+                                    } else if tog.fast_static_cell_ops {
                                         fast_static_strip_pipeline_index(batch.blend).and_then(|index| pipes.stage_blends.get(index))
                                     } else if batch.blend == 4 {
                                         Some(&pipes.static_fringe_pipeline)
@@ -5921,6 +5954,7 @@ impl Renderer {
                         }
                         let pipeline = match (base, m.blend) {
                             (usize::MAX, _) => Some(opaque),
+                            (0, blend) if tog.strip_slim_varyings => slim_static_strip_pipeline_index(blend, tog.fast_static_cell_ops).and_then(|index| pipes.stage_blends.get(index)),
                             (0, blend) if tog.fast_static_cell_ops => fast_static_strip_pipeline_index(blend).and_then(|index| pipes.stage_blends.get(index)),
                             // the grass's other texels (a sky mesh's were cut with the drum)
                             (0, 4) => Some(&pipes.static_fringe_pipeline),

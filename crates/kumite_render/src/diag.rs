@@ -449,6 +449,9 @@ pub struct PassToggles {
     /// Opt-in (ledger 122, Croli Opus adapted): main statics through slim
     /// varyings (normal/env dropped, env_uv preserved). Default off.
     pub static_slim_varyings: bool,
+    /// Opt-in (ledger 123, Croli Opus): static strips slim varyings.
+    /// Default off.
+    pub strip_slim_varyings: bool,
 }
 
 impl Default for PassToggles {
@@ -505,6 +508,7 @@ impl Default for PassToggles {
             main_character_timestamp_probe: false,
             skin_weight_probe: false,
             static_slim_varyings: false,
+            strip_slim_varyings: false,
         }
     }
 }
@@ -568,6 +572,7 @@ impl PassToggles {
                 "main_character_timestamp_probe" => t.main_character_timestamp_probe = true,
                 "skin_weight_probe" => t.skin_weight_probe = true,
                 "static_slim_varyings" => t.static_slim_varyings = true,
+                "strip_slim_varyings" => t.strip_slim_varyings = true,
                 other => return Err(format!("unknown pass {other:?}")),
             }
         }
@@ -644,6 +649,7 @@ impl PassToggles {
             ("main_character_timestamp_probe", self.main_character_timestamp_probe),
             ("skin_weight_probe", self.skin_weight_probe),
             ("static_slim_varyings", self.static_slim_varyings),
+            ("strip_slim_varyings", self.strip_slim_varyings),
         ];
         all.iter().filter(|(_, on)| *on).map(|(name, _)| *name).collect()
     }
@@ -1435,6 +1441,13 @@ mod fast_static_cell_ops_toggle_tests {
         let enabled = PassToggles::parse("static_slim_varyings").expect("known toggle");
         assert!(enabled.static_slim_varyings);
         assert_eq!(enabled.active_names(), vec!["static_slim_varyings"]);
+    }
+
+    #[test]
+    fn strip_slim_varyings_is_opt_in_and_composes() {
+        assert!(!PassToggles::default().strip_slim_varyings);
+        let enabled = PassToggles::parse("strip_slim_varyings, strip_mega_batches").expect("known toggles");
+        assert!(enabled.strip_slim_varyings && enabled.strip_mega_batches);
     }
 
     #[test]
