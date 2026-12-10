@@ -700,6 +700,11 @@ struct Pipes {
     /// Ledger 97 opt-in `ttt_light_fast`: vs_skinned_light_fast + ttt_fast fragment entries.
     skinned_pipeline_light_fast: wgpu::RenderPipeline,
     skinned_blend_pipelines_light_fast: [wgpu::RenderPipeline; 6],
+    /// Ledger 118 opt-in `skinned_slim_varyings`: VsOutSlim sets (+ light-fast vertex).
+    skinned_pipeline_slim: wgpu::RenderPipeline,
+    skinned_blend_pipelines_slim: [wgpu::RenderPipeline; 6],
+    skinned_pipeline_slim_light_fast: wgpu::RenderPipeline,
+    skinned_blend_pipelines_slim_light_fast: [wgpu::RenderPipeline; 6],
     /// The fighters' shadows.
     shadow_pipeline: wgpu::RenderPipeline,
     floor_shadow_pipeline: wgpu::RenderPipeline,
@@ -3038,7 +3043,7 @@ impl Renderer {
                         blend: Option<wgpu::BlendState>| {
                 // anti-aliased, the cut-outs' edges as coverage (the alpha itself not written); not the backdrops'
                 // (fs_unlit: their half-transparent texels' edges would show as lines)
-                let coverage = samples > 1 && matches!(fs, "fs_lit" | "fs_static");
+                let coverage = samples > 1 && matches!(fs, "fs_lit" | "fs_static" | "fs_lit_slim");
                 create_render_pipeline_counted(
                     device,
                     &wgpu::RenderPipelineDescriptor {
@@ -3102,6 +3107,27 @@ impl Renderer {
                 layer_light_fast("skinned add light fast", "fs_lit_add_ttt_fast", false, add_colour),
                 make("skinned blend z light fast", &skinned_layout, "vs_skinned_light_fast", "fs_lit_blend_z_ttt_fast", &skin_vb, true, LessEqual, tri, Some(blend)),
                 make("skinned blend light fast", &skinned_layout, "vs_skinned_light_fast", "fs_lit_blend_ttt_fast", &skin_vb, false, LessEqual, tri, Some(blend)),
+            ];
+            let layer_slim = |label, fs, z, color| make(label, &skinned_layout, "vs_skinned_slim", fs, &skin_vb, z, LessEqual, tri, Some(wgpu::BlendState { color, alpha: keep_alpha }));
+            let skinned_pipeline_slim = make("skinned slim", &skinned_layout, "vs_skinned_slim", "fs_lit_slim", &skin_vb, true, Less, tri, None);
+            let skinned_blend_pipelines_slim = [
+                layer_slim("skinned shade z slim", "fs_lit_shade_z_slim", true, times_alpha),
+                layer_slim("skinned shade slim", "fs_lit_shade_slim", false, times_alpha),
+                layer_slim("skinned add z slim", "fs_lit_add_z_slim", true, add_colour),
+                layer_slim("skinned add slim", "fs_lit_add_slim", false, add_colour),
+                make("skinned blend z slim", &skinned_layout, "vs_skinned_slim", "fs_lit_blend_z_slim", &skin_vb, true, LessEqual, tri, Some(blend)),
+                make("skinned blend slim", &skinned_layout, "vs_skinned_slim", "fs_lit_blend_slim", &skin_vb, false, LessEqual, tri, Some(blend)),
+            ];
+            let layer_slim_light_fast =
+                |label, fs, z, color| make(label, &skinned_layout, "vs_skinned_slim_light_fast", fs, &skin_vb, z, LessEqual, tri, Some(wgpu::BlendState { color, alpha: keep_alpha }));
+            let skinned_pipeline_slim_light_fast = make("skinned slim light fast", &skinned_layout, "vs_skinned_slim_light_fast", "fs_lit_slim", &skin_vb, true, Less, tri, None);
+            let skinned_blend_pipelines_slim_light_fast = [
+                layer_slim_light_fast("skinned shade z slim light fast", "fs_lit_shade_z_slim", true, times_alpha),
+                layer_slim_light_fast("skinned shade slim light fast", "fs_lit_shade_slim", false, times_alpha),
+                layer_slim_light_fast("skinned add z slim light fast", "fs_lit_add_z_slim", true, add_colour),
+                layer_slim_light_fast("skinned add slim light fast", "fs_lit_add_slim", false, add_colour),
+                make("skinned blend z slim light fast", &skinned_layout, "vs_skinned_slim_light_fast", "fs_lit_blend_z_slim", &skin_vb, true, LessEqual, tri, Some(blend)),
+                make("skinned blend slim light fast", &skinned_layout, "vs_skinned_slim_light_fast", "fs_lit_blend_slim", &skin_vb, false, LessEqual, tri, Some(blend)),
             ];
             let static_pipeline = make("static", &static_layout, "vs_static", "fs_static", &static_vb, true, Less, tri, None);
             // Tekken Tag's grass: its full texels with depth, then the rest blended over them (`blend` 4)
@@ -3200,6 +3226,10 @@ impl Renderer {
                 skinned_blend_pipelines_ttt_fast,
                 skinned_pipeline_light_fast,
                 skinned_blend_pipelines_light_fast,
+                skinned_pipeline_slim,
+                skinned_blend_pipelines_slim,
+                skinned_pipeline_slim_light_fast,
+                skinned_blend_pipelines_slim_light_fast,
                 shadow_pipeline,
                 floor_shadow_pipeline,
                 blob_pipeline,
@@ -5283,6 +5313,7 @@ impl Renderer {
                             same_layout: bool,
                             ttt_frag_fast: bool,
                             ttt_light_fast: bool,
+                            skinned_slim: bool,
                             stats: &mut RenderStats,
                             calls: &mut crate::diag::CallBreakdown| {
             let mut state = crate::draw_state::DrawState::default();
@@ -5296,14 +5327,24 @@ impl Renderer {
             // (ledger 94: fast pipelines only for the characters pass, never early/stage models)
             let light_fast = ttt_light_fast && !want_early;
             let fast = ttt_frag_fast && !want_early;
-            let opaque_pipeline = if light_fast {
+            // (ledger 118: caller CPU-gates slim on Tag mode; never early)
+            let slim = skinned_slim && !want_early;
+            let opaque_pipeline = if slim && light_fast {
+                &pipes.skinned_pipeline_slim_light_fast
+            } else if slim {
+                &pipes.skinned_pipeline_slim
+            } else if light_fast {
                 &pipes.skinned_pipeline_light_fast
             } else if fast {
                 &pipes.skinned_pipeline_ttt_fast
             } else {
                 &pipes.skinned_pipeline
             };
-            let blend_pipelines = if light_fast {
+            let blend_pipelines = if slim && light_fast {
+                &pipes.skinned_blend_pipelines_slim_light_fast
+            } else if slim {
+                &pipes.skinned_blend_pipelines_slim
+            } else if light_fast {
                 &pipes.skinned_blend_pipelines_light_fast
             } else if fast {
                 &pipes.skinned_blend_pipelines_ttt_fast
@@ -5873,7 +5914,7 @@ impl Renderer {
                 diag::mark(&mut self.profiler, "characters");
                 if !tog.fighters && is_early.iter().any(|&e| e) {
                     pass.set_bind_group(0, &self.globals_group, &[]);
-                    draw_skinned(&mut pass, is_early, true, tog.skinned_pipeline_same_layout, tog.ttt_frag_fast, tog.ttt_light_fast, &mut stats, &mut calls);
+                    draw_skinned(&mut pass, is_early, true, tog.skinned_pipeline_same_layout, tog.ttt_frag_fast, tog.ttt_light_fast, false, &mut stats, &mut calls);
                 }
             }
         }
@@ -5887,7 +5928,7 @@ impl Renderer {
             if !tog.fighters && is_early.iter().any(|&e| e) {
                 let mut pass = begin(&mut enc, ("early models", wgpu::LoadOp::Load, wgpu::LoadOp::Load, wgpu::StoreOp::Store), Some(gpu_timing::Pass::EarlyModels));
                 pass.set_bind_group(0, &self.globals_group, &[]);
-                draw_skinned(&mut pass, is_early, true, tog.skinned_pipeline_same_layout, tog.ttt_frag_fast, tog.ttt_light_fast, &mut stats, &mut calls);
+                draw_skinned(&mut pass, is_early, true, tog.skinned_pipeline_same_layout, tog.ttt_frag_fast, tog.ttt_light_fast, false, &mut stats, &mut calls);
             }
         }
         // the 2D drawn behind the fighters, then the fighters over it
@@ -5984,7 +6025,17 @@ impl Renderer {
                 stats.draw_calls += 1;
             }
             if !tog.fighters {
-                draw_skinned(&mut pass, is_early, false, tog.skinned_pipeline_same_layout, tog.ttt_frag_fast, tog.ttt_light_fast, &mut stats, &mut calls);
+                draw_skinned(
+                    &mut pass,
+                    is_early,
+                    false,
+                    tog.skinned_pipeline_same_layout,
+                    tog.ttt_frag_fast,
+                    tog.ttt_light_fast,
+                    tog.skinned_slim_varyings && cam.light.is_some_and(|l| l.more.is_some()),
+                    &mut stats,
+                    &mut calls,
+                );
             }
             // Tekken Tag's: the floor darkened under the shadow picture, after the fighters: its depth, a hair nearer
             // than the floor's, would hide their feet where they meet it
@@ -7814,6 +7865,33 @@ mod tests {
         let end = rest.find("\n// The way to the eye").expect("body end");
         assert!(!rest[..end].contains("ttt_light(o"), "no per-vertex light colour");
         assert!(rest[..end].contains("ttt_env(o.normal)"), "env kept");
+    }
+
+    /// Ledger 118: slim entries exist; VsOutSlim carries only clip/uv/color/env.
+    #[test]
+    fn skinned_slim_shader_shape() {
+        let src = include_str!("shader.wgsl");
+        let start = src.find("struct VsOutSlim").expect("VsOutSlim exists");
+        let body = &src[start..start + src[start..].find("};").expect("struct end")];
+        for field in ["clip", "uv", "color", "env"] {
+            assert!(body.contains(field), "{field} kept");
+        }
+        for dropped in ["world", "normal", "dropped", "fog", "shade"] {
+            assert!(!body.contains(dropped), "{dropped} dropped");
+        }
+        for entry in [
+            "vs_skinned_slim",
+            "vs_skinned_slim_light_fast",
+            "fs_lit_slim",
+            "fs_lit_blend_slim",
+            "fs_lit_blend_z_slim",
+            "fs_lit_shade_slim",
+            "fs_lit_shade_z_slim",
+            "fs_lit_add_slim",
+            "fs_lit_add_z_slim",
+        ] {
+            assert!(src.contains(&format!("fn {entry}")), "{entry} exists");
+        }
     }
 
     /// Ledger 98: present_no_vsync forces AutoNoVsync; off is the old ternary.

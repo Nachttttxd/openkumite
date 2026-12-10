@@ -144,6 +144,46 @@ fn vs_skinned_light_fast(@location(0) pos: vec3<f32>, @location(1) uv: vec2<f32>
     return o;
 }
 
+
+// Ledger 118 opt-in (skinned_slim_varyings): Tag-mode skinned draws through a slim
+// varying set. CPU gates selection on Tag mode (key_color.w would be 2), non-early
+// only; the slim fragment is the Tag lit() result only and is never used otherwise.
+struct VsOutSlim {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) @interpolate(perspective, centroid) uv: vec2<f32>,
+    @location(1) color: vec4<f32>,
+    @location(2) env: vec4<f32>,
+};
+fn skinned_slim(pos: vec3<f32>, uv: vec2<f32>, joints: vec4<u32>, weights: vec4<f32>, normal: vec3<f32>, look: vec4<f32>, light: bool) -> VsOutSlim {
+    let skin = weights.x * bones[joints.x] + weights.y * bones[joints.y]
+             + weights.z * bones[joints.z] + weights.w * bones[joints.w];
+    let p = (skin * vec4(pos, 1.0)).xyz;
+    let n = (skin * vec4(normal, 0.0)).xyz;
+    var o: VsOutSlim;
+    o.clip = g.view_proj * vec4(p, 1.0);
+    o.uv = uv;
+    o.color = vec4(1.0);
+    if (light) { o.color = vec4(ttt_light_nw(n, p, look), 1.0); }
+    if (look.y > 1.5 && look.y < 2.5) { o.env = vec4(ttt_env(n), look.zw); }
+    if (look.x > 0.0) {
+        let b = g.view_proj * vec4(p + g.forward.xyz * look.x, 1.0);
+        o.clip.z = b.z / b.w * o.clip.w;
+    }
+    return o;
+}
+@vertex
+fn vs_skinned_slim(@location(0) pos: vec3<f32>, @location(1) uv: vec2<f32>,
+              @location(2) joints: vec4<u32>, @location(3) weights: vec4<f32>, @location(4) normal: vec3<f32>,
+              @location(5) look: vec4<f32>) -> VsOutSlim {
+    return skinned_slim(pos, uv, joints, weights, normal, look, true);
+}
+@vertex
+fn vs_skinned_slim_light_fast(@location(0) pos: vec3<f32>, @location(1) uv: vec2<f32>,
+              @location(2) joints: vec4<u32>, @location(3) weights: vec4<f32>, @location(4) normal: vec3<f32>,
+              @location(5) look: vec4<f32>) -> VsOutSlim {
+    return skinned_slim(pos, uv, joints, weights, normal, look, false);
+}
+
 // The way to the eye from the fighter's root (VU0 word 11: the eye less player +0x590, normalised).
 fn ttt_to_eye() -> vec3<f32> {
     return normalize(g.eye.xyz - bones[0][3].xyz);
@@ -153,10 +193,11 @@ fn ttt_to_eye() -> vec3<f32> {
 // summed normal (program 0x000, not normalised), 1 and 2 none (the GS's decal), 3 those on the normalised normal and
 // light 0's highlight added to light 0 (0x04A), 4 the highlight alone (0x0EA): (R . L0)^(2^n) x strength, R the
 // way to the eye reflected about the normal; the hit light as in Tekken 3's. Saturating at 255.
-fn ttt_light(o: VsOut, look: vec4<f32>) -> vec3<f32> {
+fn ttt_light(o: VsOut, look: vec4<f32>) -> vec3<f32> { return ttt_light_nw(o.normal, o.world, look); }
+fn ttt_light_nw(normal_in: vec3<f32>, world: vec3<f32>, look: vec4<f32>) -> vec3<f32> {
     let mode = look.y;
     if (mode > 0.5 && mode < 2.5) { return vec3(1.0); }
-    var n = o.normal;
+    var n = normal_in;
     var s = 0.0;
     if (mode > 2.5) {
         n = normalize(n);
@@ -167,7 +208,7 @@ fn ttt_light(o: VsOut, look: vec4<f32>) -> vec3<f32> {
     }
     let cap = vec3(255.0 / 128.0);
     if (mode > 3.5) { return min(g.key_color.rgb * s, cap); }
-    let hit = g.hit_colour.rgb * max(0.0, dot(n, normalize(g.hit_pos.xyz - o.world + vec3(0.0, 0.0001, 0.0))));
+    let hit = g.hit_colour.rgb * max(0.0, dot(n, normalize(g.hit_pos.xyz - world + vec3(0.0, 0.0001, 0.0))));
     // (light 2 the model's own when its last bone's y.w is set: an ending's actor, 0x353448)
     var l2 = mat2x4<f32>(g.lights[2], g.lights[3]);
     if (bones[160][1].w > 0.5) { l2 = mat2x4<f32>(bones[160][0], bones[160][1]); }
@@ -699,6 +740,38 @@ fn fs_lit_blend_z_ttt_fast(i: VsOut) -> @location(0) vec4<f32> { return blended_
 fn fs_lit_add_ttt_fast(i: VsOut) -> @location(0) vec4<f32> { return added_ttt_fast(i, false); }
 @fragment
 fn fs_lit_add_z_ttt_fast(i: VsOut) -> @location(0) vec4<f32> { return added_ttt_fast(i, true); }
+
+
+// Ledger 118 slim fragments: Tag lit() result only (CPU-gated), alpha_test/cut/env
+// texel identical to the VsOut entries above.
+fn fighter_texel_slim(i: VsOutSlim) -> vec4<f32> {
+    return texel(i.uv + select(vec2(0.0), fract(i.env.xy) * i.env.zw, i.env.z > 0.0));
+}
+@fragment
+fn fs_lit_slim(i: VsOutSlim) -> @location(0) vec4<f32> {
+    let t = fighter_texel_slim(i);
+    return vec4(min(t.rgb * i.color.rgb, vec3(1.0)), cut(t.a));
+}
+fn blended_slim(i: VsOutSlim, z: bool) -> vec4<f32> {
+    let t = alpha_test(fighter_texel_slim(i), z);
+    return vec4(min(t.rgb * i.color.rgb, vec3(1.0)), t.a);
+}
+fn added_slim(i: VsOutSlim, z: bool) -> vec4<f32> {
+    let t = alpha_test(fighter_texel_slim(i), z);
+    return vec4(min(t.rgb * i.color.rgb, vec3(1.0)) * t.a, 0.0);
+}
+@fragment
+fn fs_lit_blend_slim(i: VsOutSlim) -> @location(0) vec4<f32> { return blended_slim(i, false); }
+@fragment
+fn fs_lit_blend_z_slim(i: VsOutSlim) -> @location(0) vec4<f32> { return blended_slim(i, true); }
+@fragment
+fn fs_lit_shade_slim(i: VsOutSlim) -> @location(0) vec4<f32> { return vec4(0.0, 0.0, 0.0, alpha_test(fighter_texel_slim(i), false).a); }
+@fragment
+fn fs_lit_shade_z_slim(i: VsOutSlim) -> @location(0) vec4<f32> { return vec4(0.0, 0.0, 0.0, alpha_test(fighter_texel_slim(i), true).a); }
+@fragment
+fn fs_lit_add_slim(i: VsOutSlim) -> @location(0) vec4<f32> { return added_slim(i, false); }
+@fragment
+fn fs_lit_add_z_slim(i: VsOutSlim) -> @location(0) vec4<f32> { return added_slim(i, true); }
 
 // A character's texel; an environment map's repeating over its part of the texture.
 // (one sample, outside any branch: browsers reject textureSample in non-uniform control flow)

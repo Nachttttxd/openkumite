@@ -251,6 +251,10 @@ pub struct PassToggles {
     /// colour in Tekken Tag mode (colour stays 1; env/depth bias kept).
     /// Not visually identical — vertex-light cost probe; default off.
     pub ttt_light_fast: bool,
+    /// Opt-in (ledger 118): slim VsOutSlim (clip/uv/color/env) skinned
+    /// pipelines, Tag mode + non-early characters only (CPU-gated on
+    /// cam.light.more, the same flag that sets key_color.w=2). Default off.
+    pub skinned_slim_varyings: bool,
     /// Floor-only spatial mega-batches (ledger 91 opt-in, ledger 92
     /// DEFAULT ON): device A/B s0 Tag 18.7->19.2 fps, calls -34%,
     /// floor draws 837->12, visuals confirmed normal. Built at stage
@@ -430,6 +434,7 @@ impl Default for PassToggles {
             skinned_pipeline_same_layout: false,
             ttt_frag_fast: false,
             ttt_light_fast: false,
+            skinned_slim_varyings: false,
             shadow_picture_probe: false,
             strip_draw_probe: false,
             present_no_vsync: false,
@@ -488,6 +493,7 @@ impl PassToggles {
                 "skinned_pipeline_same_layout" => t.skinned_pipeline_same_layout = true,
                 "ttt_frag_fast" => t.ttt_frag_fast = true,
                 "ttt_light_fast" => t.ttt_light_fast = true,
+                "skinned_slim_varyings" => t.skinned_slim_varyings = true,
                 "shadow_picture_probe" => t.shadow_picture_probe = true,
                 "strip_draw_probe" => t.strip_draw_probe = true,
                 "present_no_vsync" => t.present_no_vsync = true,
@@ -558,6 +564,7 @@ impl PassToggles {
             ("skinned_pipeline_same_layout", self.skinned_pipeline_same_layout),
             ("ttt_frag_fast", self.ttt_frag_fast),
             ("ttt_light_fast", self.ttt_light_fast),
+            ("skinned_slim_varyings", self.skinned_slim_varyings),
             ("no_floor_shadow_mega_batches", !self.floor_shadow_mega_batches),
             ("shadow_picture_probe", self.shadow_picture_probe),
             ("strip_draw_probe", self.strip_draw_probe),
@@ -1255,6 +1262,16 @@ mod fast_static_cell_ops_toggle_tests {
         let parsed = super::PassToggles::parse("ttt_light_fast,ttt_frag_fast").unwrap();
         assert!(parsed.ttt_light_fast && parsed.ttt_frag_fast);
         assert!(parsed.active_names().contains(&"ttt_light_fast"));
+    }
+
+    #[test]
+    fn skinned_slim_varyings_toggle_default_parse_active() {
+        let default = super::PassToggles::default();
+        assert!(!default.skinned_slim_varyings);
+        assert!(!default.active_names().contains(&"skinned_slim_varyings"));
+        let parsed = super::PassToggles::parse("skinned_slim_varyings,ttt_light_fast").unwrap();
+        assert!(parsed.skinned_slim_varyings && parsed.ttt_light_fast);
+        assert!(parsed.active_names().contains(&"skinned_slim_varyings"));
     }
 
     #[test]
