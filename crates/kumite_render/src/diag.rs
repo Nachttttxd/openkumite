@@ -403,6 +403,12 @@ pub struct PassToggles {
     /// triangle order unchanged. Buffers build at stage load only
     /// when this is on. Default off.
     pub strip_mega_batches: bool,
+    /// Opt-in (ledger 119, Croli Opus): cache identical full-buffer
+    /// vertex/index bindings inside the strips loop; a rebind of the
+    /// exact same Buffer object with the same full range/format is
+    /// skipped. Draw order/pipeline/groups unchanged. Skips surface
+    /// in the `strip_draw_probe` line. Default off.
+    pub strip_bind_dedup: bool,
 }
 
 impl Default for PassToggles {
@@ -455,6 +461,7 @@ impl Default for PassToggles {
             pipeline_probe: false,
             shader_module_probe: false,
             strip_mega_batches: false,
+            strip_bind_dedup: false,
         }
     }
 }
@@ -514,6 +521,7 @@ impl PassToggles {
                 "pipeline_probe" => t.pipeline_probe = true,
                 "shader_module_probe" => t.shader_module_probe = true,
                 "strip_mega_batches" => t.strip_mega_batches = true,
+                "strip_bind_dedup" => t.strip_bind_dedup = true,
                 other => return Err(format!("unknown pass {other:?}")),
             }
         }
@@ -586,6 +594,7 @@ impl PassToggles {
             ("pipeline_probe", self.pipeline_probe),
             ("shader_module_probe", self.shader_module_probe),
             ("strip_mega_batches", self.strip_mega_batches),
+            ("strip_bind_dedup", self.strip_bind_dedup),
         ];
         all.iter().filter(|(_, on)| *on).map(|(name, _)| *name).collect()
     }
@@ -1329,6 +1338,19 @@ mod fast_static_cell_ops_toggle_tests {
         let composed = PassToggles::parse("strip_draw_probe, strip_mega_batches").expect("known toggles");
         assert!(composed.strip_draw_probe && composed.strip_mega_batches);
         assert!(PassToggles::parse("strip_mega_batchess").is_err());
+    }
+
+    #[test]
+    fn strip_bind_dedup_is_opt_in_and_composes() {
+        let default = PassToggles::default();
+        assert!(!default.strip_bind_dedup);
+        assert!(default.active_names().is_empty());
+        let enabled = PassToggles::parse("strip_bind_dedup").expect("known toggle");
+        assert!(enabled.strip_bind_dedup);
+        assert_eq!(enabled.active_names(), vec!["strip_bind_dedup"]);
+        let composed = PassToggles::parse("strip_draw_probe, strip_mega_batches, strip_bind_dedup").expect("known toggles");
+        assert!(composed.strip_draw_probe && composed.strip_mega_batches && composed.strip_bind_dedup);
+        assert!(PassToggles::parse("strip_bind_dedupp").is_err());
     }
 
     #[test]

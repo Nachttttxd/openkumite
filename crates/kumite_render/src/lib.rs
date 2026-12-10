@@ -2510,10 +2510,57 @@ struct StripDrawProbeSample {
     mega_draws: u64,
     mega_members_skipped: u64,
     mega_fallbacks: u64,
+    bind_vertex_sets: u64,
+    bind_vertex_skips: u64,
+    bind_index_sets: u64,
+    bind_index_skips: u64,
     submitted_indices: u64,
     max_draw_indices: u64,
     triangles: u64,
     cpu_us: u64,
+}
+
+/// Ledger 119 opt-in (Croli Opus): full-buffer binding cache local to one
+/// strips-loop invocation (one render pass). A rebind of the exact same
+/// `wgpu::Buffer` object (field address + size, plus index format) with the
+/// same full range is redundant in WebGPU — vertex/index bindings persist
+/// across pipeline/bind-group changes — so it is skipped. First bind always
+/// emitted (cache starts empty, prior stage draws bound other buffers).
+/// Pipelines/groups stay with DrawState. Counters surface via strip probe.
+#[derive(Clone, Copy, Default)]
+struct StripBindCache {
+    enabled: bool,
+    vertex: Option<(usize, u64)>,
+    index: Option<(usize, u64, wgpu::IndexFormat)>,
+    vertex_sets: u64,
+    vertex_skips: u64,
+    index_sets: u64,
+    index_skips: u64,
+}
+impl StripBindCache {
+    fn new(enabled: bool) -> Self {
+        Self { enabled, ..Default::default() }
+    }
+    fn vertex_full(&mut self, pass: &mut wgpu::RenderPass<'static>, buffer: &wgpu::Buffer) {
+        let key = (std::ptr::from_ref(buffer) as usize, buffer.size());
+        if self.enabled && self.vertex == Some(key) {
+            self.vertex_skips = self.vertex_skips.saturating_add(1);
+            return;
+        }
+        pass.set_vertex_buffer(0, buffer.slice(..));
+        self.vertex = Some(key);
+        self.vertex_sets = self.vertex_sets.saturating_add(1);
+    }
+    fn index_full(&mut self, pass: &mut wgpu::RenderPass<'static>, buffer: &wgpu::Buffer, format: wgpu::IndexFormat) {
+        let key = (std::ptr::from_ref(buffer) as usize, buffer.size(), format);
+        if self.enabled && self.index == Some(key) {
+            self.index_skips = self.index_skips.saturating_add(1);
+            return;
+        }
+        pass.set_index_buffer(buffer.slice(..), format);
+        self.index = Some(key);
+        self.index_sets = self.index_sets.saturating_add(1);
+    }
 }
 #[derive(Default, Debug)]
 struct StripCullSplit {
@@ -2554,6 +2601,10 @@ impl StripCullSplit {
         add!(mega_draws);
         add!(mega_members_skipped);
         add!(mega_fallbacks);
+        add!(bind_vertex_sets);
+        add!(bind_vertex_skips);
+        add!(bind_index_sets);
+        add!(bind_index_skips);
         add!(submitted_indices);
         add!(triangles);
         add!(cpu_us);
@@ -2584,7 +2635,7 @@ impl StripCullSplit {
             let n = self.probe_frames as f64;
             let p = self.probe;
             format!(
-                "strip-draw-probe: 1s summary frames={} static_candidates={:.1}/frame sky_candidates={:.1}/frame batch_draws={:.1}/frame static_draws={:.1}/frame sky_draws={:.1}/frame visibility_skips={:.1}/frame cell_cull_skips={:.1}/frame batch_fallbacks={:.1}/frame cull_cache_reuses={:.1}/frame mega_draws={:.1}/frame mega_members_skipped={:.1}/frame mega_fallbacks={:.1}/frame indices={:.1}/frame max_draw_indices={} triangles={:.1}/frame cpu_us={:.1}/frame",
+                "strip-draw-probe: 1s summary frames={} static_candidates={:.1}/frame sky_candidates={:.1}/frame batch_draws={:.1}/frame static_draws={:.1}/frame sky_draws={:.1}/frame visibility_skips={:.1}/frame cell_cull_skips={:.1}/frame batch_fallbacks={:.1}/frame cull_cache_reuses={:.1}/frame mega_draws={:.1}/frame mega_members_skipped={:.1}/frame mega_fallbacks={:.1}/frame bind_vertex_sets={:.1}/frame bind_vertex_skips={:.1}/frame bind_index_sets={:.1}/frame bind_index_skips={:.1}/frame indices={:.1}/frame max_draw_indices={} triangles={:.1}/frame cpu_us={:.1}/frame",
                 self.probe_frames,
                 p.static_candidates as f64 / n,
                 p.sky_candidates as f64 / n,
@@ -2598,6 +2649,10 @@ impl StripCullSplit {
                 p.mega_draws as f64 / n,
                 p.mega_members_skipped as f64 / n,
                 p.mega_fallbacks as f64 / n,
+                p.bind_vertex_sets as f64 / n,
+                p.bind_vertex_skips as f64 / n,
+                p.bind_index_sets as f64 / n,
+                p.bind_index_skips as f64 / n,
                 p.submitted_indices as f64 / n,
                 p.max_draw_indices,
                 p.triangles as f64 / n,
@@ -5589,6 +5644,7 @@ impl Renderer {
                     // Group 1 also uses the state cache; a pipeline change invalidates its cached
                     // groups because the new layout may require a fresh binding.)
                     let mut state = crate::draw_state::DrawState::default();
+                    let mut strip_bind_cache = StripBindCache::new(tog.strip_bind_dedup);
                     let strip_batches = self.strip_batches.borrow();
                     let mega_batches = self.mega_strip_batches.borrow();
                     let use_mega_batches = tog.strip_mega_batches && !tog.no_strip_batches && !mega_batches.is_empty();
@@ -5670,8 +5726,8 @@ impl Renderer {
                                         if !ranges.is_empty() {
                                             state.pipeline(pass, pipeline);
                                             state.group(pass, 1, m.texture.group(smooth));
-                                            pass.set_vertex_buffer(0, mega.vbuf.slice(..));
-                                            pass.set_index_buffer(mega.ibuf.slice(..), wgpu::IndexFormat::Uint32);
+                                            strip_bind_cache.vertex_full(pass, &mega.vbuf);
+                                            strip_bind_cache.index_full(pass, &mega.ibuf, wgpu::IndexFormat::Uint32);
                                             for &(start, count) in &ranges {
                                                 pass.draw_indexed(start..start + count, 0, 0..1);
                                                 stats.draw_calls += 1;
@@ -5753,8 +5809,8 @@ impl Renderer {
                                         }
                                         state.pipeline(pass, pipeline);
                                         state.group(pass, 1, m.texture.group(smooth));
-                                        pass.set_vertex_buffer(0, batch.vbuf.slice(..));
-                                        pass.set_index_buffer(batch.ibuf.slice(..), wgpu::IndexFormat::Uint32);
+                                        strip_bind_cache.vertex_full(pass, &batch.vbuf);
+                                        strip_bind_cache.index_full(pass, &batch.ibuf, wgpu::IndexFormat::Uint32);
                                         pass.draw_indexed(0..batch.index_count, 0, 0..1);
                                         stats.draw_calls += 1;
                                         calls.strips += 1;
@@ -5856,8 +5912,8 @@ impl Renderer {
                             // every post-pipeline-change bind are still emitted)
                             state.group(pass, 2, self.spin_group(m));
                         }
-                        pass.set_vertex_buffer(0, m.vbuf.slice(..));
-                        pass.set_index_buffer(m.ibuf.slice(..), wgpu::IndexFormat::Uint32);
+                        strip_bind_cache.vertex_full(pass, &m.vbuf);
+                        strip_bind_cache.index_full(pass, &m.ibuf, wgpu::IndexFormat::Uint32);
                         let draw_count = if is_sky { m.kept.get() } else { m.count };
                         if strip_draw_probe_on {
                             if is_sky {
@@ -5875,6 +5931,12 @@ impl Renderer {
                         calls.strips += 1;
                         stats.triangles += draw_count / 3;
                         strip_index += 1;
+                    }
+                    if strip_draw_probe_on && strip_bind_cache.enabled {
+                        strip_draw_sample.bind_vertex_sets = strip_draw_sample.bind_vertex_sets.saturating_add(strip_bind_cache.vertex_sets);
+                        strip_draw_sample.bind_vertex_skips = strip_draw_sample.bind_vertex_skips.saturating_add(strip_bind_cache.vertex_skips);
+                        strip_draw_sample.bind_index_sets = strip_draw_sample.bind_index_sets.saturating_add(strip_bind_cache.index_sets);
+                        strip_draw_sample.bind_index_skips = strip_draw_sample.bind_index_skips.saturating_add(strip_bind_cache.index_skips);
                     }
                     strip_cull_probe
                 };
