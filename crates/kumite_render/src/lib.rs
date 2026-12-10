@@ -707,6 +707,7 @@ struct Pipes {
     skinned_blend_pipelines_slim_light_fast: [wgpu::RenderPipeline; 6],
     /// The fighters' shadows.
     shadow_pipeline: wgpu::RenderPipeline,
+    shadow_pipeline_slim: wgpu::RenderPipeline,
     floor_shadow_pipeline: wgpu::RenderPipeline,
     /// Force's blob shadows: the floor darkened (the original hardware's subtraction).
     blob_pipeline: wgpu::RenderPipeline,
@@ -2284,6 +2285,7 @@ pub struct Renderer {
     shadow_map: wgpu::Texture,
     shadow_map_group: wgpu::BindGroup,
     shadow_map_pipelines: Vec<wgpu::RenderPipeline>,
+    shadow_map_pipelines_slim: Vec<wgpu::RenderPipeline>,
     /// Key of the contents currently submitted to `shadow_map`; `None` means the texture must be cleared/redrawn.
     shadow_picture_key: Option<ShadowPictureKey>,
     /// Opt-in CPU-only accounting; it owns no texture, buffer, or pipeline.
@@ -3103,6 +3105,31 @@ impl Renderer {
                 )
             })
             .to_vec();
+        let shadow_map_pipelines_slim = [wgpu::ColorWrites::RED, wgpu::ColorWrites::GREEN, wgpu::ColorWrites::BLUE, wgpu::ColorWrites::ALPHA]
+            .map(|write_mask| {
+                create_render_pipeline_counted(
+                    &device,
+                    &wgpu::RenderPipelineDescriptor {
+                        label: Some("shadow picture slim"),
+                        layout: Some(&skinned_layout),
+                        vertex: wgpu::VertexState { module: &shader, entry_point: Some("vs_shadow_map_slim"), compilation_options: Default::default(), buffers: &[Some(skin_vb[0].clone())] },
+                        primitive: wgpu::PrimitiveState { topology: tri, cull_mode: None, ..Default::default() },
+                        depth_stencil: None,
+                        multisample: Default::default(),
+                        fragment: Some(wgpu::FragmentState {
+                            module: &shader,
+                            entry_point: Some("fs_shadow_map_slim"),
+                            compilation_options: Default::default(),
+                            targets: &[Some(wgpu::ColorTargetState { format: wgpu::TextureFormat::Rgba8Unorm, blend: Some(wgpu::BlendState { color: highest, alpha: highest }), write_mask })],
+                        }),
+                        multiview_mask: None,
+                        cache: None,
+                    },
+                    "shadow picture slim",
+                    &pipeline_counts,
+                )
+            })
+            .to_vec();
         // the 3D pass's pipelines for a colour target format and a sample count (kept: anti-aliasing changes it)
         let (dev, reload_layout, blit_shader, pipe_counts) = (device.clone(), blit_layout.clone(), blit_shader.clone(), pipeline_counts.clone());
         let make_pipes = move |format: wgpu::TextureFormat, samples: u32| -> Pipes {
@@ -3300,6 +3327,7 @@ impl Renderer {
                 ),
             ]);
             let shadow_pipeline = make("shadows", &skinned_layout, "vs_shadow", "fs_shadow", &skin_vb, false, Less, tri, None);
+            let shadow_pipeline_slim = make("shadows slim", &skinned_layout, "vs_shadow_slim", "fs_shadow_slim", &skin_vb, false, Less, tri, None);
             // the frame times a fragment's factor (the floor's shadow, the blobs)
             let times = wgpu::BlendComponent { src_factor: wgpu::BlendFactor::Zero, dst_factor: wgpu::BlendFactor::Src, operation: wgpu::BlendOperation::Add };
             // the floor again over itself (a hair nearer), its depth written: a strip on the same face (Jin-A's gloss,
@@ -3358,6 +3386,7 @@ impl Renderer {
                 skinned_pipeline_slim_light_fast,
                 skinned_blend_pipelines_slim_light_fast,
                 shadow_pipeline,
+                shadow_pipeline_slim,
                 floor_shadow_pipeline,
                 blob_pipeline,
                 static_pipeline,
@@ -3460,6 +3489,7 @@ impl Renderer {
             shadow_map,
             shadow_map_group,
             shadow_map_pipelines,
+            shadow_map_pipelines_slim,
             shadow_picture_key: None,
             shadow_picture_probe: ShadowPictureProbe::default(),
             alternate_shadows: AlternateShadows::default(),
@@ -6190,7 +6220,9 @@ impl Renderer {
             // their switches; filter_map extracts each shadow once, preserving order
             // and zip truncation to the four channels. Clear/store unchanged.)
             let mut shadow_state = crate::draw_state::DrawState::default();
-            for ((m, shadow), pipeline) in models.iter().filter_map(|m| m.shadow.as_ref().map(|shadow| (m, shadow))).zip(&self.shadow_map_pipelines) {
+            for ((m, shadow), pipeline) in
+                models.iter().filter_map(|m| m.shadow.as_ref().map(|shadow| (m, shadow))).zip(if tog.shadow_slim_varyings { &self.shadow_map_pipelines_slim } else { &self.shadow_map_pipelines })
+            {
                 let (vbuf, ibuf, count) = shadow;
                 shadow_state.pipeline_same_layout(&mut pass, pipeline);
                 shadow_state.group(&mut pass, 1, m.texture.group(smooth));
@@ -6209,7 +6241,7 @@ impl Renderer {
             pass.set_bind_group(0, &self.globals_group, &[]);
             // the shadows first, on the floor under the fighters (Tekken Tag's after them, below)
             if !tog.no_particle_shadows && !tog.fighters && map_shadow.is_none() && active_shadow.is_some() {
-                pass.set_pipeline(&pipes.shadow_pipeline);
+                pass.set_pipeline(if tog.shadow_slim_varyings { &pipes.shadow_pipeline_slim } else { &pipes.shadow_pipeline });
                 let mut state = crate::draw_state::DrawState::default();
                 for m in models {
                     let Some((vbuf, ibuf, count)) = &m.shadow else { continue };

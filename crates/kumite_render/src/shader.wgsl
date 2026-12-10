@@ -274,6 +274,31 @@ fn shadow_picture_at(p: vec3<f32>) -> vec2<f32> {
     return vec2(dot(d, a), dot(d, cross(l, a))) * g.shadow_map.z;
 }
 
+struct VsOutShadowSlim { @builtin(position) clip: vec4<f32> }
+struct VsOutShadowMapSlim { @builtin(position) clip: vec4<f32>, @location(0) height: f32 }
+@vertex
+fn vs_shadow_slim(@location(0) pos: vec3<f32>, @location(1) uv: vec2<f32>,
+                  @location(2) joints: vec4<u32>, @location(3) weights: vec4<f32>, @location(4) normal: vec3<f32>) -> VsOutShadowSlim {
+    var o: VsOutShadowSlim;
+    o.clip = shadow_vertex(pos, uv, joints, weights).clip;
+    return o;
+}
+@vertex
+fn vs_shadow_map_slim(@location(0) pos: vec3<f32>, @location(1) uv: vec2<f32>,
+                      @location(2) joints: vec4<u32>, @location(3) weights: vec4<f32>, @location(4) normal: vec3<f32>) -> VsOutShadowMapSlim {
+    let d = shadow_vertex(pos, uv, joints, weights);
+    let q = shadow_picture_at(d.world);
+    var o: VsOutShadowMapSlim;
+    o.clip = vec4(q.x, -q.y, 0.5, 1.0);
+    o.height = d.color.x;
+    return o;
+}
+@fragment
+fn fs_shadow_slim() -> @location(0) vec4<f32> { return g.shadow_colour; }
+@fragment
+fn fs_shadow_map_slim(i: VsOutShadowMapSlim) -> @location(0) vec4<f32> {
+    return vec4((clamp(i.height, -0.9, 4.0) + 1.0) / 5.0);
+}
 @fragment
 fn fs_shadow_map(i: VsOut) -> @location(0) vec4<f32> {
     return vec4((clamp(i.color.x, -0.9, 4.0) + 1.0) / 5.0);

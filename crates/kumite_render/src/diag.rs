@@ -537,6 +537,8 @@ pub struct PassToggles {
     /// Opt-in (ledger 126, Croli Opus): particle/floor/blob slim varyings.
     /// Default off.
     pub particle_slim_varyings: bool,
+    /// Opt-in (ledger 127, Croli Opus): shadow/shadow-picture slim varyings.
+    pub shadow_slim_varyings: bool,
 }
 
 impl Default for PassToggles {
@@ -597,6 +599,7 @@ impl Default for PassToggles {
             static_vertex_probe: false,
             sky_slim_varyings: false,
             particle_slim_varyings: false,
+            shadow_slim_varyings: false,
         }
     }
 }
@@ -664,6 +667,7 @@ impl PassToggles {
                 "static_vertex_probe" => t.static_vertex_probe = true,
                 "sky_slim_varyings" => t.sky_slim_varyings = true,
                 "particle_slim_varyings" => t.particle_slim_varyings = true,
+                "shadow_slim_varyings" => t.shadow_slim_varyings = true,
                 other => return Err(format!("unknown pass {other:?}")),
             }
         }
@@ -744,6 +748,7 @@ impl PassToggles {
             ("static_vertex_probe", self.static_vertex_probe),
             ("sky_slim_varyings", self.sky_slim_varyings),
             ("particle_slim_varyings", self.particle_slim_varyings),
+            ("shadow_slim_varyings", self.shadow_slim_varyings),
         ];
         all.iter().filter(|(_, on)| *on).map(|(name, _)| *name).collect()
     }
@@ -1564,6 +1569,12 @@ mod fast_static_cell_ops_toggle_tests {
     fn particle_slim_varyings_is_opt_in() {
         assert!(!PassToggles::default().particle_slim_varyings);
         assert!(PassToggles::parse("particle_slim_varyings").expect("known").particle_slim_varyings);
+    }
+
+    #[test]
+    fn shadow_slim_varyings_is_opt_in() {
+        assert!(!PassToggles::default().shadow_slim_varyings);
+        assert!(PassToggles::parse("shadow_slim_varyings").expect("known").shadow_slim_varyings);
     }
 
     #[test]
