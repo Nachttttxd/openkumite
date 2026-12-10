@@ -4023,6 +4023,11 @@ impl Renderer {
     /// A character's GPU model: `indices` from `blend_from` on are its blended primitives': multiplying ones to
     /// `layers[0]`, additive ones to `layers[1]`, then ordinary ones (`kumite_assets::Character::layers`).
     pub fn skinned(&self, vertices: &[SkinVertex], indices: &[u32], blend_from: usize, layers: [usize; 2], texture: Arc<Texture>) -> SkinnedModel {
+        if self.toggles.skin_weight_probe {
+            let mut probe = diag::SkinWeightProbe::default();
+            probe.record(vertices);
+            log::info!("{}", probe.summary());
+        }
         let vbuf = self.buffer(bytemuck::cast_slice(vertices), wgpu::BufferUsages::VERTEX);
         let ibuf = self.buffer(bytemuck::cast_slice(indices), wgpu::BufferUsages::INDEX);
         let bones = self.device.create_buffer(&wgpu::BufferDescriptor {

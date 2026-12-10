@@ -158,6 +158,36 @@ impl FrameProfiler {
     }
 }
 
+/// Ledger 121: exact rigid-weight classification (bit pattern, so -0/NaN/Inf
+/// are non-rigid) for a future zero-weight skinning decision.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SkinWeightProbe {
+    pub vertices: u64,
+    pub rigid_exact: u64,
+    pub blended: u64,
+    pub bytes: u64,
+}
+impl SkinWeightProbe {
+    pub fn record(&mut self, vertices: &[crate::SkinVertex]) {
+        let stride = std::mem::size_of::<crate::SkinVertex>() as u64;
+        self.vertices = self.vertices.saturating_add(vertices.len() as u64);
+        self.bytes = self.bytes.saturating_add((vertices.len() as u64).saturating_mul(stride));
+        for v in vertices {
+            let rigid =
+                v.weights[0].to_bits() == 1.0f32.to_bits() && v.weights[1].to_bits() == 0.0f32.to_bits() && v.weights[2].to_bits() == 0.0f32.to_bits() && v.weights[3].to_bits() == 0.0f32.to_bits();
+            if rigid {
+                self.rigid_exact = self.rigid_exact.saturating_add(1);
+            } else {
+                self.blended = self.blended.saturating_add(1);
+            }
+        }
+    }
+    pub fn summary(self) -> String {
+        let pct = if self.vertices == 0 { 0.0 } else { self.rigid_exact as f64 * 100.0 / self.vertices as f64 };
+        format!("skin-weight-probe: vertices={} rigid_exact={} blended={} rigid_percent={:.2} bytes={}", self.vertices, self.rigid_exact, self.blended, pct, self.bytes)
+    }
+}
+
 /// Passes to skip, to bisect a slow frame on device. `true` = skip it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PassToggles {
@@ -413,6 +443,9 @@ pub struct PassToggles {
     /// (stage begin, strips end, characters begin/end) reported in the
     /// gpu-timestamp 1s line; incomplete regions omitted. Default off.
     pub main_character_timestamp_probe: bool,
+    /// Opt-in (ledger 121, Croli Opus): at skinned-model upload, log exact
+    /// rigid [1,0,0,0] weight share. Read-only. Default off.
+    pub skin_weight_probe: bool,
 }
 
 impl Default for PassToggles {
@@ -467,6 +500,7 @@ impl Default for PassToggles {
             strip_mega_batches: false,
             strip_bind_dedup: false,
             main_character_timestamp_probe: false,
+            skin_weight_probe: false,
         }
     }
 }
@@ -528,6 +562,7 @@ impl PassToggles {
                 "strip_mega_batches" => t.strip_mega_batches = true,
                 "strip_bind_dedup" => t.strip_bind_dedup = true,
                 "main_character_timestamp_probe" => t.main_character_timestamp_probe = true,
+                "skin_weight_probe" => t.skin_weight_probe = true,
                 other => return Err(format!("unknown pass {other:?}")),
             }
         }
@@ -602,6 +637,7 @@ impl PassToggles {
             ("strip_mega_batches", self.strip_mega_batches),
             ("strip_bind_dedup", self.strip_bind_dedup),
             ("main_character_timestamp_probe", self.main_character_timestamp_probe),
+            ("skin_weight_probe", self.skin_weight_probe),
         ];
         all.iter().filter(|(_, on)| *on).map(|(name, _)| *name).collect()
     }
@@ -1369,6 +1405,22 @@ mod fast_static_cell_ops_toggle_tests {
         assert_eq!(enabled.active_names(), vec!["main_character_timestamp_probe"]);
         let composed = PassToggles::parse("strip_bind_dedup, main_character_timestamp_probe").expect("known toggles");
         assert!(composed.strip_bind_dedup && composed.main_character_timestamp_probe);
+    }
+
+    #[test]
+    fn skin_weight_probe_is_opt_in_and_exact() {
+        assert!(!PassToggles::default().skin_weight_probe);
+        let enabled = PassToggles::parse("skin_weight_probe").expect("known toggle");
+        assert!(enabled.skin_weight_probe);
+        let rigid = crate::SkinVertex { pos: [0.0; 3], uv: [0.0; 2], joints: [0; 4], weights: [1.0, 0.0, 0.0, 0.0], normal: [0.0; 3], look: [0.0; 4] };
+        let mut neg = rigid;
+        neg.weights[1] = -0.0;
+        let mut nan = rigid;
+        nan.weights[2] = f32::NAN;
+        let mut probe = super::SkinWeightProbe::default();
+        probe.record(&[rigid, neg, nan]);
+        assert_eq!((probe.vertices, probe.rigid_exact, probe.blended), (3, 1, 2));
+        assert!(probe.summary().contains("rigid_percent=33.33"));
     }
 
     #[test]
