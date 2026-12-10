@@ -3216,6 +3216,12 @@ impl Renderer {
         }
         let probe_was = self.toggles.render_scale_probe;
         self.toggles = toggles;
+        // Ledger 110: mirror the cpu-poll probe into a live profiler
+        // (set_profiler does the same for the toggles-first order the
+        // app uses at startup).
+        if let Some(profiler) = self.profiler.as_mut() {
+            profiler.set_poll_probe(self.toggles.cpu_poll_probe);
+        }
         if self.toggles.render_scale_probe != probe_was {
             self.render_scale_probe = diag::RenderScaleProbe::new(self.toggles.render_scale_probe);
             self.observe_render_scale("init (toggles)");
@@ -3287,7 +3293,9 @@ impl Renderer {
     /// Per-phase timings for a device bisect run, reported every `every` frames
     /// ([`diag::FrameProfiler`]).
     pub fn set_profiler(&mut self, every: u32) {
-        self.profiler = Some(diag::FrameProfiler::new(every));
+        let mut profiler = diag::FrameProfiler::new(every);
+        profiler.set_poll_probe(self.toggles.cpu_poll_probe);
+        self.profiler = Some(profiler);
         self.shadow_picture_probe = ShadowPictureProbe::default();
     }
 

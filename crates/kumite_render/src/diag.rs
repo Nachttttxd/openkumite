@@ -24,6 +24,12 @@ pub struct FrameProfiler {
     /// Which CPU the render thread last ran on, per core (round 21: the Bowl per-session lottery
     /// looks like big.LITTLE core placement — a clean 2x — so one sample per frame says where it ran).
     cpu_hist: [u32; 16],
+    /// Opt-in (ledger 110): time/count the existing per-frame
+    /// `current_thread_cpu()` `/proc/thread-self/stat` read in
+    /// `end_frame_at`. Off unless the renderer mirrors
+    /// `PassToggles::cpu_poll_probe`; adds no polls of its own.
+    poll_probe: bool,
+    poll_counters: CpuPollCounters,
     #[cfg(not(target_arch = "wasm32"))]
     origin: std::time::Instant,
 }
@@ -39,6 +45,8 @@ impl FrameProfiler {
             frames: 0,
             every: every.max(1),
             cpu_hist: [0; 16],
+            poll_probe: false,
+            poll_counters: CpuPollCounters::default(),
             #[cfg(not(target_arch = "wasm32"))]
             origin: std::time::Instant::now(),
         }
@@ -93,7 +101,18 @@ impl FrameProfiler {
         }
         self.frames += 1;
         // (round 21: one core sample per frame — where the render thread ran)
-        if let Some(c) = current_thread_cpu() {
+        // Ledger 110 opt-in probe: time/count that same existing /proc read;
+        // no extra polls, and no clock reads at all when off (or on wasm,
+        // where the read is always a miss and now_us is stubbed to 0).
+        #[cfg(not(target_arch = "wasm32"))]
+        let poll_start = self.poll_probe.then(|| self.now_us());
+        let cpu = current_thread_cpu();
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(t0) = poll_start {
+            let dt = self.now_us().saturating_sub(t0);
+            self.poll_counters.record(cpu.is_some(), dt);
+        }
+        if let Some(c) = cpu {
             if let Some(slot) = self.cpu_hist.get_mut(c as usize) {
                 *slot += 1;
             }
@@ -111,12 +130,31 @@ impl FrameProfiler {
         let fps = if avg > 0.0 { 1000.0 / avg } else { 0.0 };
         let _ = writeln!(out, "frame: avg {avg:.2} ms max {:.2} ms ({fps:.1} fps)", ms(self.frame_max_us));
         let _ = writeln!(out, "render thread cores: {:?}", self.cpu_hist.iter().enumerate().filter(|(_, n)| **n > 0).collect::<Vec<_>>());
+        if self.poll_probe {
+            let _ = writeln!(out, "{}", self.poll_counters.summary(self.frames));
+        }
+        self.poll_counters.reset();
         self.cpu_hist = [0; 16];
         self.spans.clear();
         self.frame_total_us = 0;
         self.frame_max_us = 0;
         self.frames = 0;
         Some(out)
+    }
+
+    /// Opt-in (ledger 110) device-poll probe. Default off; enabling it
+    /// only adds two clock reads around the existing
+    /// `current_thread_cpu` call — no additional device polls.
+    /// Changing the setting discards any partial window.
+    pub fn set_poll_probe(&mut self, on: bool) {
+        if self.poll_probe != on {
+            self.poll_probe = on;
+            self.poll_counters.reset();
+        }
+    }
+
+    pub fn poll_probe(&self) -> bool {
+        self.poll_probe
     }
 }
 
@@ -309,6 +347,13 @@ pub struct PassToggles {
     /// this adds distribution. Reuses its profiler clocks; no extra clock
     /// reads. Needs profiler/logging on. Instrumentation only.
     pub present_probe: bool,
+    /// Opt-in (ledger 110, DeepSeek): time/count the per-frame
+    /// `/proc/thread-self/stat` read `FrameProfiler::end_frame_at`
+    /// already performs for the core histogram. Default off; issues
+    /// no polls itself. Needs profiler/logging on (the read only
+    /// happens inside the profiler); no clock reads when off.
+    /// Instrumentation only.
+    pub cpu_poll_probe: bool,
 }
 
 impl Default for PassToggles {
@@ -354,6 +399,7 @@ impl Default for PassToggles {
             submit_probe: false,
             finish_probe: false,
             present_probe: false,
+            cpu_poll_probe: false,
         }
     }
 }
@@ -406,6 +452,7 @@ impl PassToggles {
                 "submit_probe" => t.submit_probe = true,
                 "finish_probe" => t.finish_probe = true,
                 "present_probe" => t.present_probe = true,
+                "cpu_poll_probe" => t.cpu_poll_probe = true,
                 other => return Err(format!("unknown pass {other:?}")),
             }
         }
@@ -471,6 +518,7 @@ impl PassToggles {
             ("submit_probe", self.submit_probe),
             ("finish_probe", self.finish_probe),
             ("present_probe", self.present_probe),
+            ("cpu_poll_probe", self.cpu_poll_probe),
         ];
         all.iter().filter(|(_, on)| *on).map(|(name, _)| *name).collect()
     }
@@ -773,6 +821,54 @@ impl PresentAcquireCounters {
             side(self.acquire_calls, self.acquire_total_us, self.acquire_max_us, self.acquire_min_us, self.acquire_max_jump_us, self.acquire_stalls, self.acquire_stall_total_us),
             side(self.present_calls, self.present_total_us, self.present_max_us, self.present_min_us, self.present_max_jump_us, self.present_stalls, self.present_stall_total_us)
         ))
+    }
+}
+
+/// Opt-in (ledger 110) counters for the one device poll
+/// `FrameProfiler::end_frame_at` already makes: the per-frame
+/// `current_thread_cpu()` read of `/proc/thread-self/stat` (Linux/
+/// Android; a miss elsewhere). The probe times that same call and
+/// records hit/miss and cost; it issues no poll of its own.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct CpuPollCounters {
+    pub polls: u64,
+    pub hits: u64,
+    pub misses: u64,
+    pub total_us: u64,
+    pub max_us: u64,
+}
+
+impl CpuPollCounters {
+    /// `hit` = the existing poll yielded a cpu; `us` = its measured
+    /// wall time.
+    pub fn record(&mut self, hit: bool, us: u64) {
+        self.polls = self.polls.saturating_add(1);
+        if hit {
+            self.hits = self.hits.saturating_add(1);
+        } else {
+            self.misses = self.misses.saturating_add(1);
+        }
+        self.total_us = self.total_us.saturating_add(us);
+        self.max_us = self.max_us.max(us);
+    }
+
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    /// Per-window report line for the profiler report.
+    pub fn summary(&self, frames: u32) -> String {
+        let n = f64::from(frames.max(1));
+        let per = |x: u64| x as f64 / n;
+        let avg_us = if self.polls == 0 { 0.0 } else { self.total_us as f64 / self.polls as f64 };
+        format!(
+            "cpu-poll-probe per frame: {:.1} polls ({:.1} hits + {:.1} misses), avg {avg_us:.1} us max {} us per poll, {:.1} us/frame",
+            per(self.polls),
+            per(self.hits),
+            per(self.misses),
+            self.max_us,
+            per(self.total_us)
+        )
     }
 }
 
@@ -1526,6 +1622,57 @@ mod tests {
         let mut z = PresentAcquireCounters { acquire_calls: u64::MAX, acquire_total_us: u64::MAX, ..Default::default() };
         z.record_acquire(5);
         assert_eq!((z.acquire_calls, z.acquire_total_us), (u64::MAX, u64::MAX));
+    }
+
+    #[test]
+    fn cpu_poll_probe_is_opt_in_and_aggregates() {
+        let default = PassToggles::default();
+        assert!(!default.cpu_poll_probe);
+        assert!(!default.active_names().contains(&"cpu_poll_probe"));
+        let parsed = PassToggles::parse("cpu_poll_probe,present_probe").expect("known toggles");
+        assert!(parsed.cpu_poll_probe && parsed.present_probe);
+        assert!(PassToggles::parse("cpu_poll_probe_typo").is_err());
+        let mut c = CpuPollCounters::default();
+        assert!(c.summary(0).contains("0.0 polls (0.0 hits + 0.0 misses)"));
+        c.record(true, 10);
+        c.record(false, 30);
+        assert_eq!((c.polls, c.hits, c.misses, c.total_us, c.max_us), (2, 1, 1, 40, 30));
+        let s = c.summary(2);
+        assert!(s.contains("1.0 polls (0.5 hits + 0.5 misses)"), "{s}");
+        assert!(s.contains("avg 20.0 us max 30 us per poll, 20.0 us/frame"), "{s}");
+        c.reset();
+        assert_eq!(c, CpuPollCounters::default());
+        let mut z = CpuPollCounters { polls: u64::MAX, hits: u64::MAX, total_us: u64::MAX, ..Default::default() };
+        z.record(true, 5);
+        assert_eq!((z.polls, z.hits, z.total_us), (u64::MAX, u64::MAX, u64::MAX));
+    }
+
+    #[test]
+    fn profiler_cpu_poll_probe_reports_once_per_window_then_resets() {
+        let mut p = FrameProfiler::new(1);
+        assert!(!p.poll_probe());
+        p.mark_at("a", 0);
+        let report = p.end_frame_at(1000).expect("window");
+        assert!(!report.contains("cpu-poll-probe"), "{report}");
+        assert_eq!(p.poll_counters, CpuPollCounters::default());
+
+        p.set_poll_probe(true);
+        assert!(p.poll_probe());
+        p.mark_at("a", 0);
+        let report = p.end_frame_at(1000).expect("window");
+        // On wasm the timing is stubbed out, so no poll is recorded;
+        // the line still proves the probe window ran.
+        #[cfg(not(target_arch = "wasm32"))]
+        assert!(report.contains("cpu-poll-probe per frame: 1.0 polls"), "{report}");
+        #[cfg(target_arch = "wasm32")]
+        assert!(report.contains("cpu-poll-probe per frame: 0.0 polls"), "{report}");
+        assert_eq!(p.poll_counters, CpuPollCounters::default());
+
+        p.set_poll_probe(false);
+        p.mark_at("a", 0);
+        let report = p.end_frame_at(1000).expect("window");
+        assert!(!report.contains("cpu-poll-probe"), "{report}");
+        assert_eq!(p.poll_counters, CpuPollCounters::default());
     }
 
     #[test]
