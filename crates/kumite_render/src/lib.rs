@@ -99,6 +99,59 @@ pub struct Particles<'a> {
     pub sheets: &'a [(Arc<Texture>, Vec<StaticVertex>, Vec<StaticVertex>)],
 }
 
+/// Ledger 113 pipeline-create counters, shared (`Arc`) between the
+/// constructor, the `make_pipes` closure (MSAA/glow rebuilds) and the
+/// renderer, because pipeline creation happens before toggles/profiler
+/// exist. Timing is recorded at creation (~100 clock reads at startup,
+/// none per frame, none on wasm) and only reported through
+/// `take_write_counters` when `pipeline_probe` is on.
+#[derive(Default)]
+struct PipelineProbeCounts {
+    attempts: AtomicU64,
+    total_us: AtomicU64,
+    max_us: AtomicU64,
+    max_label: std::sync::Mutex<&'static str>,
+}
+impl PipelineProbeCounts {
+    #[cfg(not(target_arch = "wasm32"))]
+    fn record(&self, us: u64, label: &'static str) {
+        self.attempts.fetch_add(1, Relaxed);
+        self.total_us.fetch_add(us, Relaxed);
+        if us > self.max_us.fetch_max(us, Relaxed) {
+            if let Ok(mut held) = self.max_label.lock() {
+                *held = label;
+            }
+        }
+    }
+    /// Snapshot and reset; `report` false discards (toggle off).
+    fn take(&self, report: bool) -> diag::PipelineCounters {
+        let taken = diag::PipelineCounters {
+            attempts: self.attempts.swap(0, Relaxed),
+            total_us: self.total_us.swap(0, Relaxed),
+            max_us: self.max_us.swap(0, Relaxed),
+            max_label: self.max_label.lock().map(|mut held| std::mem::take(&mut *held)).unwrap_or_default(),
+        };
+        if report {
+            taken
+        } else {
+            diag::PipelineCounters::default()
+        }
+    }
+}
+
+/// Every renderer `create_render_pipeline` goes here (ledger 113).
+/// wgpu creation is infallible, so attempts are returns.
+fn create_render_pipeline_counted(device: &wgpu::Device, desc: &wgpu::RenderPipelineDescriptor<'_>, label: &'static str, counts: &PipelineProbeCounts) -> wgpu::RenderPipeline {
+    #[cfg(not(target_arch = "wasm32"))]
+    let t0 = std::time::Instant::now();
+    let pipeline = device.create_render_pipeline(desc);
+    #[cfg(not(target_arch = "wasm32"))]
+    counts.record(t0.elapsed().as_micros() as u64, label);
+    #[cfg(target_arch = "wasm32")]
+    let _ = (label, counts);
+    pipeline
+}
+
 /// Counters of the animation's queue traffic, read once a second by the app's log
 /// (only counted while profiling). Round 29, Claude reply #12.
 struct WriteCounts {
@@ -2191,6 +2244,8 @@ pub struct Renderer {
     bone_staging: Option<wgpu::Buffer>,
     /// Animation queue-traffic counters (counted only while profiling).
     counts: WriteCounts,
+    /// Ledger 113 pipeline-create counters (shared with `make_pipes`).
+    pipeline_counts: Arc<PipelineProbeCounts>,
     /// The write-cost probe (round 28): made on first use, only with the `write_probe`
     /// toggle and profiling on. Native only — wasm keeps the per-mesh writes.
     #[cfg(not(target_arch = "wasm32"))]
@@ -2790,28 +2845,13 @@ impl Renderer {
         let blit_nearest = device.create_sampler(&wgpu::SamplerDescriptor { label: Some("blit nearest"), ..Default::default() });
         let blit_linear =
             device.create_sampler(&wgpu::SamplerDescriptor { label: Some("blit linear"), mag_filter: wgpu::FilterMode::Linear, min_filter: wgpu::FilterMode::Linear, ..Default::default() });
+        let pipeline_counts = Arc::new(PipelineProbeCounts::default());
         let blit_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("blit"), source: wgpu::ShaderSource::Wgsl(BLIT_WGSL.into()) });
         let blit_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("blit"), bind_group_layouts: &[Some(&texture_layout)], immediate_size: 0 });
-        let blit_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("blit"),
-            layout: Some(&blit_layout),
-            vertex: wgpu::VertexState { module: &blit_shader, entry_point: Some("vs"), compilation_options: Default::default(), buffers: &[] },
-            primitive: Default::default(),
-            depth_stencil: None,
-            multisample: Default::default(),
-            fragment: Some(wgpu::FragmentState {
-                module: &blit_shader,
-                entry_point: Some("fs"),
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState { format: frame_format, blend: None, write_mask: wgpu::ColorWrites::ALL })],
-            }),
-            multiview_mask: None,
-            cache: None,
-        });
-        // (the glow's passes: the blit's triangle)
-        let post = |fs: &str, format: wgpu::TextureFormat, blend: Option<wgpu::BlendState>| {
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some(fs),
+        let blit_pipeline = create_render_pipeline_counted(
+            &device,
+            &wgpu::RenderPipelineDescriptor {
+                label: Some("blit"),
                 layout: Some(&blit_layout),
                 vertex: wgpu::VertexState { module: &blit_shader, entry_point: Some("vs"), compilation_options: Default::default(), buffers: &[] },
                 primitive: Default::default(),
@@ -2819,13 +2859,40 @@ impl Renderer {
                 multisample: Default::default(),
                 fragment: Some(wgpu::FragmentState {
                     module: &blit_shader,
-                    entry_point: Some(fs),
+                    entry_point: Some("fs"),
                     compilation_options: Default::default(),
-                    targets: &[Some(wgpu::ColorTargetState { format, blend, write_mask: wgpu::ColorWrites::ALL })],
+                    targets: &[Some(wgpu::ColorTargetState { format: frame_format, blend: None, write_mask: wgpu::ColorWrites::ALL })],
                 }),
                 multiview_mask: None,
                 cache: None,
-            })
+            },
+            "blit",
+            &pipeline_counts,
+        );
+        // (the glow's passes: the blit's triangle)
+        let (post_device, post_layout, post_shader, post_counts) = (device.clone(), blit_layout.clone(), blit_shader.clone(), pipeline_counts.clone());
+        let post = move |fs: &'static str, format: wgpu::TextureFormat, blend: Option<wgpu::BlendState>| {
+            create_render_pipeline_counted(
+                &post_device,
+                &wgpu::RenderPipelineDescriptor {
+                    label: Some(fs),
+                    layout: Some(&post_layout),
+                    vertex: wgpu::VertexState { module: &post_shader, entry_point: Some("vs"), compilation_options: Default::default(), buffers: &[] },
+                    primitive: Default::default(),
+                    depth_stencil: None,
+                    multisample: Default::default(),
+                    fragment: Some(wgpu::FragmentState {
+                        module: &post_shader,
+                        entry_point: Some(fs),
+                        compilation_options: Default::default(),
+                        targets: &[Some(wgpu::ColorTargetState { format, blend, write_mask: wgpu::ColorWrites::ALL })],
+                    }),
+                    multiview_mask: None,
+                    cache: None,
+                },
+                fs,
+                &post_counts,
+            )
         };
         let glow_blur = ["fs_blur_x", "fs_blur_y"].map(|fs| post(fs, GLOW, None));
         // shortcut: WebGL 2 (GLSL ES 3.0) has no noperspective, so there Tekken 3's floor shade is interpolated with
@@ -2859,32 +2926,37 @@ impl Renderer {
         let highest = wgpu::BlendComponent { src_factor: wgpu::BlendFactor::One, dst_factor: wgpu::BlendFactor::One, operation: wgpu::BlendOperation::Max };
         let shadow_map_pipelines = [wgpu::ColorWrites::RED, wgpu::ColorWrites::GREEN, wgpu::ColorWrites::BLUE, wgpu::ColorWrites::ALPHA]
             .map(|write_mask| {
-                device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                    label: Some("shadow picture"),
-                    layout: Some(&skinned_layout),
-                    vertex: wgpu::VertexState { module: &shader, entry_point: Some("vs_shadow_map"), compilation_options: Default::default(), buffers: &[Some(skin_vb[0].clone())] },
-                    primitive: wgpu::PrimitiveState { topology: tri, cull_mode: None, ..Default::default() },
-                    depth_stencil: None,
-                    multisample: Default::default(),
-                    fragment: Some(wgpu::FragmentState {
-                        module: &shader,
-                        entry_point: Some("fs_shadow_map"),
-                        compilation_options: Default::default(),
-                        targets: &[Some(wgpu::ColorTargetState { format: wgpu::TextureFormat::Rgba8Unorm, blend: Some(wgpu::BlendState { color: highest, alpha: highest }), write_mask })],
-                    }),
-                    multiview_mask: None,
-                    cache: None,
-                })
+                create_render_pipeline_counted(
+                    &device,
+                    &wgpu::RenderPipelineDescriptor {
+                        label: Some("shadow picture"),
+                        layout: Some(&skinned_layout),
+                        vertex: wgpu::VertexState { module: &shader, entry_point: Some("vs_shadow_map"), compilation_options: Default::default(), buffers: &[Some(skin_vb[0].clone())] },
+                        primitive: wgpu::PrimitiveState { topology: tri, cull_mode: None, ..Default::default() },
+                        depth_stencil: None,
+                        multisample: Default::default(),
+                        fragment: Some(wgpu::FragmentState {
+                            module: &shader,
+                            entry_point: Some("fs_shadow_map"),
+                            compilation_options: Default::default(),
+                            targets: &[Some(wgpu::ColorTargetState { format: wgpu::TextureFormat::Rgba8Unorm, blend: Some(wgpu::BlendState { color: highest, alpha: highest }), write_mask })],
+                        }),
+                        multiview_mask: None,
+                        cache: None,
+                    },
+                    "shadow picture",
+                    &pipeline_counts,
+                )
             })
             .to_vec();
         // the 3D pass's pipelines for a colour target format and a sample count (kept: anti-aliasing changes it)
-        let (dev, reload_layout, blit_shader) = (device.clone(), blit_layout.clone(), blit_shader.clone());
+        let (dev, reload_layout, blit_shader, pipe_counts) = (device.clone(), blit_layout.clone(), blit_shader.clone(), pipeline_counts.clone());
         let make_pipes = move |format: wgpu::TextureFormat, samples: u32| -> Pipes {
             let device = &dev;
             let skin_vb = [wgpu::VertexBufferLayout { array_stride: std::mem::size_of::<SkinVertex>() as u64, step_mode: wgpu::VertexStepMode::Vertex, attributes: &skin_attrs }];
             let static_vb = [wgpu::VertexBufferLayout { array_stride: std::mem::size_of::<StaticVertex>() as u64, step_mode: wgpu::VertexStepMode::Vertex, attributes: &static_attrs }];
             let line_vb = [wgpu::VertexBufferLayout { array_stride: std::mem::size_of::<LineVertex>() as u64, step_mode: wgpu::VertexStepMode::Vertex, attributes: &line_attrs }];
-            let make = |label: &str,
+            let make = |label: &'static str,
                         layout: &wgpu::PipelineLayout,
                         vs: &str,
                         fs: &str,
@@ -2896,28 +2968,33 @@ impl Renderer {
                 // anti-aliased, the cut-outs' edges as coverage (the alpha itself not written); not the backdrops'
                 // (fs_unlit: their half-transparent texels' edges would show as lines)
                 let coverage = samples > 1 && matches!(fs, "fs_lit" | "fs_static");
-                device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                    label: Some(label),
-                    layout: Some(layout),
-                    vertex: wgpu::VertexState { module: &shader, entry_point: Some(vs), compilation_options: Default::default(), buffers: &buffers.iter().cloned().map(Some).collect::<Vec<_>>() },
-                    primitive: wgpu::PrimitiveState { topology, cull_mode: None, ..Default::default() },
-                    depth_stencil: Some(wgpu::DepthStencilState {
-                        format: DEPTH,
-                        depth_write_enabled: Some(depth_write),
-                        depth_compare: Some(depth_compare),
-                        stencil: Default::default(),
-                        bias: Default::default(),
-                    }),
-                    multisample: wgpu::MultisampleState { count: samples, alpha_to_coverage_enabled: coverage, ..Default::default() },
-                    fragment: Some(wgpu::FragmentState {
-                        module: &shader,
-                        entry_point: Some(fs),
-                        compilation_options: wgpu::PipelineCompilationOptions { constants: if coverage { &[("coverage", 1.0)] } else { &[] }, ..Default::default() },
-                        targets: &[Some(wgpu::ColorTargetState { format, blend, write_mask: if coverage { wgpu::ColorWrites::COLOR } else { wgpu::ColorWrites::ALL } })],
-                    }),
-                    multiview_mask: None,
-                    cache: None,
-                })
+                create_render_pipeline_counted(
+                    device,
+                    &wgpu::RenderPipelineDescriptor {
+                        label: Some(label),
+                        layout: Some(layout),
+                        vertex: wgpu::VertexState { module: &shader, entry_point: Some(vs), compilation_options: Default::default(), buffers: &buffers.iter().cloned().map(Some).collect::<Vec<_>>() },
+                        primitive: wgpu::PrimitiveState { topology, cull_mode: None, ..Default::default() },
+                        depth_stencil: Some(wgpu::DepthStencilState {
+                            format: DEPTH,
+                            depth_write_enabled: Some(depth_write),
+                            depth_compare: Some(depth_compare),
+                            stencil: Default::default(),
+                            bias: Default::default(),
+                        }),
+                        multisample: wgpu::MultisampleState { count: samples, alpha_to_coverage_enabled: coverage, ..Default::default() },
+                        fragment: Some(wgpu::FragmentState {
+                            module: &shader,
+                            entry_point: Some(fs),
+                            compilation_options: wgpu::PipelineCompilationOptions { constants: if coverage { &[("coverage", 1.0)] } else { &[] }, ..Default::default() },
+                            targets: &[Some(wgpu::ColorTargetState { format, blend, write_mask: if coverage { wgpu::ColorWrites::COLOR } else { wgpu::ColorWrites::ALL } })],
+                        }),
+                        multiview_mask: None,
+                        cache: None,
+                    },
+                    label,
+                    &pipe_counts,
+                )
             };
             let skinned_pipeline = make("skinned", &skinned_layout, "vs_skinned", "fs_lit", &skin_vb, true, Less, tri, None);
             let keep_alpha = wgpu::BlendComponent { src_factor: wgpu::BlendFactor::Zero, dst_factor: wgpu::BlendFactor::One, operation: wgpu::BlendOperation::Add };
@@ -3018,22 +3095,33 @@ impl Renderer {
             // blobs: the frame times the fragment's factor
             let blob_pipeline = make("blob shadows", &static_layout, "vs_world", "fs_blob", &static_vb, false, Less, tri, Some(wgpu::BlendState { color: times, alpha: keep }));
             // anti-aliased: the picture so far (with the HUD drawn under the fighters) back into the samples
-            let reload = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("reload"),
-                layout: Some(&reload_layout),
-                vertex: wgpu::VertexState { module: &blit_shader, entry_point: Some("vs"), compilation_options: Default::default(), buffers: &[] },
-                primitive: Default::default(),
-                depth_stencil: Some(wgpu::DepthStencilState { format: DEPTH, depth_write_enabled: Some(false), depth_compare: Some(Always), stencil: Default::default(), bias: Default::default() }),
-                multisample: wgpu::MultisampleState { count: samples, ..Default::default() },
-                fragment: Some(wgpu::FragmentState {
-                    module: &blit_shader,
-                    entry_point: Some("fs"),
-                    compilation_options: Default::default(),
-                    targets: &[Some(wgpu::ColorTargetState { format, blend: None, write_mask: wgpu::ColorWrites::ALL })],
-                }),
-                multiview_mask: None,
-                cache: None,
-            });
+            let reload = create_render_pipeline_counted(
+                device,
+                &wgpu::RenderPipelineDescriptor {
+                    label: Some("reload"),
+                    layout: Some(&reload_layout),
+                    vertex: wgpu::VertexState { module: &blit_shader, entry_point: Some("vs"), compilation_options: Default::default(), buffers: &[] },
+                    primitive: Default::default(),
+                    depth_stencil: Some(wgpu::DepthStencilState {
+                        format: DEPTH,
+                        depth_write_enabled: Some(false),
+                        depth_compare: Some(Always),
+                        stencil: Default::default(),
+                        bias: Default::default(),
+                    }),
+                    multisample: wgpu::MultisampleState { count: samples, ..Default::default() },
+                    fragment: Some(wgpu::FragmentState {
+                        module: &blit_shader,
+                        entry_point: Some("fs"),
+                        compilation_options: Default::default(),
+                        targets: &[Some(wgpu::ColorTargetState { format, blend: None, write_mask: wgpu::ColorWrites::ALL })],
+                    }),
+                    multiview_mask: None,
+                    cache: None,
+                },
+                "reload",
+                &pipe_counts,
+            );
             Pipes {
                 skinned_pipeline,
                 skinned_blend_pipelines,
@@ -3146,6 +3234,7 @@ impl Renderer {
             bone_anim: Default::default(),
             bone_staging: None,
             counts: Default::default(),
+            pipeline_counts,
             #[cfg(not(target_arch = "wasm32"))]
             probe: None,
             #[cfg(not(target_arch = "wasm32"))]
@@ -4248,6 +4337,7 @@ impl Renderer {
                 map_max_us: c.ts_map_max_us.swap(0, Relaxed),
             },
             bind_group_create_probe: diag::BindGroupCreateCounters { creates: c.bg_creates.swap(0, Relaxed), total_us: c.bg_total_us.swap(0, Relaxed), max_us: c.bg_max_us.swap(0, Relaxed) },
+            pipeline_probe: self.pipeline_counts.take(self.toggles.pipeline_probe),
         }
     }
 

@@ -370,6 +370,17 @@ pub struct PassToggles {
     /// reported beside `WriteCounters`. Needs profiler/logging on;
     /// no clock reads when off. Instrumentation only.
     pub bind_group_create_probe: bool,
+    /// Opt-in (ledger 113, DeepSeek): report `create_render_pipeline`
+    /// CPU time (constructor blit/glow/shadow-picture + `make_pipes`
+    /// twice, plus MSAA/glow rebuilds), beside `WriteCounters`, with
+    /// the slowest pipeline's label. wgpu creation is infallible, so
+    /// attempts are returns (no success/fail split exists to count).
+    /// The constructor runs before toggles are read, so timing is
+    /// recorded into counters at startup (~100 clock reads, none per
+    /// frame; none on wasm) and only reported when this is on — the
+    /// first taken window then holds the startup compile cost.
+    /// Instrumentation only.
+    pub pipeline_probe: bool,
 }
 
 impl Default for PassToggles {
@@ -418,6 +429,7 @@ impl Default for PassToggles {
             cpu_poll_probe: false,
             timestamp_probe: false,
             bind_group_create_probe: false,
+            pipeline_probe: false,
         }
     }
 }
@@ -473,6 +485,7 @@ impl PassToggles {
                 "cpu_poll_probe" => t.cpu_poll_probe = true,
                 "timestamp_probe" => t.timestamp_probe = true,
                 "bind_group_create_probe" => t.bind_group_create_probe = true,
+                "pipeline_probe" => t.pipeline_probe = true,
                 other => return Err(format!("unknown pass {other:?}")),
             }
         }
@@ -541,6 +554,7 @@ impl PassToggles {
             ("cpu_poll_probe", self.cpu_poll_probe),
             ("timestamp_probe", self.timestamp_probe),
             ("bind_group_create_probe", self.bind_group_create_probe),
+            ("pipeline_probe", self.pipeline_probe),
         ];
         all.iter().filter(|(_, on)| *on).map(|(name, _)| *name).collect()
     }
@@ -745,6 +759,45 @@ impl BindGroupCreateCounters {
             self.creates as f64 / n,
             self.total_us as f64 / self.creates as f64,
             self.max_us,
+            self.total_us as f64 / n / 1000.0
+        ))
+    }
+}
+
+/// Opt-in (ledger 113) pipeline-create window, reported alongside
+/// `WriteCounters`. The renderer records through shared atomics (the
+/// constructor and the `make_pipes` closure own no toggles yet); this
+/// is the taken snapshot. `max_label` names the slowest single
+/// creation. Attempts equal returns: wgpu pipeline creation has no
+/// fallible result to split into success/fail.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct PipelineCounters {
+    pub attempts: u64,
+    pub total_us: u64,
+    pub max_us: u64,
+    pub max_label: &'static str,
+}
+impl PipelineCounters {
+    pub fn record(&mut self, us: u64, label: &'static str) {
+        self.attempts = self.attempts.saturating_add(1);
+        self.total_us = self.total_us.saturating_add(us);
+        if us > self.max_us {
+            self.max_us = us;
+            self.max_label = label;
+        }
+    }
+    pub fn summary(&self, frames: u32) -> Option<String> {
+        if self.attempts == 0 {
+            return None;
+        }
+        let n = f64::from(frames.max(1));
+        Some(format!(
+            "pipeline-probe: {} attempts, avg {:.1} us max {} us ({}), total {:.2} ms, {:.2} ms/frame",
+            self.attempts,
+            self.total_us as f64 / self.attempts as f64,
+            self.max_us,
+            if self.max_label.is_empty() { "unlabelled" } else { self.max_label },
+            self.total_us as f64 / 1000.0,
             self.total_us as f64 / n / 1000.0
         ))
     }
@@ -1599,6 +1652,9 @@ pub struct WriteCounters {
     pub timestamp_probe: TimestampReadbackCounters,
     /// Ledger 112 probe window (zero unless `bind_group_create_probe` + profiler).
     pub bind_group_create_probe: BindGroupCreateCounters,
+    /// Ledger 113 probe window (reported only with `pipeline_probe`;
+    /// the first window holds the constructor compile cost).
+    pub pipeline_probe: PipelineCounters,
 }
 
 impl WriteCounters {
@@ -1644,6 +1700,10 @@ impl WriteCounters {
             base.push_str(&probe);
         }
         if let Some(probe) = self.bind_group_create_probe.summary(frames) {
+            base.push_str("; ");
+            base.push_str(&probe);
+        }
+        if let Some(probe) = self.pipeline_probe.summary(frames) {
             base.push_str("; ");
             base.push_str(&probe);
         }
@@ -1985,6 +2045,27 @@ mod tests {
     }
 
     #[test]
+    fn pipeline_probe_is_opt_in_and_aggregates() {
+        let default = PassToggles::default();
+        assert!(!default.pipeline_probe);
+        assert!(!default.active_names().contains(&"pipeline_probe"));
+        let parsed = PassToggles::parse("pipeline_probe,bind_group_create_probe").expect("known toggles");
+        assert!(parsed.pipeline_probe && parsed.bind_group_create_probe);
+        assert!(PassToggles::parse("pipeline_probe_typo").is_err());
+        let mut c = PipelineCounters::default();
+        assert!(c.summary(10).is_none());
+        c.record(100, "blit");
+        c.record(900, "skinned");
+        c.record(900, "static");
+        assert_eq!((c.attempts, c.total_us, c.max_us, c.max_label), (3, 1900, 900, "skinned"));
+        let s = c.summary(10).expect("summary");
+        assert!(s.contains("3 attempts, avg 633.3 us max 900 us (skinned), total 1.90 ms, 0.19 ms/frame"), "{s}");
+        let mut z = PipelineCounters { attempts: u64::MAX, total_us: u64::MAX, max_us: 0, max_label: "" };
+        z.record(5, "reload");
+        assert_eq!((z.attempts, z.total_us, z.max_label), (u64::MAX, u64::MAX, "reload"));
+    }
+
+    #[test]
     fn write_counters_report_per_frame_averages() {
         let c = WriteCounters {
             direct: 20,
@@ -2015,6 +2096,7 @@ mod tests {
             },
             timestamp_probe: TimestampReadbackCounters { readbacks: 10, passes: 150, encode_total_us: 1000, encode_max_us: 200, map_total_us: 2000, map_max_us: 400 },
             bind_group_create_probe: BindGroupCreateCounters { creates: 10, total_us: 1000, max_us: 200 },
+            pipeline_probe: PipelineCounters { attempts: 10, total_us: 5000, max_us: 900, max_label: "skinned" },
         };
         let s = c.summary(10);
         assert!(
@@ -2028,6 +2110,7 @@ mod tests {
         assert!(s.contains("present-probe per frame: acquire 1.00 calls"), "{s}");
         assert!(s.contains("timestamp-probe per frame: 1.00 readbacks (15.0 passes)"), "{s}");
         assert!(s.contains("bind-group-create-probe per frame: 1.00 creates"), "{s}");
+        assert!(s.contains("pipeline-probe: 10 attempts, avg 500.0 us max 900 us (skinned), total 5.00 ms"), "{s}");
         assert!(WriteCounters::default().summary(0).contains("0.0 direct"));
     }
 
