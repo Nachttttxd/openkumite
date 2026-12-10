@@ -177,6 +177,38 @@ fn vs_skinned_slim(@location(0) pos: vec3<f32>, @location(1) uv: vec2<f32>,
               @location(5) look: vec4<f32>) -> VsOutSlim {
     return skinned_slim(pos, uv, joints, weights, normal, look, true);
 }
+fn skinned_slim_zero_skip(pos: vec3<f32>, uv: vec2<f32>, joints: vec4<u32>, weights: vec4<f32>, normal: vec3<f32>, look: vec4<f32>, light: bool) -> VsOutSlim {
+    var skin = mat4x4<f32>(vec4(0.0), vec4(0.0), vec4(0.0), vec4(0.0));
+    if (weights.x != 0.0) { skin += weights.x * bones[joints.x]; }
+    if (weights.y != 0.0) { skin += weights.y * bones[joints.y]; }
+    if (weights.z != 0.0) { skin += weights.z * bones[joints.z]; }
+    if (weights.w != 0.0) { skin += weights.w * bones[joints.w]; }
+    let p = (skin * vec4(pos, 1.0)).xyz;
+    let n = (skin * vec4(normal, 0.0)).xyz;
+    var o: VsOutSlim;
+    o.clip = g.view_proj * vec4(p, 1.0);
+    o.uv = uv;
+    o.color = vec4(1.0);
+    if (light) { o.color = vec4(ttt_light_nw(n, p, look), 1.0); }
+    if (look.y > 1.5 && look.y < 2.5) { o.env = vec4(ttt_env(n), look.zw); }
+    if (look.x > 0.0) {
+        let b = g.view_proj * vec4(p + g.forward.xyz * look.x, 1.0);
+        o.clip.z = b.z / b.w * o.clip.w;
+    }
+    return o;
+}
+@vertex
+fn vs_skinned_slim_zero_skip(@location(0) pos: vec3<f32>, @location(1) uv: vec2<f32>,
+              @location(2) joints: vec4<u32>, @location(3) weights: vec4<f32>, @location(4) normal: vec3<f32>,
+              @location(5) look: vec4<f32>) -> VsOutSlim {
+    return skinned_slim_zero_skip(pos, uv, joints, weights, normal, look, true);
+}
+@vertex
+fn vs_skinned_slim_light_fast_zero_skip(@location(0) pos: vec3<f32>, @location(1) uv: vec2<f32>,
+              @location(2) joints: vec4<u32>, @location(3) weights: vec4<f32>, @location(4) normal: vec3<f32>,
+              @location(5) look: vec4<f32>) -> VsOutSlim {
+    return skinned_slim_zero_skip(pos, uv, joints, weights, normal, look, false);
+}
 @vertex
 fn vs_skinned_slim_light_fast(@location(0) pos: vec3<f32>, @location(1) uv: vec2<f32>,
               @location(2) joints: vec4<u32>, @location(3) weights: vec4<f32>, @location(4) normal: vec3<f32>,

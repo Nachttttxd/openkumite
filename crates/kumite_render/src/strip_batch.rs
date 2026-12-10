@@ -229,6 +229,25 @@ pub struct MegaStripStats {
     pub source_draws: usize,
     pub plans: usize,
     pub max_saved_draws: usize,
+    // Ledger 138: why mega plans are empty (device B mega_draws=0).
+    pub strips_total: usize,
+    pub reject_base_sky: usize,
+    pub reject_ineligible: usize,
+    pub reject_missing_source: usize,
+    pub reject_count_mismatch: usize,
+    pub reject_compact: usize,
+    pub plans_len1_dropped: usize,
+    pub uploaded: usize,
+}
+impl MegaStripStats {
+    pub fn summary(&self, toggle_on: bool) -> String {
+        format!(
+            "mega-build: toggle={} strips={} plans={} uploaded={} source_draws={} max_saved={} reject_base_sky={} reject_ineligible={} reject_missing_source={} reject_count_mismatch={} reject_compact={} plans_len1_dropped={}",
+            toggle_on, self.strips_total, self.plans, self.uploaded, self.source_draws, self.max_saved_draws,
+            self.reject_base_sky, self.reject_ineligible, self.reject_missing_source, self.reject_count_mismatch,
+            self.reject_compact, self.plans_len1_dropped
+        )
+    }
 }
 
 impl MegaStripPlan {
@@ -295,22 +314,31 @@ pub fn build_mega_plans(statics: &[StaticMesh], sky: &[StaticMesh], source_verti
     let mut plans = Vec::new();
     let mut stats = MegaStripStats::default();
     let mut pending: Option<PendingMega> = None;
+    stats.strips_total = strips.len();
     for (strip_index, &(base, is_sky, mesh_index)) in strips.iter().enumerate() {
         let candidate =
             if base == 0 && !is_sky { statics.get(mesh_index).filter(|mesh| (1..=4).contains(&mesh.blend) && mesh.sorted.is_none() && mesh.spin.is_none() && !mesh.late && !mesh.first) } else { None };
         let Some(mesh) = candidate else {
+            if base != 0 || is_sky {
+                stats.reject_base_sky += 1;
+            } else {
+                stats.reject_ineligible += 1;
+            }
             flush_mega(&mut pending, &mut plans, &mut stats);
             continue;
         };
         let Some((vertices, indices)) = source_vertices.get(mesh_index).zip(source_indices.get(mesh_index)) else {
+            stats.reject_missing_source += 1;
             flush_mega(&mut pending, &mut plans, &mut stats);
             continue;
         };
         if indices.len() != mesh.count as usize {
+            stats.reject_count_mismatch += 1;
             flush_mega(&mut pending, &mut plans, &mut stats);
             continue;
         }
         let Some(compact) = compact_mesh(vertices, indices) else {
+            stats.reject_compact += 1;
             flush_mega(&mut pending, &mut plans, &mut stats);
             continue;
         };
@@ -423,11 +451,20 @@ impl MegaStripBatch {
 /// Upload slice-1 plans with at least two members. Stats count only
 /// uploaded batches, so `max_saved_draws` is the real ceiling.
 pub fn build_mega(device: &wgpu::Device, statics: &[StaticMesh], sky: &[StaticMesh], source_vertices: &[Vec<StaticVertex>], source_indices: &[&[u32]]) -> (Vec<MegaStripBatch>, MegaStripStats) {
-    let (plans, _) = build_mega_plans(statics, sky, source_vertices, source_indices);
+    let (plans, plan_stats) = build_mega_plans(statics, sky, source_vertices, source_indices);
     let mut batches = Vec::new();
-    let mut stats = MegaStripStats::default();
+    let mut stats = MegaStripStats {
+        strips_total: plan_stats.strips_total,
+        reject_base_sky: plan_stats.reject_base_sky,
+        reject_ineligible: plan_stats.reject_ineligible,
+        reject_missing_source: plan_stats.reject_missing_source,
+        reject_count_mismatch: plan_stats.reject_count_mismatch,
+        reject_compact: plan_stats.reject_compact,
+        ..Default::default()
+    };
     for plan in plans {
         if plan.len < 2 || plan.indices.is_empty() || plan.vertices.is_empty() {
+            stats.plans_len1_dropped += 1;
             continue;
         }
         let vbuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -442,6 +479,7 @@ pub fn build_mega(device: &wgpu::Device, statics: &[StaticMesh], sky: &[StaticMe
         });
         stats.source_draws += plan.len;
         stats.plans += 1;
+        stats.uploaded += 1;
         stats.max_saved_draws += plan.len - 1;
         batches.push(MegaStripBatch { start: plan.start, len: plan.len, blend: plan.blend, texture_key: plan.texture_key, mesh_keys: plan.mesh_keys, members: plan.members, vbuf, ibuf });
     }

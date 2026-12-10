@@ -704,6 +704,10 @@ struct Pipes {
     skinned_pipeline_slim: wgpu::RenderPipeline,
     skinned_blend_pipelines_slim: [wgpu::RenderPipeline; 6],
     skinned_pipeline_slim_light_fast: wgpu::RenderPipeline,
+    skinned_pipeline_slim_zero_skip: wgpu::RenderPipeline,
+    skinned_blend_pipelines_slim_zero_skip: [wgpu::RenderPipeline; 6],
+    skinned_pipeline_slim_light_fast_zero_skip: wgpu::RenderPipeline,
+    skinned_blend_pipelines_slim_light_fast_zero_skip: [wgpu::RenderPipeline; 6],
     skinned_blend_pipelines_slim_light_fast: [wgpu::RenderPipeline; 6],
     /// The fighters' shadows.
     shadow_pipeline: wgpu::RenderPipeline,
@@ -3223,6 +3227,17 @@ impl Renderer {
                 make("skinned blend z slim", &skinned_layout, "vs_skinned_slim", "fs_lit_blend_z_slim", &skin_vb, true, LessEqual, tri, Some(blend)),
                 make("skinned blend slim", &skinned_layout, "vs_skinned_slim", "fs_lit_blend_slim", &skin_vb, false, LessEqual, tri, Some(blend)),
             ];
+            let layer_slim_zero_skip =
+                |label, fs, z, color| make(label, &skinned_layout, "vs_skinned_slim_zero_skip", fs, &skin_vb, z, LessEqual, tri, Some(wgpu::BlendState { color, alpha: keep_alpha }));
+            let skinned_pipeline_slim_zero_skip = make("skinned slim zero skip", &skinned_layout, "vs_skinned_slim_zero_skip", "fs_lit_slim", &skin_vb, true, Less, tri, None);
+            let skinned_blend_pipelines_slim_zero_skip = [
+                layer_slim_zero_skip("skinned shade z slim zero skip", "fs_lit_shade_z_slim", true, times_alpha),
+                layer_slim_zero_skip("skinned shade slim zero skip", "fs_lit_shade_slim", false, times_alpha),
+                layer_slim_zero_skip("skinned add z slim zero skip", "fs_lit_add_z_slim", true, add_colour),
+                layer_slim_zero_skip("skinned add slim zero skip", "fs_lit_add_slim", false, add_colour),
+                make("skinned blend z slim zero skip", &skinned_layout, "vs_skinned_slim_zero_skip", "fs_lit_blend_z_slim", &skin_vb, true, LessEqual, tri, Some(blend)),
+                make("skinned blend slim zero skip", &skinned_layout, "vs_skinned_slim_zero_skip", "fs_lit_blend_slim", &skin_vb, false, LessEqual, tri, Some(blend)),
+            ];
             let layer_slim_light_fast =
                 |label, fs, z, color| make(label, &skinned_layout, "vs_skinned_slim_light_fast", fs, &skin_vb, z, LessEqual, tri, Some(wgpu::BlendState { color, alpha: keep_alpha }));
             let skinned_pipeline_slim_light_fast = make("skinned slim light fast", &skinned_layout, "vs_skinned_slim_light_fast", "fs_lit_slim", &skin_vb, true, Less, tri, None);
@@ -3233,6 +3248,18 @@ impl Renderer {
                 layer_slim_light_fast("skinned add slim light fast", "fs_lit_add_slim", false, add_colour),
                 make("skinned blend z slim light fast", &skinned_layout, "vs_skinned_slim_light_fast", "fs_lit_blend_z_slim", &skin_vb, true, LessEqual, tri, Some(blend)),
                 make("skinned blend slim light fast", &skinned_layout, "vs_skinned_slim_light_fast", "fs_lit_blend_slim", &skin_vb, false, LessEqual, tri, Some(blend)),
+            ];
+            let layer_slim_lf_zero_skip =
+                |label, fs, z, color| make(label, &skinned_layout, "vs_skinned_slim_light_fast_zero_skip", fs, &skin_vb, z, LessEqual, tri, Some(wgpu::BlendState { color, alpha: keep_alpha }));
+            let skinned_pipeline_slim_light_fast_zero_skip =
+                make("skinned slim light fast zero skip", &skinned_layout, "vs_skinned_slim_light_fast_zero_skip", "fs_lit_slim", &skin_vb, true, Less, tri, None);
+            let skinned_blend_pipelines_slim_light_fast_zero_skip = [
+                layer_slim_lf_zero_skip("skinned shade z slim lf zero skip", "fs_lit_shade_z_slim", true, times_alpha),
+                layer_slim_lf_zero_skip("skinned shade slim lf zero skip", "fs_lit_shade_slim", false, times_alpha),
+                layer_slim_lf_zero_skip("skinned add z slim lf zero skip", "fs_lit_add_z_slim", true, add_colour),
+                layer_slim_lf_zero_skip("skinned add slim lf zero skip", "fs_lit_add_slim", false, add_colour),
+                make("skinned blend z slim lf zero skip", &skinned_layout, "vs_skinned_slim_light_fast_zero_skip", "fs_lit_blend_z_slim", &skin_vb, true, LessEqual, tri, Some(blend)),
+                make("skinned blend slim lf zero skip", &skinned_layout, "vs_skinned_slim_light_fast_zero_skip", "fs_lit_blend_slim", &skin_vb, false, LessEqual, tri, Some(blend)),
             ];
             let static_pipeline = make("static", &static_layout, "vs_static", "fs_static", &static_vb, true, Less, tri, None);
             // Tekken Tag's grass: its full texels with depth, then the rest blended over them (`blend` 4)
@@ -3384,6 +3411,10 @@ impl Renderer {
                 skinned_pipeline_slim,
                 skinned_blend_pipelines_slim,
                 skinned_pipeline_slim_light_fast,
+                skinned_pipeline_slim_zero_skip,
+                skinned_blend_pipelines_slim_zero_skip,
+                skinned_pipeline_slim_light_fast_zero_skip,
+                skinned_blend_pipelines_slim_light_fast_zero_skip,
                 skinned_blend_pipelines_slim_light_fast,
                 shadow_pipeline,
                 shadow_pipeline_slim,
@@ -3681,7 +3712,14 @@ impl Renderer {
         // Ledger 116: mega buffers only when opted in at stage load;
         // enabling later leaves this empty and the draw loop falls
         // back to the exact legacy path.
-        *self.mega_strip_batches.borrow_mut() = if self.toggles.strip_mega_batches { strip_batch::build_mega(&self.device, statics, sky, source_vertices, source_indices).0 } else { Vec::new() };
+        if self.toggles.strip_mega_batches {
+            let (mega, mega_stats) = strip_batch::build_mega(&self.device, statics, sky, source_vertices, source_indices);
+            log::info!("{}", mega_stats.summary(true));
+            *self.mega_strip_batches.borrow_mut() = mega;
+        } else {
+            log::info!("{}", strip_batch::MegaStripStats::default().summary(false));
+            self.mega_strip_batches.borrow_mut().clear();
+        }
         stats
     }
 
@@ -5560,8 +5598,12 @@ impl Renderer {
             // (ledger 118: caller CPU-gates slim on Tag mode; never early)
             // (ledger 128: caller gates early slim; light_fast stays non-early)
             let slim = skinned_slim;
-            let opaque_pipeline = if slim && light_fast {
+            let opaque_pipeline = if slim && light_fast && tog.skin_zero_skip {
+                &pipes.skinned_pipeline_slim_light_fast_zero_skip
+            } else if slim && light_fast {
                 &pipes.skinned_pipeline_slim_light_fast
+            } else if slim && tog.skin_zero_skip {
+                &pipes.skinned_pipeline_slim_zero_skip
             } else if slim {
                 &pipes.skinned_pipeline_slim
             } else if light_fast {
@@ -5571,8 +5613,12 @@ impl Renderer {
             } else {
                 &pipes.skinned_pipeline
             };
-            let blend_pipelines = if slim && light_fast {
+            let blend_pipelines = if slim && light_fast && tog.skin_zero_skip {
+                &pipes.skinned_blend_pipelines_slim_light_fast_zero_skip
+            } else if slim && light_fast {
                 &pipes.skinned_blend_pipelines_slim_light_fast
+            } else if slim && tog.skin_zero_skip {
+                &pipes.skinned_blend_pipelines_slim_zero_skip
             } else if slim {
                 &pipes.skinned_blend_pipelines_slim
             } else if light_fast {

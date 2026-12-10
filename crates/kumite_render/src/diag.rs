@@ -680,6 +680,8 @@ pub struct PassToggles {
     pub vertex_pack_probe: bool,
     /// Opt-in (ledger 131): index width probe. Default off.
     pub index_width_probe: bool,
+    /// Opt-in (ledger 135, Croli Opus): skip zero-weight bone loads in slim skinning.
+    pub skin_zero_skip: bool,
 }
 
 impl Default for PassToggles {
@@ -744,6 +746,7 @@ impl Default for PassToggles {
             early_slim_varyings: false,
             vertex_pack_probe: false,
             index_width_probe: false,
+            skin_zero_skip: false,
         }
     }
 }
@@ -815,6 +818,7 @@ impl PassToggles {
                 "early_slim_varyings" => t.early_slim_varyings = true,
                 "vertex_pack_probe" => t.vertex_pack_probe = true,
                 "index_width_probe" => t.index_width_probe = true,
+                "skin_zero_skip" => t.skin_zero_skip = true,
                 // (ledger 132, Croli Opus: combined candidate preset; expands only,
                 // active_names shows the real set)
                 "probe_preset" => {
@@ -838,6 +842,7 @@ impl PassToggles {
                     t.particle_slim_varyings = true;
                     t.shadow_slim_varyings = true;
                     t.early_slim_varyings = true;
+                    t.skin_zero_skip = true;
                 }
                 // (ledger 129, Croli Opus: preset word, expands to the seven slim toggles;
                 // active_names shows the expanded set, no hidden state)
@@ -934,6 +939,7 @@ impl PassToggles {
             ("early_slim_varyings", self.early_slim_varyings),
             ("vertex_pack_probe", self.vertex_pack_probe),
             ("index_width_probe", self.index_width_probe),
+            ("skin_zero_skip", self.skin_zero_skip),
         ];
         all.iter().filter(|(_, on)| *on).map(|(name, _)| *name).collect()
     }
@@ -1832,12 +1838,18 @@ mod fast_static_cell_ops_toggle_tests {
     fn presets_equal_spelled_out() {
         let slim = "skinned_slim_varyings,static_slim_varyings,strip_slim_varyings,sky_slim_varyings,particle_slim_varyings,shadow_slim_varyings,early_slim_varyings";
         assert_eq!(PassToggles::parse("all_slim_varyings").unwrap().active_names(), PassToggles::parse(slim).unwrap().active_names());
-        let perf = format!("strip_mega_batches,strip_bind_dedup,skinned_pipeline_same_layout,{slim}");
+        let perf = format!("strip_mega_batches,strip_bind_dedup,skinned_pipeline_same_layout,skin_zero_skip,{slim}");
         assert_eq!(PassToggles::parse("perf_preset").unwrap().active_names(), PassToggles::parse(&perf).unwrap().active_names());
         let probe = "main_character_timestamp_probe,strip_draw_probe,skin_weight_probe,static_vertex_probe,vertex_pack_probe,index_width_probe,render_scale_probe,shadow_picture_probe";
         assert_eq!(PassToggles::parse("probe_preset").unwrap().active_names(), PassToggles::parse(probe).unwrap().active_names());
         assert_eq!(PassToggles::parse("perf_preset,probe_preset").unwrap().active_names(), PassToggles::parse("probe_preset,perf_preset").unwrap().active_names());
         assert!(PassToggles::parse("perf_presetz").is_err());
+    }
+
+    #[test]
+    fn skin_zero_skip_is_opt_in() {
+        assert!(!PassToggles::default().skin_zero_skip);
+        assert!(PassToggles::parse("skin_zero_skip").expect("known").skin_zero_skip);
     }
 
     #[test]
