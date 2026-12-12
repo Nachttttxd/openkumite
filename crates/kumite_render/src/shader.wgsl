@@ -289,7 +289,7 @@ fn vs_shadow_map(@location(0) pos: vec3<f32>, @location(1) uv: vec2<f32>,
                  @location(2) joints: vec4<u32>, @location(3) weights: vec4<f32>, @location(4) normal: vec3<f32>) -> VsOut {
     var o = shadow_vertex(pos, uv, joints, weights);
     let q = shadow_picture_at(o.world);
-    o.clip = vec4(q.x, -q.y, 0.5, 1.0);
+    o.clip = vec4(q.x, -q.y, 1.0 - (clamp(o.color.x, -0.9, 4.0) + 1.0) / 5.0, 1.0);
     return o;
 }
 
@@ -321,7 +321,7 @@ fn vs_shadow_map_slim(@location(0) pos: vec3<f32>, @location(1) uv: vec2<f32>,
     let d = shadow_vertex(pos, uv, joints, weights);
     let q = shadow_picture_at(d.world);
     var o: VsOutShadowMapSlim;
-    o.clip = vec4(q.x, -q.y, 0.5, 1.0);
+    o.clip = vec4(q.x, -q.y, 1.0 - (clamp(d.color.x, -0.9, 4.0) + 1.0) / 5.0, 1.0);
     o.height = d.color.x;
     return o;
 }
@@ -384,8 +384,10 @@ fn shadow_at(uv: vec2<f32>, h: f32) -> f32 {
     for (var k = 0; k < 4; k++) {
         let o = vec2(f32(k & 1), f32(k >> 1u));
         let at = clamp(vec2<i32>(floor(t) + o), vec2(0), vec2<i32>(size) - 1);
-        let s = textureLoad(tex, at, 0);
-        let above = vec4<f32>(vec4(shadow_height(s.r), shadow_height(s.g), shadow_height(s.b), shadow_height(s.a)) > vec4(h + 0.02));
+        // (ledger 140: texel-centre sample + scalar selects, not textureLoad / bool-vector
+        // conversion — the 0.7.4 shadow-height shader is the Adreno startup-crash suspect)
+        let s = textureSampleLevel(tex, samp, (vec2<f32>(at) + 0.5) / size, 0.0);
+        let above = vec4<f32>(select(0.0, 1.0, shadow_height(s.r) > h + 0.02), select(0.0, 1.0, shadow_height(s.g) > h + 0.02), select(0.0, 1.0, shadow_height(s.b) > h + 0.02), select(0.0, 1.0, shadow_height(s.a) > h + 0.02));
         c += mix(1.0 - w.x, w.x, o.x) * mix(1.0 - w.y, w.y, o.y) * above;
     }
     let a = g.shadow_map.w * f32(all(uv >= vec2(0.0)) && all(uv <= vec2(1.0)));

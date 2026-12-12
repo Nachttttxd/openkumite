@@ -19,7 +19,7 @@
 //! already in the ledger. `kumite_batch_ab.txt` always forces a run regardless.
 
 /// Bump when a round changes batching and the A/B must re-verify every stage once.
-pub const LEDGER_VERSION: u32 = 139; // ledger138 + evidence capture probe
+pub const LEDGER_VERSION: u32 = 140; // ledger139 + Adreno shadow-height fix (no Max blend / textureLoad)
 
 /// What the gate decided for one stage load.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

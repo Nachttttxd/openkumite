@@ -2289,6 +2289,9 @@ pub struct Renderer {
     /// Tekken Tag's shadows (0x340E28): each fighter's silhouette along the light into a channel of a picture of the
     /// floor's plane around the camera's target, then the floor drawn again darkened where the picture covers it.
     shadow_map: wgpu::Texture,
+    /// Ledger 140: depth for the shadow picture's highest-height-wins, replacing the
+    /// 0.7.4 BlendOperation::Max pipelines (Adreno startup-crash suspect, upstream #474).
+    shadow_depth: wgpu::Texture,
     shadow_map_group: wgpu::BindGroup,
     shadow_map_pipelines: Vec<wgpu::RenderPipeline>,
     shadow_map_pipelines_slim: Vec<wgpu::RenderPipeline>,
@@ -3084,8 +3087,7 @@ impl Renderer {
         let tri = wgpu::PrimitiveTopology::TriangleList;
         // Tekken Tag's: a fighter a channel (its triangles cover it once, however they overlap: the highest kept), no
         // depth
-        let (shadow_map, shadow_map_group) = shadow_picture(&device, &texture_layout, &sampler_smooth, shadow_side(info.device_type, false));
-        let highest = wgpu::BlendComponent { src_factor: wgpu::BlendFactor::One, dst_factor: wgpu::BlendFactor::One, operation: wgpu::BlendOperation::Max };
+        let (shadow_map, shadow_map_group, shadow_depth) = shadow_picture(&device, &texture_layout, &sampler_smooth, shadow_side(info.device_type, false));
         let shadow_map_pipelines = [wgpu::ColorWrites::RED, wgpu::ColorWrites::GREEN, wgpu::ColorWrites::BLUE, wgpu::ColorWrites::ALPHA]
             .map(|write_mask| {
                 create_render_pipeline_counted(
@@ -3095,13 +3097,19 @@ impl Renderer {
                         layout: Some(&skinned_layout),
                         vertex: wgpu::VertexState { module: &shader, entry_point: Some("vs_shadow_map"), compilation_options: Default::default(), buffers: &[Some(skin_vb[0].clone())] },
                         primitive: wgpu::PrimitiveState { topology: tri, cull_mode: None, ..Default::default() },
-                        depth_stencil: None,
+                        depth_stencil: Some(wgpu::DepthStencilState {
+                            format: wgpu::TextureFormat::Depth32Float,
+                            depth_write_enabled: Some(true),
+                            depth_compare: Some(Less),
+                            stencil: Default::default(),
+                            bias: Default::default(),
+                        }),
                         multisample: Default::default(),
                         fragment: Some(wgpu::FragmentState {
                             module: &shader,
                             entry_point: Some("fs_shadow_map"),
                             compilation_options: Default::default(),
-                            targets: &[Some(wgpu::ColorTargetState { format: wgpu::TextureFormat::Rgba8Unorm, blend: Some(wgpu::BlendState { color: highest, alpha: highest }), write_mask })],
+                            targets: &[Some(wgpu::ColorTargetState { format: wgpu::TextureFormat::Rgba8Unorm, blend: None, write_mask })],
                         }),
                         multiview_mask: None,
                         cache: None,
@@ -3120,13 +3128,19 @@ impl Renderer {
                         layout: Some(&skinned_layout),
                         vertex: wgpu::VertexState { module: &shader, entry_point: Some("vs_shadow_map_slim"), compilation_options: Default::default(), buffers: &[Some(skin_vb[0].clone())] },
                         primitive: wgpu::PrimitiveState { topology: tri, cull_mode: None, ..Default::default() },
-                        depth_stencil: None,
+                        depth_stencil: Some(wgpu::DepthStencilState {
+                            format: wgpu::TextureFormat::Depth32Float,
+                            depth_write_enabled: Some(true),
+                            depth_compare: Some(Less),
+                            stencil: Default::default(),
+                            bias: Default::default(),
+                        }),
                         multisample: Default::default(),
                         fragment: Some(wgpu::FragmentState {
                             module: &shader,
                             entry_point: Some("fs_shadow_map_slim"),
                             compilation_options: Default::default(),
-                            targets: &[Some(wgpu::ColorTargetState { format: wgpu::TextureFormat::Rgba8Unorm, blend: Some(wgpu::BlendState { color: highest, alpha: highest }), write_mask })],
+                            targets: &[Some(wgpu::ColorTargetState { format: wgpu::TextureFormat::Rgba8Unorm, blend: None, write_mask })],
                         }),
                         multiview_mask: None,
                         cache: None,
@@ -3521,6 +3535,7 @@ impl Renderer {
             motion: (0, 1.0),
             motion_camera: None,
             shadow_map,
+            shadow_depth,
             shadow_map_group,
             shadow_map_pipelines,
             shadow_map_pipelines_slim,
@@ -3601,7 +3616,7 @@ impl Renderer {
         }
         if s.soft_shadows != self.settings.soft_shadows {
             let side = shadow_side(self.device_type, s.soft_shadows);
-            (self.shadow_map, self.shadow_map_group) = shadow_picture(&self.device, &self.texture_layout, &self.sampler_smooth, side);
+            (self.shadow_map, self.shadow_map_group, self.shadow_depth) = shadow_picture(&self.device, &self.texture_layout, &self.sampler_smooth, side);
             self.shadow_picture_key = None;
         }
         if s.vsync != self.settings.vsync {
@@ -6342,42 +6357,71 @@ impl Renderer {
         let (redraw_shadow_picture, alternate_shadow_skip) =
             self.alternate_shadows.decide(tog.alternate_shadows, tog.shadow_picture || shadow_key.is_none(), shadow_picture_needed, self.shadow_picture_key.is_none());
         if redraw_shadow_picture {
+            // Ledger 140 (Adreno, upstream #474): highest height wins via depth (clip z
+            // encodes height, Less), one pass per channel clearing depth only, colour
+            // cleared on the first and loaded after — no BlendOperation::Max pipeline.
             let view = self.shadow_map.create_view(&Default::default());
-            let timestamp_writes = timestamp_queries.as_ref().map(|queries| {
-                let pass = gpu_timing::Pass::ShadowPicture;
-                timestamp_mask.set(timestamp_mask.get() | pass.mask());
-                gpu_timing::writes(queries, pass)
-            });
-            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("shadow picture"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-            pass.set_bind_group(0, &self.globals_group, &[]);
-            // (four fighters at most: the tag brawl's. Round 55, ChatGPT: all four mask
-            // pipelines share the exact skinned_layout, so bind-group state survives
-            // their switches; filter_map extracts each shadow once, preserving order
-            // and zip truncation to the four channels. Clear/store unchanged.)
-            let mut shadow_state = crate::draw_state::DrawState::default();
+            let depth_view = self.shadow_depth.create_view(&Default::default());
+            let mut first = true;
             for ((m, shadow), pipeline) in
                 models.iter().filter_map(|m| m.shadow.as_ref().map(|shadow| (m, shadow))).zip(if tog.shadow_slim_varyings { &self.shadow_map_pipelines_slim } else { &self.shadow_map_pipelines })
             {
+                let timestamp_writes = if first {
+                    timestamp_queries.as_ref().map(|queries| {
+                        let pass = gpu_timing::Pass::ShadowPicture;
+                        timestamp_mask.set(timestamp_mask.get() | pass.mask());
+                        gpu_timing::writes(queries, pass)
+                    })
+                } else {
+                    None
+                };
+                let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("shadow picture"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations { load: if first { wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT) } else { wgpu::LoadOp::Load }, store: wgpu::StoreOp::Store },
+                    })],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: &depth_view,
+                        depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Discard }),
+                        stencil_ops: None,
+                    }),
+                    timestamp_writes,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                first = false;
+                pass.set_bind_group(0, &self.globals_group, &[]);
+                pass.set_pipeline(pipeline);
+                pass.set_bind_group(1, m.texture.group(smooth), &[]);
+                pass.set_bind_group(2, &m.bones_group, &[]);
                 let (vbuf, ibuf, count) = shadow;
-                shadow_state.pipeline_same_layout(&mut pass, pipeline);
-                shadow_state.group(&mut pass, 1, m.texture.group(smooth));
-                shadow_state.group(&mut pass, 2, &m.bones_group);
-                shadow_state.vertex0(&mut pass, vbuf, 0..vbuf.size());
-                shadow_state.index(&mut pass, ibuf, 0..ibuf.size(), wgpu::IndexFormat::Uint32);
+                pass.set_vertex_buffer(0, vbuf.slice(..));
+                pass.set_index_buffer(ibuf.slice(..), wgpu::IndexFormat::Uint32);
                 pass.draw_indexed(0..*count, 0, 0..1);
                 stats.draw_calls += 1;
+            }
+            if first {
+                // No shadow models: still clear the picture (old single-pass behaviour).
+                let _pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("shadow picture clear"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
+                    })],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: &depth_view,
+                        depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Discard }),
+                        stencil_ops: None,
+                    }),
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
             }
         }
         {
@@ -7189,7 +7233,7 @@ fn halve(w: u32, h: u32, px: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
 }
 
 /// Tekken Tag's shadow picture of `side` texels a side, and its bind group.
-fn shadow_picture(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, sampler: &wgpu::Sampler, side: u32) -> (wgpu::Texture, wgpu::BindGroup) {
+fn shadow_picture(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, sampler: &wgpu::Sampler, side: u32) -> (wgpu::Texture, wgpu::BindGroup, wgpu::Texture) {
     let texture = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("shadow picture"),
         size: wgpu::Extent3d { width: side, height: side, depth_or_array_layers: 1 },
@@ -7206,7 +7250,17 @@ fn shadow_picture(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, sampler
         layout,
         entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&view) }, wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(sampler) }],
     });
-    (texture, group)
+    let depth = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("shadow picture depth"),
+        size: wgpu::Extent3d { width: side, height: side, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Depth32Float,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+    });
+    (texture, group, depth)
 }
 
 fn make_offscreen(device: &wgpu::Device, config: &wgpu::SurfaceConfiguration) -> wgpu::Texture {
