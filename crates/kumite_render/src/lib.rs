@@ -2238,6 +2238,8 @@ pub struct Renderer {
     /// Ledger 116 opt-in mega strip segments; built at stage load only
     /// when `strip_mega_batches` is on, empty (legacy) otherwise.
     mega_strip_batches: std::cell::RefCell<Vec<strip_batch::MegaStripBatch>>,
+    /// Ledger 139 opt-in evidence accumulator (load-time only).
+    evidence: std::cell::RefCell<diag::EvidenceProbe>,
     /// Recreate the pre-round-34 stage/strip pass boundary for the GPU picture A/B only.
     #[cfg(test)]
     separate_stage_strips_for_test: bool,
@@ -3498,6 +3500,7 @@ impl Renderer {
             toggles: Default::default(),
             strip_batches: Default::default(),
             mega_strip_batches: Default::default(),
+            evidence: Default::default(),
             #[cfg(test)]
             separate_stage_strips_for_test: false,
             profiler: None,
@@ -3611,6 +3614,7 @@ impl Renderer {
             log::info!("render-scale: scale={} window={}x{}", s.scale, self.config.width, self.config.height);
         }
         self.settings = s;
+        self.log_evidence_settings("set_settings");
         self.observe_render_scale("set_settings");
     }
 
@@ -3624,6 +3628,26 @@ impl Renderer {
         let scene = [((self.config.width as f32 * scale).round() as u32).clamp(1, max), ((self.config.height as f32 * scale).round() as u32).clamp(1, max)];
         if let Some(line) = self.render_scale_probe.observe(scale, [self.config.width, self.config.height], scene, context) {
             log::info!("{line}");
+        }
+    }
+
+    /// Ledger 139: one settings line for the evidence capture.
+    fn log_evidence_settings(&self, context: &str) {
+        if self.toggles.evidence_probe {
+            let s = &self.settings;
+            log::info!(
+                "evidence-settings: {context} scale={} msaa={} window={}x{} mipmaps={} smooth={} glow={} soft_shadows={} frame_format={:?} depth_format={:?}",
+                s.scale,
+                s.msaa,
+                self.config.width,
+                self.config.height,
+                s.mipmaps,
+                s.smooth_textures,
+                s.glow,
+                s.soft_shadows,
+                self.frame_format,
+                DEPTH
+            );
         }
     }
 
@@ -3707,6 +3731,20 @@ impl Renderer {
     /// The returned savings are the maximum per-frame reduction when every run member survives
     /// the existing per-mesh culls.
     pub fn build_strip_batches(&self, statics: &[StaticMesh], sky: &[StaticMesh], source_vertices: &[Vec<StaticVertex>], source_indices: &[&[u32]]) -> strip_batch::StripBatchStats {
+        if self.toggles.evidence_probe {
+            // blend census at the one point blends are final
+            let mut blends = [0u64; 6];
+            let mut blend_tris = [0u64; 6];
+            for m in statics.iter().chain(sky) {
+                let b = usize::from(m.blend.min(5));
+                blends[b] += 1;
+                blend_tris[b] += u64::from(m.count / 3);
+            }
+            log::info!("evidence-blends: meshes_by_blend[0..5]={blends:?} tris_by_blend={blend_tris:?} statics={} sky={}", statics.len(), sky.len());
+            log::info!("{}", self.evidence.borrow().summary());
+            *self.evidence.borrow_mut() = diag::EvidenceProbe::default();
+            self.log_evidence_settings("stage-load");
+        }
         let (batches, stats) = strip_batch::build(&self.device, statics, sky, source_vertices, source_indices);
         *self.strip_batches.borrow_mut() = batches;
         // Ledger 116: mega buffers only when opted in at stage load;
@@ -4045,6 +4083,9 @@ impl Renderer {
         let bind_group_plain_smooth = self.bind(&plain_view, smooth);
         let plain_full = wgpu::TextureViewDescriptor { format: Some(wgpu::TextureFormat::Rgba8Unorm), ..Default::default() };
         let bind_group_plain_filtered = self.bind(&tex.create_view(&plain_full), filtered);
+        if self.toggles.evidence_probe {
+            self.evidence.borrow_mut().record_texture(width, height, rgba, levels);
+        }
         let texels = (levels > 1).then(|| std::sync::Mutex::new(rgba.to_vec()));
         let texture = Texture { bind_group, bind_group_smooth, bind_group_filtered, bind_group_plain, bind_group_plain_smooth, bind_group_plain_filtered, texture: tex, texels };
         self.write_mips(&texture, rgba);
@@ -4116,6 +4157,9 @@ impl Renderer {
                 wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(4 * w), rows_per_image: Some(*h) },
                 wgpu::Extent3d { width: *w, height: *h, depth_or_array_layers: 1 },
             );
+        }
+        if self.toggles.evidence_probe {
+            self.evidence.borrow_mut().record_texture(width, height, rgba, levels.len() as u32);
         }
         let view = tex.create_view(&Default::default());
         let bind_group = self.bind(&view, &self.sampler_filtered);
@@ -4461,6 +4505,9 @@ impl Renderer {
     }
 
     pub fn static_mesh(&self, vertices: &[StaticVertex], indices: &[u32], texture: Arc<Texture>) -> StaticMesh {
+        if self.toggles.evidence_probe {
+            self.evidence.borrow_mut().record_mesh(false, vertices, indices, texture.dimensions());
+        }
         if self.toggles.static_vertex_probe {
             let mut probe = diag::StaticVertexProbe::default();
             probe.record(vertices);
@@ -4510,6 +4557,9 @@ impl Renderer {
     /// A mesh drawn without depth whose triangles are put in order each frame, the farthest first (the original
     /// hardware's ordering table, by each polygon's average depth): the backdrop drum, whose panels overlap.
     pub fn sorted_mesh(&self, vertices: &[StaticVertex], indices: &[u32], texture: Arc<Texture>) -> StaticMesh {
+        if self.toggles.evidence_probe {
+            self.evidence.borrow_mut().record_mesh(true, vertices, indices, texture.dimensions());
+        }
         if self.toggles.static_vertex_probe {
             let mut probe = diag::StaticVertexProbe::default();
             probe.record(vertices);

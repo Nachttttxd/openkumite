@@ -398,6 +398,155 @@ impl IndexWidthProbe {
     }
 }
 
+/// Ledger 139 (evidence-first): one combined, opt-in, load-time capture
+/// gating four Dec 12 premise-killed topics. CPU-only, read-only, no GPU
+/// resources, zero cost when `evidence_probe` is off (callers check the
+/// toggle first). It records proxies honestly named as such: world-space
+/// triangle area is NOT screen coverage, and UV-area x texture size is an
+/// upper-bound sampled-texel estimate, not measured cache traffic. The
+/// device log from one `probe_preset` run is the evidence; gate thresholds
+/// live in hidden_files/evidence-first-2026-12-13-plan.md (>=12.14% of
+/// main for fragment/triangle/offline, >=16.18% texture-bound).
+#[derive(Clone, Debug, Default)]
+pub struct EvidenceProbe {
+    pub meshes: u64,
+    pub static_meshes: u64,
+    pub sorted_meshes: u64,
+    pub vertices: u64,
+    pub triangles: u64,
+    pub degenerate: u64,
+    pub duplicate: u64,
+    pub nonfinite: u64,
+    /// World-area buckets m^2: [0, <1e-4, <1e-3, <1e-2, <0.1, <1, >=1]
+    pub area_buckets: [u64; 7],
+    pub world_area: f64,
+    /// Sum |uv cross|/2 * tex_w*tex_h: sampled-texel upper bound.
+    pub uv_texels: f64,
+    pub textures: u64,
+    pub texels: u64,
+    pub texture_bytes: u64,
+    pub mip_textures: u64,
+    pub mip_levels: u64,
+    pub alpha_zero: u64,
+    pub alpha_partial: u64,
+    pub alpha_full: u64,
+    pub max_texture: [u32; 2],
+}
+impl EvidenceProbe {
+    pub fn record_mesh(&mut self, sorted: bool, vertices: &[crate::StaticVertex], indices: &[u32], tex: [u32; 2]) {
+        self.meshes += 1;
+        if sorted {
+            self.sorted_meshes += 1;
+        } else {
+            self.static_meshes += 1;
+        }
+        self.vertices = self.vertices.saturating_add(vertices.len() as u64);
+        let mut seen = std::collections::HashSet::new();
+        for tri in indices.as_chunks::<3>().0 {
+            self.triangles += 1;
+            let [a, b, c] = *tri;
+            let (Some(va), Some(vb), Some(vc)) = (vertices.get(a as usize), vertices.get(b as usize), vertices.get(c as usize)) else {
+                self.nonfinite += 1;
+                self.degenerate += 1;
+                self.area_buckets[0] += 1;
+                continue;
+            };
+            // exact-duplicate: same three (pos,uv) bit patterns, any order
+            let mut key = [(va.pos.map(f32::to_bits), va.uv.map(f32::to_bits)), (vb.pos.map(f32::to_bits), vb.uv.map(f32::to_bits)), (vc.pos.map(f32::to_bits), vc.uv.map(f32::to_bits))];
+            key.sort();
+            if !seen.insert(key) {
+                self.duplicate += 1;
+            }
+            let ab = [vb.pos[0] - va.pos[0], vb.pos[1] - va.pos[1], vb.pos[2] - va.pos[2]];
+            let ac = [vc.pos[0] - va.pos[0], vc.pos[1] - va.pos[1], vc.pos[2] - va.pos[2]];
+            let cross = [ab[1] * ac[2] - ab[2] * ac[1], ab[2] * ac[0] - ab[0] * ac[2], ab[0] * ac[1] - ab[1] * ac[0]];
+            let area = 0.5 * (cross[0] * cross[0] + cross[1] * cross[1] + cross[2] * cross[2]).sqrt();
+            if !area.is_finite() {
+                self.nonfinite += 1;
+                self.degenerate += 1;
+                self.area_buckets[0] += 1;
+                continue;
+            }
+            let area = f64::from(area);
+            self.world_area += area;
+            if a == b || b == c || a == c || area == 0.0 {
+                self.degenerate += 1;
+            }
+            let bucket = if area == 0.0 {
+                0
+            } else if area < 1e-4 {
+                1
+            } else if area < 1e-3 {
+                2
+            } else if area < 1e-2 {
+                3
+            } else if area < 0.1 {
+                4
+            } else if area < 1.0 {
+                5
+            } else {
+                6
+            };
+            self.area_buckets[bucket] += 1;
+            let uv_cross = (vb.uv[0] - va.uv[0]) * (vc.uv[1] - va.uv[1]) - (vb.uv[1] - va.uv[1]) * (vc.uv[0] - va.uv[0]);
+            if uv_cross.is_finite() {
+                self.uv_texels += 0.5 * f64::from(uv_cross.abs()) * f64::from(tex[0]) * f64::from(tex[1]);
+            }
+        }
+    }
+    pub fn record_texture(&mut self, width: u32, height: u32, rgba: &[u8], mip_levels: u32) {
+        self.textures += 1;
+        let texels = u64::from(width) * u64::from(height);
+        self.texels = self.texels.saturating_add(texels);
+        self.texture_bytes = self.texture_bytes.saturating_add(texels.saturating_mul(4));
+        if mip_levels > 1 {
+            self.mip_textures += 1;
+        }
+        self.mip_levels = self.mip_levels.saturating_add(u64::from(mip_levels));
+        self.max_texture = [self.max_texture[0].max(width), self.max_texture[1].max(height)];
+        for px in rgba.as_chunks::<4>().0 {
+            match px[3] {
+                0 => self.alpha_zero += 1,
+                255 => self.alpha_full += 1,
+                _ => self.alpha_partial += 1,
+            }
+        }
+    }
+    pub fn summary(&self) -> String {
+        let pct = |n: u64| if self.triangles == 0 { 0.0 } else { n as f64 * 100.0 / self.triangles as f64 };
+        format!(
+            "evidence-probe: meshes={} static={} sorted={} vertices={} triangles={} degenerate={} ({:.2}%) duplicate_exact={} ({:.2}%) nonfinite={}\n\
+             evidence-area: world_m2={:.2} buckets[0,<1e-4,<1e-3,<1e-2,<0.1,<1,>=1]={:?} tiny_lt_1e-3={} ({:.2}%) uv_texels_ub={:.0}\n\
+             evidence-texture: textures={} texels={} rgba8_bytes={} mip_textures={} mip_levels={} max={}x{} alpha[0,partial,255]=[{},{},{}] format=Rgba8UnormSrgb",
+            self.meshes,
+            self.static_meshes,
+            self.sorted_meshes,
+            self.vertices,
+            self.triangles,
+            self.degenerate,
+            pct(self.degenerate),
+            self.duplicate,
+            pct(self.duplicate),
+            self.nonfinite,
+            self.world_area,
+            self.area_buckets,
+            self.area_buckets[0] + self.area_buckets[1] + self.area_buckets[2],
+            pct(self.area_buckets[0] + self.area_buckets[1] + self.area_buckets[2]),
+            self.uv_texels,
+            self.textures,
+            self.texels,
+            self.texture_bytes,
+            self.mip_textures,
+            self.mip_levels,
+            self.max_texture[0],
+            self.max_texture[1],
+            self.alpha_zero,
+            self.alpha_partial,
+            self.alpha_full
+        )
+    }
+}
+
 /// Passes to skip, to bisect a slow frame on device. `true` = skip it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PassToggles {
@@ -682,6 +831,8 @@ pub struct PassToggles {
     pub index_width_probe: bool,
     /// Opt-in (ledger 135, Croli Opus): skip zero-weight bone loads in slim skinning.
     pub skin_zero_skip: bool,
+    /// Opt-in (ledger 139): combined evidence capture, see EvidenceProbe.
+    pub evidence_probe: bool,
 }
 
 impl Default for PassToggles {
@@ -747,6 +898,7 @@ impl Default for PassToggles {
             vertex_pack_probe: false,
             index_width_probe: false,
             skin_zero_skip: false,
+            evidence_probe: false,
         }
     }
 }
@@ -819,6 +971,7 @@ impl PassToggles {
                 "vertex_pack_probe" => t.vertex_pack_probe = true,
                 "index_width_probe" => t.index_width_probe = true,
                 "skin_zero_skip" => t.skin_zero_skip = true,
+                "evidence_probe" => t.evidence_probe = true,
                 // (ledger 132, Croli Opus: combined candidate preset; expands only,
                 // active_names shows the real set)
                 "probe_preset" => {
@@ -830,6 +983,7 @@ impl PassToggles {
                     t.index_width_probe = true;
                     t.render_scale_probe = true;
                     t.shadow_picture_probe = true;
+                    t.evidence_probe = true;
                 }
                 "perf_preset" => {
                     t.strip_mega_batches = true;
@@ -940,6 +1094,7 @@ impl PassToggles {
             ("vertex_pack_probe", self.vertex_pack_probe),
             ("index_width_probe", self.index_width_probe),
             ("skin_zero_skip", self.skin_zero_skip),
+            ("evidence_probe", self.evidence_probe),
         ];
         all.iter().filter(|(_, on)| *on).map(|(name, _)| *name).collect()
     }
@@ -1830,6 +1985,7 @@ mod fast_static_cell_ops_toggle_tests {
                 && t.index_width_probe
                 && t.render_scale_probe
                 && t.shadow_picture_probe
+                && t.evidence_probe
         );
         assert!(!t.active_names().contains(&"probe_preset"));
     }
@@ -1840,10 +1996,29 @@ mod fast_static_cell_ops_toggle_tests {
         assert_eq!(PassToggles::parse("all_slim_varyings").unwrap().active_names(), PassToggles::parse(slim).unwrap().active_names());
         let perf = format!("strip_mega_batches,strip_bind_dedup,skinned_pipeline_same_layout,skin_zero_skip,{slim}");
         assert_eq!(PassToggles::parse("perf_preset").unwrap().active_names(), PassToggles::parse(&perf).unwrap().active_names());
-        let probe = "main_character_timestamp_probe,strip_draw_probe,skin_weight_probe,static_vertex_probe,vertex_pack_probe,index_width_probe,render_scale_probe,shadow_picture_probe";
+        let probe = "main_character_timestamp_probe,strip_draw_probe,skin_weight_probe,static_vertex_probe,vertex_pack_probe,index_width_probe,render_scale_probe,shadow_picture_probe,evidence_probe";
         assert_eq!(PassToggles::parse("probe_preset").unwrap().active_names(), PassToggles::parse(probe).unwrap().active_names());
         assert_eq!(PassToggles::parse("perf_preset,probe_preset").unwrap().active_names(), PassToggles::parse("probe_preset,perf_preset").unwrap().active_names());
         assert!(PassToggles::parse("perf_presetz").is_err());
+    }
+
+    #[test]
+    fn evidence_probe_counts() {
+        assert!(!super::PassToggles::default().evidence_probe);
+        assert!(super::PassToggles::parse("evidence_probe").expect("known").evidence_probe);
+        let v = |pos: [f32; 3], uv: [f32; 2]| crate::StaticVertex { pos, uv, color: [1.0; 4], cell: [0.0; 4], normal: [0.0; 4] };
+        let verts = [v([0.0, 0.0, 0.0], [0.0, 0.0]), v([1.0, 0.0, 0.0], [1.0, 0.0]), v([0.0, 1.0, 0.0], [0.0, 1.0])];
+        let mut p = super::EvidenceProbe::default();
+        // one real tri, its exact duplicate (reordered), one degenerate
+        p.record_mesh(false, &verts, &[0, 1, 2, 2, 1, 0, 0, 0, 1], [64, 64]);
+        assert_eq!(p.triangles, 3);
+        assert_eq!(p.duplicate, 1);
+        assert_eq!(p.degenerate, 1);
+        assert_eq!(p.area_buckets[5], 2); // 0.5 m^2 each
+        assert!((p.uv_texels - 4096.0).abs() < 1.0); // 2 * 0.5*64*64
+        p.record_texture(2, 1, &[0, 0, 0, 0, 0, 0, 0, 255], 1);
+        assert_eq!((p.textures, p.texels, p.alpha_zero, p.alpha_full), (1, 2, 1, 1));
+        assert!(p.summary().contains("evidence-probe:"));
     }
 
     #[test]
