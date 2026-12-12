@@ -152,6 +152,17 @@ pub struct VideoInfo {
     pub max_texture: u32,
 }
 
+fn sorted_frame_times(samples: &VecDeque<f32>) -> ([f32; 240], usize) {
+    let mut sorted = [0.0f32; 240];
+    let len = samples.len();
+    debug_assert!(len <= sorted.len(), "frame_tick caps the history at 240 samples");
+    for (out, &sample) in sorted.iter_mut().zip(samples) {
+        *out = sample;
+    }
+    sorted[..len].sort_by(f32::total_cmp);
+    (sorted, len)
+}
+
 impl Debug {
     pub fn new(enabled: bool, models: [usize; 2], stage: usize) -> Self {
         Self {
@@ -339,6 +350,13 @@ impl Debug {
     /// Lines for the enabled overlays (metres, y up).
     pub fn lines(&self, game: &Game) -> Vec<LineVertex> {
         let mut out = Vec::new();
+        self.lines_into(game, &mut out);
+        out
+    }
+
+    /// Append the enabled overlays' lines into `out` (never clears it; the caller
+    /// clears retained scratch before the frame). Exact order/values as [`Self::lines`].
+    pub fn lines_into(&self, game: &Game, out: &mut Vec<LineVertex>) {
         let mut line = |a: Vec3, b: Vec3, c: [f32; 4]| {
             out.push(LineVertex { pos: a.to_array(), color: c });
             out.push(LineVertex { pos: b.to_array(), color: c });
@@ -426,7 +444,6 @@ impl Debug {
                 }
             }
         }
-        out
     }
 
     // ------------------------------------------------------------------ the panel
@@ -436,8 +453,8 @@ impl Debug {
     /// The video statistics in the corner (OPTION > GRAPHICS > STATS, `--stats`, F10): frame rate and times, what
     /// the CPU and the GPU draw, the window, the 3D scene's resolution, the settings, the GPU.
     pub fn video_stats(&self, ctx: &egui::Context, v: &VideoInfo) {
-        let mut sorted: Vec<f32> = self.frame_times.iter().copied().collect();
-        sorted.sort_by(f32::total_cmp);
+        let (mut sorted_storage, sample_count) = sorted_frame_times(&self.frame_times);
+        let sorted = &mut sorted_storage[..sample_count];
         let n = sorted.len().max(1);
         let avg = sorted.iter().sum::<f32>() / n as f32;
         let max = sorted.last().copied().unwrap_or(0.0);
@@ -1007,9 +1024,22 @@ fn paint(
     encoder: &mut wgpu::CommandEncoder,
     target: &wgpu::TextureView,
     screen: &egui_wgpu::ScreenDescriptor,
-) {
+) -> bool {
+    paint_timed(renderer, jobs, device, queue, encoder, target, screen, None)
+}
+
+fn paint_timed(
+    renderer: &mut egui_wgpu::Renderer,
+    jobs: &[egui::ClippedPrimitive],
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    encoder: &mut wgpu::CommandEncoder,
+    target: &wgpu::TextureView,
+    screen: &egui_wgpu::ScreenDescriptor,
+    timestamp_writes: Option<wgpu::RenderPassTimestampWrites<'_>>,
+) -> bool {
     if jobs.is_empty() {
-        return;
+        return false;
     }
     let extra = renderer.update_buffers(device, queue, encoder, jobs, screen);
     if !extra.is_empty() {
@@ -1025,12 +1055,13 @@ fn paint(
                 ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
             })],
             depth_stencil_attachment: None,
-            timestamp_writes: None,
+            timestamp_writes,
             occlusion_query_set: None,
             multiview_mask: None,
         })
         .forget_lifetime();
     renderer.render(&mut pass, jobs, screen);
+    true
 }
 
 impl Overlay for EguiFrame<'_> {
@@ -1038,17 +1069,51 @@ impl Overlay for EguiFrame<'_> {
         self.upload(device, queue);
         // into the 3D scene's target: its pixels are the window's times the render scale
         let screen = egui_wgpu::ScreenDescriptor { size_in_pixels: size, pixels_per_point: self.pixels_per_point * scale };
-        paint(self.under_renderer, &self.under, device, queue, encoder, target, &screen);
+        let _ = paint(self.under_renderer, &self.under, device, queue, encoder, target, &screen);
+    }
+
+    fn draw_under_timed(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &wgpu::TextureView,
+        size: [u32; 2],
+        scale: f32,
+        timestamp_writes: Option<wgpu::RenderPassTimestampWrites<'_>>,
+    ) -> bool {
+        self.upload(device, queue);
+        let screen = egui_wgpu::ScreenDescriptor { size_in_pixels: size, pixels_per_point: self.pixels_per_point * scale };
+        paint_timed(self.under_renderer, &self.under, device, queue, encoder, target, &screen, timestamp_writes)
     }
 
     fn draw(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder, target: &wgpu::TextureView, size: [u32; 2]) {
         self.upload(device, queue);
         let screen = egui_wgpu::ScreenDescriptor { size_in_pixels: size, pixels_per_point: self.pixels_per_point };
-        paint(self.renderer, &self.jobs, device, queue, encoder, target, &screen);
+        let _ = paint(self.renderer, &self.jobs, device, queue, encoder, target, &screen);
         for id in std::mem::take(&mut self.textures.free) {
             self.renderer.free_texture(&id);
             self.under_renderer.free_texture(&id);
         }
+    }
+
+    fn draw_timed(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &wgpu::TextureView,
+        size: [u32; 2],
+        timestamp_writes: Option<wgpu::RenderPassTimestampWrites<'_>>,
+    ) -> bool {
+        self.upload(device, queue);
+        let screen = egui_wgpu::ScreenDescriptor { size_in_pixels: size, pixels_per_point: self.pixels_per_point };
+        let emitted = paint_timed(self.renderer, &self.jobs, device, queue, encoder, target, &screen, timestamp_writes);
+        for id in std::mem::take(&mut self.textures.free) {
+            self.renderer.free_texture(&id);
+            self.under_renderer.free_texture(&id);
+        }
+        emitted
     }
 }
 
@@ -1087,5 +1152,21 @@ mod under_tests {
         assert_eq!(shapes, 1);
         let (none, all) = split_under(ctx.tessellate(Vec::new(), 1.0));
         assert!(none.is_empty() && all.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod frame_time_tests {
+    #[test]
+    fn stack_sorted_frame_samples_match_the_previous_vec_sort() {
+        let samples = std::collections::VecDeque::from([16.7, 33.0, 8.2, 16.7]);
+        let mut expected: Vec<_> = samples.iter().copied().collect();
+        expected.sort_by(f32::total_cmp);
+        let (actual_storage, len) = super::sorted_frame_times(&samples);
+        assert_eq!(&actual_storage[..len], expected);
+
+        let (empty, len) = super::sorted_frame_times(&Default::default());
+        assert!(empty[..len].is_empty());
+        assert_eq!(len, 0);
     }
 }

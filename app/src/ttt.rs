@@ -268,6 +268,29 @@ impl Data {
             .unwrap_or_default()
             .to_string()
     }
+
+    fn picture_ref(&self, path: &[&str]) -> &str {
+        path.iter()
+            .fold(&self.raw, |v, k| match k.parse::<usize>() {
+                Ok(i) => &v[i],
+                Err(_) => &v[*k],
+            })
+            .as_str()
+            .unwrap_or_default()
+    }
+
+    fn picture_index_ref(&self, path: &[&str], index: usize) -> &str {
+        path.iter().fold(&self.raw, |v, k| match k.parse::<usize>() {
+            Ok(i) => &v[i],
+            Err(_) => &v[*k],
+        })[index]
+            .as_str()
+            .unwrap_or_default()
+    }
+
+    fn name_ref(&self, model: usize) -> Option<&str> {
+        self.selections.get(&model).and_then(|&s| self.raw["select"]["quick"]["names"]["texts"][s].as_str())
+    }
 }
 
 /// The sound id the front end plays for `role` (roster.json `front_end.sounds`: FRONTEND.md 9).
@@ -394,6 +417,13 @@ pub fn progress() -> Progress {
     PROGRESS.lock().map_or_else(|e| e.into_inner().clone(), |p| p.clone())
 }
 
+fn with_progress<R>(f: impl FnOnce(&Progress) -> R) -> R {
+    match PROGRESS.lock() {
+        Ok(p) => f(&p),
+        Err(e) => f(&e.into_inner()),
+    }
+}
+
 pub fn set_progress(p: Progress) {
     match PROGRESS.lock() {
         Ok(mut g) => *g = p,
@@ -507,6 +537,10 @@ pub type Members = [[(i32, i32, i32); 2]; 2];
 
 /// One side's fighters: (roster index, costume).
 pub type Team = Vec<(usize, usize)>;
+
+fn shown_rows(picks: &[(usize, usize)], hover: Option<usize>) -> impl Iterator<Item = (usize, Option<usize>)> + '_ {
+    picks.iter().map(|&(i, costume)| (i, Some(costume))).chain(hover.map(|i| (i, None)))
+}
 
 /// A mode's run: who fights, the ladder, the score.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -1114,9 +1148,8 @@ impl Select {
         free.get(at % free.len().max(1)).copied()
     }
 
-    /// Side `k`'s characters shown: its picks (roster index, costume), then the one under its cursor (costume None).
-    fn shown(&self, d: &Data, roster: &Roster, p: &Progress, k: usize) -> Vec<(usize, Option<usize>)> {
-        let Some(side) = self.sides.get(k) else { return vec![] };
+    fn shown_hover(&self, d: &Data, roster: &Roster, p: &Progress, k: usize) -> Option<usize> {
+        let side = self.sides.get(k)?;
         let hover = (!side.done)
             .then(|| d.slots.get(side.cursor))
             .flatten()
@@ -1126,16 +1159,18 @@ impl Select {
             })
             .and_then(|c| roster.index_of(c))
             .filter(|i| !side.picks.iter().any(|q| q.0 == *i));
-        side.picks.iter().map(|q| (q.0, Some(q.1))).chain(hover.map(|i| (i, None))).collect()
+        hover
     }
 
-    /// The 3D characters standing now (FRONTEND.md 9): per side its last two of [`Select::shown`], as (slot = side + 2
+    /// The 3D characters standing now (FRONTEND.md 9): per side its last two shown rows, as (slot = side + 2
     /// * member, model record, picked).
     pub fn posers(&self, d: &Data, roster: &Roster, p: &Progress) -> Vec<(usize, usize, bool)> {
         let mut out = vec![];
         for k in (0..2).filter(|&k| self.sides[k].player.is_some()) {
-            let list = self.shown(d, roster, p, k);
-            for (j, &(i, costume)) in list.iter().skip(list.len().saturating_sub(2)).enumerate() {
+            let side = &self.sides[k];
+            let hover = self.shown_hover(d, roster, p, k);
+            let len = side.picks.len() + usize::from(hover.is_some());
+            for (j, (i, costume)) in shown_rows(&side.picks, hover).skip(len.saturating_sub(2)).enumerate() {
                 if let Some(&record) = roster.characters.get(i).and_then(|c| c.costumes.get(costume.unwrap_or(0)).or(c.costumes.first())) {
                     out.push((k + 2 * j, record, costume.is_some()));
                 }
@@ -2269,6 +2304,14 @@ fn music(d: &Data) -> Vec<(usize, String)> {
     list.iter().filter_map(|m| Some((m["bgm"].as_u64().filter(|&b| b != 254)? as usize, m["name"].as_str().unwrap_or_default().to_string()))).collect()
 }
 
+fn music_track(d: &Data, index: usize) -> Option<(usize, &str)> {
+    music_track_at(d.endings.as_ref()?.raw["theater"]["music"].as_array()?, index)
+}
+
+fn music_track_at(tracks: &[Value], index: usize) -> Option<(usize, &str)> {
+    tracks.iter().filter_map(|m| Some((m["bgm"].as_u64().filter(|&b| b != 254)? as usize, m["name"].as_str().unwrap_or_default()))).nth(index)
+}
+
 /// The stage select's rows shown at once.
 const STAGE_ROWS: usize = 11;
 
@@ -2999,7 +3042,6 @@ fn draw_select(painter: &egui::Painter, v: &View, art: &Art, d: &Data, roster: &
     // (a pick's costume's: Kuma's PANDA; one under the cursor its costume 0's)
     let model = |(i, costume): (usize, usize)| roster.characters.get(i).and_then(|c| c.costumes.get(costume)).copied();
     let picked = |q: (usize, usize)| model(q).map_or(body(q.0), |m| d.body(m, body(q.0)));
-    let shown = |k: usize| -> Vec<usize> { s.shown(d, roster, p, k).into_iter().map(|(i, c)| c.map_or(first_body(d, body(i)), |c| picked((i, c)))).collect() };
     // (the 3D characters stand in front of the lightning, behind the rest)
     crate::debug::mark_under(painter);
     let frame = sel["frame"]["picture"].as_str().unwrap_or_default();
@@ -3024,15 +3066,15 @@ fn draw_select(painter: &egui::Painter, v: &View, art: &Art, d: &Data, roster: &
             for m in 0..members {
                 let (x, y) = (num(&f["x"][2 * k + m]), num(&f["y"]));
                 let (file, level, grey) = match (side.picks.get(m), quick_hover(d, roster, p, s, k)) {
-                    (Some(q), _) => (d.picture(&["select", "faces", &picked(*q).to_string()]), 128.0, Some(num(&fr["picked"]))),
+                    (Some(q), _) => (d.picture_index_ref(&["select", "faces"], picked(*q)), 128.0, Some(num(&fr["picked"]))),
                     (None, Some(Some(c))) if m == n => {
                         let same = side.picks.first().is_some_and(|q| body(q.0) == c);
-                        (d.picture(&["select", "faces", &first_body(d, c).to_string()]), if same { num(&fr["same"]) } else { 128.0 }, Some(pulse))
+                        (d.picture_index_ref(&["select", "faces"], first_body(d, c)), if same { num(&fr["same"]) } else { 128.0 }, Some(pulse))
                     }
-                    (None, Some(None)) if m == n => (d.picture(&["select", "random_face"]), 128.0, Some(pulse)),
-                    _ => (d.picture(&["select", "random_face"]), 128.0, None),
+                    (None, Some(None)) if m == n => (d.picture_ref(&["select", "random_face"]), 128.0, Some(pulse)),
+                    _ => (d.picture_ref(&["select", "random_face"]), 128.0, None),
                 };
-                lit(painter, v, art, &file, [x, y, size, size], level);
+                lit(painter, v, art, file, [x, y, size, size], level);
                 for b in fr["bars"].as_array().into_iter().flatten().filter(|_| grey.is_some()) {
                     let g = Color32::from_gray(grey.unwrap_or(0.0) as u8);
                     let [rx, ry, rw, rh] = sv([x + num(&b[0]), y + num(&b[1]), num(&b[2]), num(&b[3])]);
@@ -3050,9 +3092,9 @@ fn draw_select(painter: &egui::Painter, v: &View, art: &Art, d: &Data, roster: &
             continue;
         }
         let mut face = match slot.character {
-            None => d.picture(&["select", "random_face"]),
-            Some(c) if d.selectable(p.stage, c) && roster.by_id(c).is_some() => d.picture(&["select", "faces", &first_body(d, c).to_string()]),
-            Some(_) => d.picture(&["select", "locked_face"]),
+            None => d.picture_ref(&["select", "random_face"]),
+            Some(c) if d.selectable(p.stage, c) && roster.by_id(c).is_some() => d.picture_index_ref(&["select", "faces"], first_body(d, c)),
+            Some(_) => d.picture_ref(&["select", "locked_face"]),
         };
         let mut l = level("normal");
         if let Some(j) = (0..2).find(|&j| s.sides[j].player.is_some() && !s.sides[j].done && s.sides[j].cursor == k) {
@@ -3061,28 +3103,27 @@ fn draw_select(painter: &egui::Painter, v: &View, art: &Art, d: &Data, roster: &
                 l = level("picked");
             }
             if let (None, Some(c)) = (slot.character, s.roll(d, roster, p, j)) {
-                face = d.picture(&["select", "faces", &first_body(d, c).to_string()]);
+                face = d.picture_index_ref(&["select", "faces"], first_body(d, c));
             }
         }
-        lit(painter, v, art, &face, [slot.x, slot.y + dy, size, size], l);
+        lit(painter, v, art, face, [slot.x, slot.y + dy, size, size], l);
     }
     for k in (0..2).filter(|&k| s.sides[k].player.is_some()) {
-        let list = shown(k);
+        let side = &s.sides[k];
+        let hover = s.shown_hover(d, roster, p, k);
+        let list_len = side.picks.len() + usize::from(hover.is_some());
         // QUICK SELECT: no plates but the members' names at the lines' points (0x3BEAB0), side 0's ending there, side
         // 1's from there; the member being picked blinking, the cursor on the first pick's character SELECTED
         if quick {
             let (q, nm) = (&sel["quick"], &sel["quick"]["names"]);
-            let side = &s.sides[k];
             let one = matches!(s.mode, ONE_ARCADE | ONE_VS);
-            let name = |c: usize| nm["texts"][c * 8].as_str().unwrap_or_default().to_string();
+            let name = |c: usize| nm["texts"][c * 8].as_str().unwrap_or_default();
             let picking = if s.frame & int(&nm["blink"][0]) as u32 == 0 { int(&nm["blink"][1]) } else { int(&nm["colour"]) };
             for m in 0..if one { 1 } else { 2 } {
                 let next = m == side.picks.len();
                 let (text, colour) = match (side.picks.get(m), quick_hover(d, roster, p, s, k)) {
-                    (Some(q), _) => (model(*q).and_then(|m| d.name(m)).unwrap_or_else(|| name(body(q.0))), int(&nm["colour"])),
-                    (None, Some(Some(c))) if next && m == 1 && side.picks.first().is_some_and(|q| body(q.0) == c) => {
-                        (nm["selected"][0].as_str().unwrap_or_default().to_string(), int(&nm["selected"][1]))
-                    }
+                    (Some(q), _) => (model(*q).and_then(|m| d.name_ref(m)).unwrap_or_else(|| name(body(q.0))), int(&nm["colour"])),
+                    (None, Some(Some(c))) if next && m == 1 && side.picks.first().is_some_and(|q| body(q.0) == c) => (nm["selected"][0].as_str().unwrap_or_default(), int(&nm["selected"][1])),
                     (None, Some(Some(c))) if next => (name(c), picking),
                     (None, Some(None)) if next => match s.roll(d, roster, p, k) {
                         Some(c) => (name(c), picking),
@@ -3092,15 +3133,15 @@ fn draw_select(painter: &egui::Painter, v: &View, art: &Art, d: &Data, roster: &
                 };
                 let pt = &q["lines"][k + 2 * m];
                 let (size, y) = (num(&nm["size"]), num(&pt[1]) + if one { num(&q["one_on_one_dy"]) } else { 0.0 });
-                let w = chrome(&painter.with_clip_rect(Rect::NOTHING), v, art, d, &text, 0.0, 0.0, None, size);
+                let w = chrome(&painter.with_clip_rect(Rect::NOTHING), v, art, d, text, 0.0, 0.0, None, size);
                 let x = if k == 0 { num(&pt[0]) - w } else { num(&pt[0]) };
-                chrome(painter, v, art, d, &text, x, y, Some(colour), size);
+                chrome(painter, v, art, d, text, x, y, Some(colour), size);
             }
         }
         let plates = if quick { 0 } else { sel["plates"][k].as_array().map_or(0, Vec::len) };
-        for (j, &b) in list.iter().skip(list.len().saturating_sub(plates)).enumerate() {
+        for (j, b) in shown_rows(&side.picks, hover).map(|(i, costume)| costume.map_or(first_body(d, body(i)), |costume| picked((i, costume)))).skip(list_len.saturating_sub(plates)).enumerate() {
             let at = &sel["plates"][k][j];
-            sprite(painter, v, art, &d.picture(&["hud", "plates", &b.to_string(), "picture"]), num(&at[0]), num(&at[1]), Color32::WHITE);
+            sprite(painter, v, art, d.raw["hud"]["plates"][b]["picture"].as_str().unwrap_or_default(), num(&at[0]), num(&at[1]), Color32::WHITE);
         }
         // "1ST" while the side has no pick (0x3CC660), "2ND" once `second_after` frames after a pick passed while
         // its partner's place stands nobody (0x3CB4B4); neither in 1 ON 1 (modes 5, 6; 1ST shows in 6); the number
@@ -3109,7 +3150,7 @@ fn draw_select(painter: &egui::Painter, v: &View, art: &Art, d: &Data, roster: &
         let side = &s.sides[k];
         let first = side.picks.is_empty() && s.mode != ONE_ARCADE;
         let second =
-            !side.picks.is_empty() && !matches!(s.mode, ONE_ARCADE | ONE_VS) && s.frame >= side.since + int(&o["second_after"]) as u32 && list.len() <= side.picks.len() && o["second"].is_string();
+            !side.picks.is_empty() && !matches!(s.mode, ONE_ARCADE | ONE_VS) && s.frame >= side.since + int(&o["second_after"]) as u32 && list_len <= side.picks.len() && o["second"].is_string();
         // (none with QUICK SELECT: 0x3CC654)
         if !side.done && (first || second) && !quick {
             let text = if first { o["text"].as_str() } else { o["second"].as_str() }.unwrap_or_default();
@@ -3140,8 +3181,8 @@ fn draw_select(painter: &egui::Painter, v: &View, art: &Art, d: &Data, roster: &
         let (Some(player), false, Some(slot)) = (side.player, side.done, d.slots.get(side.cursor)) else { continue };
         let (x, y) = (slot.x, slot.y + dy);
         lit(painter, v, art, sel["cursors"][k].as_str().unwrap_or_default(), [x + num(&r[0]), y + num(&r[1]), num(&r[2]), num(&r[3])], level);
-        let tag = if player == k { d.picture(&["select", "tags", &k.to_string()]) } else { d.picture(&["select", "tags", "6"]) };
-        sprite(painter, v, art, &tag, x + num(&sel["tag_dx"][k]), y + num(&sel["tag_dy"]), Color32::WHITE);
+        let tag = d.picture_index_ref(&["select", "tags"], if player == k { k } else { 6 });
+        sprite(painter, v, art, tag, x + num(&sel["tag_dx"][k]), y + num(&sel["tag_dy"]), Color32::WHITE);
     }
     // the side nobody plays: INSERT COIN, or the credits, while the frame has `show_mask`'s bits (`select.insert`, from
     // its left at x minus `measure` a letter halved)
@@ -3222,40 +3263,328 @@ type Body = (usize, Arc<kumite_assets::Character>, [usize; 2], f32, Option<f32>,
 pub struct Posers {
     pub shown: Vec<Poser>,
     loaded: Vec<Body>,
+    /// The movesets index, read once per select visit: `load` used to re-read +
+    /// re-parse `gamedata/movesets/index.json` for every character (its motion
+    /// scale and hands file). `None` = not read yet; `Some(None)` = read and
+    /// missing/unparsable (an older pack's: the defaults apply).
+    moveset_index: Option<Option<Arc<kumite_sim::data::MovesetIndex>>>,
+    /// The background loader for characters the cursor is about to reach (round 23): one
+    /// worker thread parses them while the user is still on the select, so moving to one
+    /// does not stall the frame for 1.0-1.8 s (the select-load phase, all Phase 1 CPU parse
+    /// — select-gpu is ~0 ms, so only Phase 1 is preloaded). Keyed by model record; a
+    /// finished body is moved into `loaded` by `step`.
+    preload: crate::preload::Preloader<usize, anyhow::Result<Body>>,
+    /// Records whose preload failed or panicked this visit (round 28, DeepSeek reply #4):
+    /// not re-requested until the next visit (`Posers` is reset per visit), so a broken
+    /// record cannot spin a request every frame.
+    failed: std::collections::HashSet<usize>,
+    /// `step`'s phase timing window (round 29); `None` until the first step.
+    timing: Option<StepTiming>,
+    /// The keep-apart shift worker (round 30, DeepSeek reply #6): the bars build
+    /// over ~100k room cells cost 0.55-1.27 s on the main thread per landing, so
+    /// `compute_shifts` runs here and the exact shift snaps in on drain. One more
+    /// idle worker thread beside `preload`'s. Wasm has no threads: the job runs
+    /// inside `poll_one`, one per frame, blocking like the old synchronous call.
+    shift_worker: crate::preload::Preloader<ShiftKey, (Vec<(usize, glam::Vec3)>, KeepApartStats)>,
+    /// Exact shifts by shown-set key, this visit only (dies with `Posers`).
+    shift_cache: std::collections::HashMap<ShiftKey, (Vec<(usize, glam::Vec3)>, KeepApartStats)>,
+    /// The key the worker is computing for the current shown set, if any.
+    shift_target: Option<ShiftKey>,
+    /// The key whose exact shifts are currently applied to `shown`.
+    shift_applied: Option<ShiftKey>,
+    /// When the pending shift job was requested (worker ms is request->drain,
+    /// queue wait included).
+    shift_requested_at: Option<web_time::Instant>,
+    /// Each slot's last shift, exact or approximate: while a job is pending the
+    /// slot stands at its last shift instead of jumping to zero, and the exact
+    /// shift snaps in when the job lands. Saved from `shown` at every step
+    /// start, before the retain/rebuild can drop or zero a poser.
+    last_shift: std::collections::HashMap<usize, glam::Vec3>,
+}
+
+/// What a keep-apart shift is a pure function of: the camera eye and, per shown
+/// poser, its slot, its place matrix and its room. The room is named by its
+/// `Arc` pointer — safe against ABA only because `loaded` retains every room
+/// `Arc` for the whole visit and the cache dies with `Posers`, so a pointer in a
+/// key can never be freed and reused by a different room while the key lives.
+/// Do not let the cache outlive `Posers`.
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct ShiftKey {
+    eye: [u32; 3],
+    entries: Vec<(usize, [u32; 16], usize)>,
+}
+
+/// What one `keep_apart` weighed, for `step`'s timing line.
+#[derive(Clone, Copy, Default)]
+struct KeepApartStats {
+    pairs: usize,
+    iterations: usize,
+    room_cells: usize,
+}
+
+/// What one `update_shifts` did, for `step`'s timing window.
+#[derive(Clone, Copy, Default)]
+struct ShiftUpdate {
+    stats: KeepApartStats,
+    /// A new shown set was scheduled or served from cache this step.
+    triggered: bool,
+    hit: bool,
+    miss: bool,
+}
+
+/// `step`'s phase times over a window of about a second (round 29: which phase of the
+/// select step blocks — drain, build, neighbours, keep-apart or hands — measured before
+/// more optimisation is guessed at). Microseconds summed over the window's frames; the
+/// keep-apart counts over its moved frames.
+#[derive(Default)]
+struct StepTiming {
+    since: Option<web_time::Instant>,
+    frames: u32,
+    moved: u32,
+    drain_us: u64,
+    build_us: u64,
+    neighbours_us: u64,
+    keep_apart_us: u64,
+    keep_apart_max_us: u64,
+    hands_us: u64,
+    pairs: u64,
+    iterations: u64,
+    room_cells: u64,
+    shown: usize,
+    /// Round 30 select-shift counters over the window.
+    shift_hits: u64,
+    shift_misses: u64,
+    shift_done: u64,
+    shift_worker_us: u64,
+}
+
+/// The per-character values `load_body` reads from the select JSON, owned so a background
+/// job can load the body without borrowing `Data` (round 23: the select Preloader).
+#[derive(Clone, Debug)]
+struct SelectLoad {
+    /// `select.models.motions[id]` (the motion names; the copier's stand-in resolved).
+    names: Value,
+    /// `motions[id]` was null and `id` is the copier (Mokujin stands as another fighter).
+    copier: bool,
+    /// `select.models.heights[id]`.
+    height: Option<f32>,
+    /// `select.models.scales[id]` / 4096.
+    scale: f32,
+    /// `select.models.ops[id]` (the two clips' timed ops).
+    ops: [Vec<[u32; 3]>; 2],
+    /// The moveset entry for `record` (its motion scale and hands file), if the index has it.
+    entry: Option<kumite_sim::data::ModelEntry>,
+}
+
+/// The per-character select values, extracted from the select JSON (`d.raw["select"]`) and
+/// the moveset index. The caller resolves the moveset once (it is cached in `Posers`), so
+/// a background job gets everything it needs as owned values.
+fn select_load(select: &Value, moveset: Option<&kumite_sim::data::MovesetIndex>, record: usize, id: usize) -> SelectLoad {
+    let motions = &select["models"]["motions"];
+    let copier = motions[id].is_null() && id as i64 == kumite_game::COPIER;
+    let names = if copier { motions[kumite_game::COPY_DEFAULT as usize].clone() } else { motions[id].clone() };
+    let height = select["models"]["heights"][id].as_f64().map(|h| h as f32);
+    let scale = select["models"]["scales"][id].as_f64().map_or(1.0, |s| s as f32 / 4096.0);
+    let ops = &select["models"]["ops"][id];
+    let ops: [Vec<[u32; 3]>; 2] = std::array::from_fn(|k| serde_json::from_value(ops[k].clone()).unwrap_or_default());
+    let entry = moveset.and_then(|i| i.models.iter().find(|m| m.model_record == record).cloned());
+    SelectLoad { names, copier, height, scale, ops, entry }
+}
+
+/// Load one select body: the character GLB, its two select motion GLBs, the lift sweep, the
+/// room and the hands. Pure (no `Posers` state): the caller resolves the select values and
+/// the moveset entry, so a background Preloader job can call it with owned inputs. (Round 23:
+/// this is `Posers::load`'s body, moved out verbatim — the synchronous path calls it too.)
+fn load_body(assets: &kumite_assets::Assets, inputs: SelectLoad, record: usize, id: usize) -> anyhow::Result<Body> {
+    let SelectLoad { names, copier, height, scale, ops, entry } = inputs;
+    // (Mokujin has none: the PS2 never stands him on the select, FRONTEND.md 3; here he stands as the fighter he
+    // is until his fight's first draw, 0x8002A40C)
+    let mut ch = assets.character(record)?;
+    ch.select_look();
+    let mut clip = |k: usize| -> anyhow::Result<usize> {
+        let name = names[k].as_str().ok_or_else(|| anyhow::anyhow!("no select motions for character {id}"))?;
+        if ch.clip(name).is_none() {
+            // (a plain clip name only: one with a folder in it would read outside `motions/`)
+            anyhow::ensure!(std::path::Path::new(name).file_name() == Some(name.as_ref()), "a motion that is not a plain name: {name:?}");
+            ch.add_motions(&kumite_fs::read(&assets.root.join("motions").join(format!("{name}.glb")))?)?;
+        }
+        ch.clip(name).ok_or_else(|| anyhow::anyhow!("motions/{name}.glb holds no clip {name}"))
+    };
+    let clips = [clip(0)?, clip(1)?];
+    // (a third value, the Tekken 3 crossover's: the height its standing clip's top is lifted to, so a body shorter
+    // than Tekken Tag's (Gon) is in the picture; Tekken Tag's own stand on the floor)
+    let lift = names[2].as_f64().map_or(0.0, |h| {
+        let frames = ch.clips.get(clips[0]).map_or(0, |c| c.frames);
+        let top = (0..frames).flat_map(|f| ch.pose(clips[0], f, false)).map(|m| m.w_axis.y * 1000.0).fold(0.0, f32::max);
+        (h as f32 - top).max(0.0)
+    });
+    // (the body's height on the select by character, 0x437DE8)
+    // (its model's motion scale, player +0x500, and the select's scale by character, 0x437DA0; an older pack's: 1)
+    let motion = entry.as_ref().and_then(|e| e.motion_scale).unwrap_or(4096);
+    let size = [motion as f32 / 4096.0, scale];
+    let room = Arc::new(room(&ch, clips, size));
+    // (the hands' poses and the clips' timed ops; an older pack's: the fingers as bound)
+    let fingers = entry.and_then(|e| {
+        let h = e.hands.as_ref()?;
+        ch.add_motions(&kumite_fs::read(&assets.root.join("characters").join(&h.file)).ok()?).ok()?;
+        Some((Arc::new(kumite_game::hands::Poses::new(&ch, h)?), Arc::new(ops)))
+    });
+    // (Mokujin's stick and blades as in his fight as that fighter)
+    let hidden = Arc::new(if copier { kumite_game::copy_hidden(&ch, kumite_game::COPY_DEFAULT) } else { Vec::new() });
+    Ok((record, Arc::new(ch), clips, lift, height, size, room, fingers, hidden))
 }
 
 /// The cells (metres) a body's room is counted in.
 const ROOM_CELL: f32 = 0.1;
 
+/// The most a room may grow by dilation, in cells (round 11: a clip travelling further falls
+/// back to the per-frame room instead of growing past this).
+const ROOM_GROW_CAP: i32 = 32;
+
+/// The quarter metre of slack in cells, for a limb turning about a joint that stays put; the
+/// per-frame fallback dilates by this after skinning every frame.
+const ROOM_SLACK_CELLS: i32 = (0.25 / ROOM_CELL) as i32 + 1;
+
+/// Whether `request_body` should enqueue a preload for `record` (round 28).
+fn should_request(record: usize, loaded: &std::collections::HashSet<usize>, failed: &std::collections::HashSet<usize>, pending: bool) -> bool {
+    !loaded.contains(&record) && !failed.contains(&record) && !pending
+}
+
+/// The keep-apart shifts for one shown set, as a pure function (round 30): each
+/// poser's slot, place matrix and room, and the camera eye. The same sort, bars
+/// and eight-jump accumulation the synchronous `keep_apart` ran — moved out so a
+/// worker thread can run it. Returns each slot's shift in camera-out order.
+/// No AABB disjoint-skip: separation along the sight line does not make the bars
+/// empty (shifting back up to `BARS_LEN * STEP` can bring a room into a nearer
+/// one); only perpendicular separation proves that, and the worker pays the
+/// full count anyway.
+fn compute_shifts(eye: glam::Vec3, inputs: Vec<(usize, glam::Mat4, Arc<Vec<glam::Vec3>>)>) -> (Vec<(usize, glam::Vec3)>, KeepApartStats) {
+    let sight = |at: glam::Mat4| (at.w_axis.truncate() - eye) * glam::Vec3::new(1.0, 0.0, 1.0);
+    let mut inputs = inputs;
+    inputs.sort_by(|a, b| sight(a.1).length().total_cmp(&sight(b.1).length()).then(a.0.cmp(&b.0)));
+    let mut stats = KeepApartStats::default();
+    let mut rooms: Vec<Vec<glam::Vec3>> = vec![];
+    let mut shifts = Vec::with_capacity(inputs.len());
+    for (slot, at, room) in &inputs {
+        let way = sight(*at).normalize_or_zero();
+        let base: Vec<glam::Vec3> = room.iter().map(|&c| at.transform_point3(c)).collect();
+        stats.room_cells += base.len();
+        stats.pairs += rooms.len();
+        let bars: Vec<Vec<i32>> = rooms.iter().map(|r| barred_units(r, &base, way, ROOM_REACH)).collect();
+        // (a step back from one may go into another: again until clear of all, a few times at most)
+        let mut shift_units = 0usize;
+        let mut shift = glam::Vec3::ZERO;
+        for _ in 0..8 {
+            stats.iterations += 1;
+            let need = bars.iter().map(|b| first_free_units(b, shift_units)).max().unwrap_or(0);
+            if need == 0 {
+                break;
+            }
+            shift_units += need;
+            // (accumulated jump by jump, as the old loop did: one final
+            // `way * (units * STEP)` rounds a ULP differently)
+            shift += way * (need as f32 * STEP);
+        }
+        shifts.push((*slot, shift));
+        rooms.push(base.iter().map(|&c| c + shift).collect());
+    }
+    (shifts, stats)
+}
+
 impl Posers {
     /// One frame of the select `s`: who stands where (a new one, or one just picked, from its first frame), then a frame
-    /// on.
+    /// on. (Round 28, DeepSeek reply #4, candidate (b): a miss never loads synchronously —
+    /// the slot's old poser stays on screen while the wanted record loads on the worker,
+    /// so selecting the second character no longer hitches the frame to 1-3 fps. The first
+    /// character of a visit is blank until its body drains instead of hitching; `loaded`
+    /// stays per-visit, no cross-visit retention without a memory cap.)
     pub fn step(&mut self, assets: &kumite_assets::Assets, d: &Data, roster: &Roster, s: &Select) {
+        // (the phase marks, round 29: six `Instant::now` a step, ~100 ns, always on — the
+        // window's line is logged only when a frame in it moved, so an idle select is silent)
+        let mut timing = self.timing.take().unwrap_or_default();
+        let us = |from: web_time::Instant, to: web_time::Instant| (to.duration_since(from).as_secs_f64() * 1e6) as u64;
+        // (round 30: each slot's shift as it stands, before the retain/rebuild
+        // below can drop a poser or push a fresh one at zero — the approximate
+        // shift a slot stands at while its exact one is computed off-thread)
+        for p in &self.shown {
+            self.last_shift.insert(p.slot, p.shift);
+        }
+        let t0 = web_time::Instant::now();
+        self.drain_preloads();
+        let drained = self.drain_shifts();
+        timing.iterations += drained.0 as u64;
+        timing.shift_done += drained.1;
+        timing.shift_worker_us += drained.2;
+        let t1 = web_time::Instant::now();
+        timing.drain_us += us(t0, t1);
+
         let progress = &if s.online.is_some() { Progress::online() } else { progress() };
         let wanted = if d.raw["select"]["models"].is_object() && !quick_select(d, progress) { s.posers(d, roster, progress) } else { vec![] };
+
+        let loaded_records: std::collections::HashSet<usize> = self.loaded.iter().map(|b| b.0).collect();
+
+        // Keep a slot's old poser while its wanted record is still loading. If the wanted
+        // record is already loaded, drop the old poser and rebuild it below from `loaded`.
+        // If the slot is no longer wanted at all, drop it. (A failed record never loads,
+        // so its slot keeps the old poser for the visit — better than a hitch or a blank;
+        // the drain already logged the failure.)
         let before = self.shown.len();
-        self.shown.retain(|m| wanted.iter().any(|w| w.0 == m.slot && w.1 == m.record));
+        self.shown.retain(|m| wanted.iter().any(|&(slot, record, _)| slot == m.slot && (record == m.record || !loaded_records.contains(&record))));
         let mut moved = self.shown.len() != before;
-        for (slot, record, picked) in wanted {
-            match self.shown.iter_mut().find(|m| m.slot == slot) {
-                Some(m) if m.picked != picked => (m.picked, m.frame) = (picked, 0),
-                Some(_) => {}
-                None => {
-                    let id = roster.characters.iter().find(|c| c.costumes.contains(&record)).map_or(0, |c| c.id);
-                    match self.load(assets, d, record, id) {
-                        Ok((_, character, clips, lift, height, size, room, fingers, hidden)) => {
-                            let hands = Default::default();
-                            self.shown.push(Poser { slot, record, picked, character, clips, lift, height, size, room, fingers, hidden, hands, shift: glam::Vec3::ZERO, frame: 0 });
-                            moved = true;
-                        }
-                        Err(e) => log::warn!("select model {record}: {e:#}"),
+
+        let moveset = self.moveset_index(assets);
+
+        for &(slot, record, picked) in &wanted {
+            let existing = self.shown.iter().position(|m| m.slot == slot);
+            if let Some(idx) = existing {
+                if self.shown[idx].record == record {
+                    if self.shown[idx].picked != picked {
+                        self.shown[idx].picked = picked;
+                        self.shown[idx].frame = 0;
                     }
+                    continue;
+                }
+                // Different record for this slot: the old poser is only still here if the
+                // new record is not loaded yet (retain above). Keep it and request.
+                if !loaded_records.contains(&record) {
+                    self.request_body(assets, d, roster, moveset.as_deref(), record);
+                    continue;
                 }
             }
+
+            if let Some((_, character, clips, lift, height, size, room, fingers, hidden)) = self.loaded.iter().find(|b| b.0 == record).cloned() {
+                let hands = Default::default();
+                self.shown.push(Poser { slot, record, picked, character, clips, lift, height, size, room, fingers, hidden, hands, shift: glam::Vec3::ZERO, frame: 0 });
+                moved = true;
+            } else {
+                // Miss: request async, never load synchronously.
+                self.request_body(assets, d, roster, moveset.as_deref(), record);
+            }
         }
-        if moved {
-            self.keep_apart(d, s.mode);
+
+        let t2 = web_time::Instant::now();
+        timing.build_us += us(t1, t2);
+        self.preload_neighbours(assets, d, roster, s, &wanted);
+        let t3 = web_time::Instant::now();
+        timing.neighbours_us += us(t2, t3);
+        // (round 30: keep-apart off the main thread. Checked every step, not only
+        // when `moved` — a mode change moves every place without moving the shown
+        // set, and a stale pending job must never apply to a changed set. The
+        // keep-apart timing below is now the schedule cost; the worker's time is
+        // in the select-shift line. Pairs/room cells are filled at schedule time,
+        // iterations when the job lands or from the cache on a hit.)
+        let update = self.update_shifts(d, s.mode);
+        if moved || update.triggered {
+            timing.moved += 1;
+            timing.pairs += update.stats.pairs as u64;
+            timing.iterations += update.stats.iterations as u64;
+            timing.room_cells += update.stats.room_cells as u64;
         }
+        timing.shift_hits += u64::from(update.hit);
+        timing.shift_misses += u64::from(update.miss);
+        let t4 = web_time::Instant::now();
+        timing.keep_apart_us += us(t3, t4);
+        timing.keep_apart_max_us = timing.keep_apart_max_us.max(us(t3, t4));
         for m in &mut self.shown {
             m.frame += 1;
             // (the hands as a fight moves them, 0x3AEA40 -> 0x372BD0: the load's ease, then the clip's ops at its frame)
@@ -3266,82 +3595,312 @@ impl Posers {
                 m.hands.step(poses, Default::default(), now);
             }
         }
+        let t5 = web_time::Instant::now();
+        timing.hands_us += us(t4, t5);
+        timing.frames += 1;
+        timing.shown = self.shown.len();
+        let since = *timing.since.get_or_insert(t5);
+        if since.elapsed() >= web_time::Duration::from_secs(1) {
+            if timing.shift_hits + timing.shift_misses + timing.shift_done > 0 {
+                log::info!(
+                    "select-shift over {} frames: {} cache hits, {} misses to the worker, {} landed, worker {:.1} ms avg (request to drain, queue wait included); {} pending",
+                    timing.frames,
+                    timing.shift_hits,
+                    timing.shift_misses,
+                    timing.shift_done,
+                    if timing.shift_done > 0 { timing.shift_worker_us as f64 / 1000.0 / timing.shift_done as f64 } else { 0.0 },
+                    usize::from(self.shift_target.is_some()),
+                );
+            }
+            if timing.moved > 0 {
+                let frames = timing.frames.max(1) as f64;
+                let moved = timing.moved as f64;
+                let ms = |total: u64| total as f64 / 1000.0 / frames;
+                log::info!(
+                    "select-step per frame over {} frames ({} moved): drain {:.2} ms, build {:.2}, neighbours {:.2}, keep-apart {:.2} (max {:.2}, {:.1} pairs, {:.1} iterations, {:.0} room cells), hands {:.2}; {} shown",
+                    timing.frames,
+                    timing.moved,
+                    ms(timing.drain_us),
+                    ms(timing.build_us),
+                    ms(timing.neighbours_us),
+                    ms(timing.keep_apart_us),
+                    timing.keep_apart_max_us as f64 / 1000.0,
+                    timing.pairs as f64 / moved,
+                    timing.iterations as f64 / moved,
+                    timing.room_cells as f64 / moved,
+                    ms(timing.hands_us),
+                    timing.shown,
+                );
+            }
+            timing = StepTiming { since: Some(t5), ..Default::default() };
+        }
+        self.timing = Some(timing);
+    }
+
+    /// Take the finished preloads into `loaded` (round 28): native drains every finished
+    /// job (`poll_one` is non-blocking); wasm runs the job inside `poll_one`, so at most
+    /// one per frame — a burst of queued jobs must not all parse inside one step. A
+    /// failure lands in `failed`, so it is not re-requested this visit.
+    fn drain_preloads(&mut self) {
+        #[cfg(target_arch = "wasm32")]
+        let max_polls = 1usize;
+        #[cfg(not(target_arch = "wasm32"))]
+        let max_polls = usize::MAX;
+
+        for _ in 0..max_polls {
+            let Some((record, body)) = self.preload.poll_one() else { break };
+            match body {
+                Some(Ok(body)) => {
+                    if !self.loaded.iter().any(|b| b.0 == record) {
+                        self.loaded.push(body);
+                    }
+                }
+                Some(Err(e)) => {
+                    log::warn!("select model {record}: the preload failed: {e:#}");
+                    self.failed.insert(record);
+                }
+                None => {
+                    log::warn!("select model {record}: the preload panicked");
+                    self.failed.insert(record);
+                }
+            }
+        }
+    }
+
+    /// Ask the background loader for `record`'s body (round 28): the miss path. Only
+    /// queues — the parse runs on the worker (native) or in a later drain (wasm).
+    fn request_body(&mut self, assets: &kumite_assets::Assets, d: &Data, roster: &Roster, moveset: Option<&kumite_sim::data::MovesetIndex>, record: usize) {
+        let loaded: std::collections::HashSet<usize> = self.loaded.iter().map(|b| b.0).collect();
+        if !should_request(record, &loaded, &self.failed, self.preload.is_pending(&record)) {
+            return;
+        }
+        let id = roster.characters.iter().find(|c| c.costumes.contains(&record)).map_or(0, |c| c.id);
+        let inputs = select_load(&d.raw["select"], moveset, record, id);
+        let owned_assets = assets.clone();
+        self.preload.request(record, move || load_body(&owned_assets, inputs, record, id));
     }
 
     /// OpenKumite's: the PS2 stands each one at its slot's place whatever its size, so two big ones (or a pick's
     /// swing) go into each other. From the camera out, each whose room meets a nearer one's steps back along its line
     /// of sight (the same place in the picture, smaller) just as far as keeps them clear.
-    fn keep_apart(&mut self, d: &Data, mode: u32) {
+    ///
+    /// (Round 29, DeepSeek's design: the barred steps are counted once per pair over
+    /// absolute shift units (`barred_units`) and the same eight-jump loop is simulated
+    /// against them, instead of re-bucketing the nearer room and re-weighing every cell
+    /// pair on every jump — the select step's 0.5-2 s block. The point found is the old
+    /// loop's: each jump lands on the first unit clear of every nearer room, exactly
+    /// where `clearance`'s count from the current shift landed. Two accepted
+    /// divergences: (a) rounding — the old count weighed cells already shifted
+    /// (`transform + shift - p`), this weighs them unshifted and counts integer units,
+    /// so a ceil/floor boundary can flip by one unit, 5 mm along the sight line,
+    /// invisible; (b) a bar wider than 10 m — `clearance` truncates its count at 2000
+    /// units a jump (its 10.0 fallback is dead: the count always finds a free unit by
+    /// 2001), so truncation could eat the eight jumps; this finds the true first free
+    /// unit in one jump, so where the cap was being spent on truncation the poser now
+    /// stands further back — clear of the others, not into them.)
+    #[cfg(test)]
+    fn keep_apart(&mut self, d: &Data, mode: u32) -> KeepApartStats {
+        // (round 30: the synchronous form, kept for the tests — `step` goes
+        // through `update_shifts`. The shown order is sorted camera-out here,
+        // as before, so poses draw in the same order.)
         let eye = select_camera(d).0;
         let sight = |p: &Poser| (place(d, mode, p.slot, p.lift, p.height).w_axis.truncate() - eye) * glam::Vec3::new(1.0, 0.0, 1.0);
         self.shown.sort_by(|a, b| sight(a).length().total_cmp(&sight(b).length()).then(a.slot.cmp(&b.slot)));
-        let mut rooms: Vec<Vec<glam::Vec3>> = vec![];
-        for p in &mut self.shown {
-            let (at, way) = (place(d, mode, p.slot, p.lift, p.height), sight(p).normalize_or_zero());
-            let mut shift = glam::Vec3::ZERO;
-            // (a step back from one may go into another: again until clear of all, a few times at most)
-            for _ in 0..8 {
-                let room: Vec<glam::Vec3> = p.room.iter().map(|&c| at.transform_point3(c) + shift).collect();
-                let need = rooms.iter().map(|r| clearance(r, &room, way, ROOM_REACH)).fold(0.0, f32::max);
-                if need == 0.0 {
-                    break;
-                }
-                shift += way * need;
+        let inputs: Vec<(usize, glam::Mat4, Arc<Vec<glam::Vec3>>)> = self.shown.iter().map(|p| (p.slot, place(d, mode, p.slot, p.lift, p.height), Arc::clone(&p.room))).collect();
+        let (shifts, stats) = compute_shifts(eye, inputs);
+        self.apply_shifts(&shifts);
+        stats
+    }
+
+    /// Put exact shifts on the shown posers by slot, and remember them as each
+    /// slot's last shift.
+    fn apply_shifts(&mut self, shifts: &[(usize, glam::Vec3)]) {
+        for &(slot, shift) in shifts {
+            if let Some(p) = self.shown.iter_mut().find(|p| p.slot == slot) {
+                p.shift = shift;
             }
-            p.shift = shift;
-            rooms.push(p.room.iter().map(|&c| at.transform_point3(c) + shift).collect());
+            self.last_shift.insert(slot, shift);
         }
     }
 
+    /// Stand each shown poser at its slot's last shift while the exact one is
+    /// pending: continuity instead of a jump to zero. A slot never seen stands
+    /// at zero, as a fresh poser does.
+    fn apply_last_shifts(&mut self) {
+        for p in &mut self.shown {
+            if let Some(&shift) = self.last_shift.get(&p.slot) {
+                p.shift = shift;
+            }
+        }
+    }
+
+    /// Round 30: keep the shown set's shifts exact without blocking the step.
+    /// A cache hit applies at once; a miss queues `compute_shifts` on the worker
+    /// and the slots stand at their last shifts until it lands (`drain_shifts`).
+    /// Called every step: an unchanged set is one key build and a comparison, a
+    /// changed set cancels any stale job first, so a result can never apply to a
+    /// set it was not computed for. The worker has one thread and a running job
+    /// cannot be cancelled, so a flick burst can stack a running stale job ahead
+    /// of the latest — worst case about twice the pending window, logged by the
+    /// select-shift line rather than hidden.
+    fn update_shifts(&mut self, d: &Data, mode: u32) -> ShiftUpdate {
+        if self.shown.is_empty() {
+            self.shift_target = None;
+            self.shift_applied = None;
+            self.shift_requested_at = None;
+            self.shift_worker.retain(|_| false);
+            return ShiftUpdate::default();
+        }
+        let eye = select_camera(d).0;
+        // (the shown order camera-out, as the synchronous path left it)
+        let sight = |p: &Poser| (place(d, mode, p.slot, p.lift, p.height).w_axis.truncate() - eye) * glam::Vec3::new(1.0, 0.0, 1.0);
+        self.shown.sort_by(|a, b| sight(a).length().total_cmp(&sight(b).length()).then(a.slot.cmp(&b.slot)));
+        let inputs: Vec<(usize, glam::Mat4, Arc<Vec<glam::Vec3>>)> = self.shown.iter().map(|p| (p.slot, place(d, mode, p.slot, p.lift, p.height), Arc::clone(&p.room))).collect();
+        let mut entries: Vec<(usize, [u32; 16], usize)> = inputs.iter().map(|(slot, at, room)| (*slot, at.to_cols_array().map(f32::to_bits), Arc::as_ptr(room) as usize)).collect();
+        entries.sort_by_key(|e| e.0);
+        let key = ShiftKey { eye: eye.to_array().map(f32::to_bits), entries };
+        let pairs = inputs.len() * inputs.len().saturating_sub(1) / 2;
+        let room_cells: usize = inputs.iter().map(|(_, _, room)| room.len()).sum();
+        if self.shift_applied.as_ref() == Some(&key) {
+            return ShiftUpdate::default();
+        }
+        if let Some((shifts, stats)) = self.shift_cache.get(&key).cloned() {
+            // (a hit clears any pending job: its result would be for another set)
+            self.shift_target = None;
+            self.shift_requested_at = None;
+            self.shift_worker.retain(|_| false);
+            self.apply_shifts(&shifts);
+            self.shift_applied = Some(key);
+            return ShiftUpdate { stats, triggered: true, hit: true, miss: false };
+        }
+        self.apply_last_shifts();
+        if self.shift_target.as_ref() == Some(&key) {
+            return ShiftUpdate::default();
+        }
+        self.shift_applied = None;
+        self.shift_worker.retain(|k| k == &key);
+        let stats = KeepApartStats { pairs, iterations: 0, room_cells };
+        if self.shift_worker.request(key.clone(), move || compute_shifts(eye, inputs)) {
+            self.shift_target = Some(key);
+            self.shift_requested_at = Some(web_time::Instant::now());
+        } else if !self.shift_worker.is_pending(&key) {
+            // (the worker never started or has gone: compute here rather than
+            // stand at approximate shifts forever)
+            let inputs: Vec<(usize, glam::Mat4, Arc<Vec<glam::Vec3>>)> = self.shown.iter().map(|p| (p.slot, place(d, mode, p.slot, p.lift, p.height), Arc::clone(&p.room))).collect();
+            let (shifts, stats) = compute_shifts(eye, inputs);
+            if self.shift_cache.len() >= 16 {
+                self.shift_cache.clear();
+            }
+            self.shift_cache.insert(key.clone(), (shifts.clone(), stats));
+            self.apply_shifts(&shifts);
+            self.shift_applied = Some(key);
+            return ShiftUpdate { stats, triggered: true, hit: false, miss: true };
+        } else {
+            self.shift_target = Some(key);
+        }
+        ShiftUpdate { stats, triggered: true, hit: false, miss: true }
+    }
+
+    /// Take finished shift jobs: cache every result, apply only the one the
+    /// current shown set is waiting for. Returns (iterations landed, jobs
+    /// landed, worker microseconds request->drain) for the timing window.
+    /// Wasm runs the job inside `poll_one`, so at most one per frame.
+    fn drain_shifts(&mut self) -> (usize, u64, u64) {
+        #[cfg(target_arch = "wasm32")]
+        let max_polls = 1usize;
+        #[cfg(not(target_arch = "wasm32"))]
+        let max_polls = usize::MAX;
+        let (mut iterations, mut done, mut worker_us) = (0usize, 0u64, 0u64);
+        for _ in 0..max_polls {
+            let Some((key, value)) = self.shift_worker.poll_one() else { break };
+            let Some((shifts, stats)) = value else {
+                log::warn!("select shift: the worker job panicked; standing at approximate shifts");
+                if self.shift_target.as_ref() == Some(&key) {
+                    self.shift_target = None;
+                    self.shift_requested_at = None;
+                }
+                continue;
+            };
+            iterations += stats.iterations;
+            done += 1;
+            if self.shift_target.as_ref() == Some(&key) {
+                if let Some(at) = self.shift_requested_at.take() {
+                    worker_us += (at.elapsed().as_secs_f64() * 1e6) as u64;
+                }
+                self.shift_target = None;
+                self.apply_shifts(&shifts);
+                self.shift_applied = Some(key.clone());
+            }
+            if self.shift_cache.len() >= 16 && !self.shift_cache.contains_key(&key) {
+                self.shift_cache.clear();
+            }
+            self.shift_cache.insert(key, (shifts, stats));
+        }
+        (iterations, done, worker_us)
+    }
+
+    /// The movesets index, read once and shared: the first `load` reads +
+    /// parses it, later ones reuse the same `Arc` (or the same miss).
+    fn moveset_index(&mut self, assets: &kumite_assets::Assets) -> Option<Arc<kumite_sim::data::MovesetIndex>> {
+        self.moveset_index.get_or_insert_with(|| kumite_sim::data::load::<kumite_sim::data::MovesetIndex>(&assets.root.join("gamedata/movesets/index.json")).ok().map(Arc::new)).clone()
+    }
+
     /// Model `record` (character `id`) with its select clips (`select.models.motions[id]`), lift and room, loaded once.
+    /// (Round 23: the body moved to `load_body`, so a background Preloader job can load it with
+    /// owned inputs; this keeps the `loaded` cache and the once-per-visit moveset index.
+    /// Round 28: `step` no longer calls this — a miss requests async — but the tests load
+    /// bodies through it, so it stays, test-only.)
+    #[cfg(test)]
     fn load(&mut self, assets: &kumite_assets::Assets, d: &Data, record: usize, id: usize) -> anyhow::Result<Body> {
         if let Some(l) = self.loaded.iter().find(|l| l.0 == record) {
             return Ok(l.clone());
         }
-        // (Mokujin has none: the PS2 never stands him on the select, FRONTEND.md 3; here he stands as the fighter he
-        // is until his fight's first draw, 0x8002A40C)
-        let motions = &d.raw["select"]["models"]["motions"];
-        let names = if motions[id].is_null() && id as i64 == kumite_game::COPIER { &motions[kumite_game::COPY_DEFAULT as usize] } else { &motions[id] };
-        let mut ch = assets.character(record)?;
-        ch.select_look();
-        let mut clip = |k: usize| -> anyhow::Result<usize> {
-            let name = names[k].as_str().ok_or_else(|| anyhow::anyhow!("no select motions for character {id}"))?;
-            if ch.clip(name).is_none() {
-                // (a plain clip name only: one with a folder in it would read outside `motions/`)
-                anyhow::ensure!(std::path::Path::new(name).file_name() == Some(name.as_ref()), "a motion that is not a plain name: {name:?}");
-                ch.add_motions(&kumite_fs::read(&assets.root.join("motions").join(format!("{name}.glb")))?)?;
-            }
-            ch.clip(name).ok_or_else(|| anyhow::anyhow!("motions/{name}.glb holds no clip {name}"))
-        };
-        let clips = [clip(0)?, clip(1)?];
-        // (a third value, the Tekken 3 crossover's: the height its standing clip's top is lifted to, so a body shorter
-        // than Tekken Tag's (Gon) is in the picture; Tekken Tag's own stand on the floor)
-        let lift = names[2].as_f64().map_or(0.0, |h| {
-            let frames = ch.clips.get(clips[0]).map_or(0, |c| c.frames);
-            let top = (0..frames).flat_map(|f| ch.pose(clips[0], f, false)).map(|m| m.w_axis.y * 1000.0).fold(0.0, f32::max);
-            (h as f32 - top).max(0.0)
-        });
-        // (the body's height on the select by character, 0x437DE8)
-        let height = d.raw["select"]["models"]["heights"][id].as_f64().map(|h| h as f32);
-        // (its model's motion scale, player +0x500, and the select's scale by character, 0x437DA0; an older pack's: 1)
-        let index = kumite_sim::data::load::<kumite_sim::data::MovesetIndex>(&assets.root.join("gamedata/movesets/index.json")).ok();
-        let entry = index.and_then(|i| i.models.into_iter().find(|m| m.model_record == record));
-        let motion = entry.as_ref().and_then(|e| e.motion_scale).unwrap_or(4096);
-        let size = [motion as f32 / 4096.0, d.raw["select"]["models"]["scales"][id].as_f64().map_or(1.0, |s| s as f32 / 4096.0)];
-        let room = Arc::new(room(&ch, clips, size));
-        // (the hands' poses and the clips' timed ops; an older pack's: the fingers as bound)
-        let ops = &d.raw["select"]["models"]["ops"][id];
-        let ops: [Vec<[u32; 3]>; 2] = std::array::from_fn(|k| serde_json::from_value(ops[k].clone()).unwrap_or_default());
-        let fingers = entry.and_then(|e| {
-            let h = e.hands.as_ref()?;
-            ch.add_motions(&kumite_fs::read(&assets.root.join("characters").join(&h.file)).ok()?).ok()?;
-            Some((Arc::new(kumite_game::hands::Poses::new(&ch, h)?), Arc::new(ops)))
-        });
-        // (Mokujin's stick and blades as in his fight as that fighter)
-        let hidden = Arc::new(if motions[id].is_null() && id as i64 == kumite_game::COPIER { kumite_game::copy_hidden(&ch, kumite_game::COPY_DEFAULT) } else { Vec::new() });
-        let body = (record, Arc::new(ch), clips, lift, height, size, room, fingers, hidden);
+        let moveset = self.moveset_index(assets);
+        let body = load_body(assets, select_load(&d.raw["select"], moveset.as_deref(), record, id), record, id)?;
         self.loaded.push(body.clone());
         Ok(body)
+    }
+
+    /// Ask the background loader for the characters each side's cursor can reach next (round 23).
+    /// A side's cursor is a slot in `d.slots` (the grid; `Slot.next` is Up/Down/Left/Right), and a
+    /// hovered character is shown as its first costume — the same mapping `posers` uses — so the
+    /// preload is for the record the next move would want. Skipped: records already loaded,
+    /// failed or pending, RANDOM/None slots, and sides that are done (their picks are fixed).
+    /// (Round 24, from Claude's reply #7: the Preloader now cancels. The wanted records are
+    /// collected first and every pending job that is not one of them is dropped — a flick
+    /// through characters used to queue a stale neighbour job per move, and the character the
+    /// user lands on waited behind them all. Round 28: the step's own wanted records join
+    /// the keep set, so a neighbour sweep can never cancel the body the select is waiting
+    /// for; wanted requests are issued first, so FIFO gives them priority over neighbours.)
+    fn preload_neighbours(&mut self, assets: &kumite_assets::Assets, d: &Data, roster: &Roster, s: &Select, wanted: &[(usize, usize, bool)]) {
+        let moveset = self.moveset_index(assets);
+        let mut keep: Vec<usize> = wanted.iter().map(|&(_, record, _)| record).collect();
+        let mut neighbours: Vec<(usize, usize)> = Vec::new();
+        for side in s.sides.iter().filter(|side| side.player.is_some() && !side.done) {
+            let Some(cursor) = d.slots.get(side.cursor) else { continue };
+            for &next in cursor.next.iter().flatten() {
+                let Some(slot) = d.slots.get(next) else { continue };
+                let Some(c) = slot.character else { continue };
+                let Some(id) = roster.index_of(c) else { continue };
+                // (the hovered character: the first costume, as `posers` maps a hover)
+                let Some(record) = roster.by_id(c).and_then(|ch| ch.costumes.first().copied()) else { continue };
+                if !keep.contains(&record) {
+                    keep.push(record);
+                }
+                if !neighbours.iter().any(|w| w.0 == record) {
+                    neighbours.push((record, id));
+                }
+            }
+        }
+        self.preload.retain(|k| keep.iter().any(|r| r == k));
+        for (record, id) in neighbours {
+            if self.loaded.iter().any(|l| l.0 == record) || self.failed.contains(&record) || self.preload.is_pending(&record) {
+                continue;
+            }
+            let inputs = select_load(&d.raw["select"], moveset.as_deref(), record, id);
+            let owned_assets = assets.clone();
+            self.preload.request(record, move || load_body(&owned_assets, inputs, record, id));
+        }
     }
 
     /// Each one's node matrices and placement (metres): a pick's pose (alias 3) once, then alias 0 over and over, at
@@ -3392,35 +3951,176 @@ fn place(d: &Data, mode: u32, slot: usize, lift: f32, height: Option<f32>) -> gl
 }
 
 /// The room a body takes on the select: the middles of the cells its skinned mesh (corners and triangles' middles)
-/// reaches in any frame of the clips, in its own space.
+/// reaches in any frame of the clips, in its own space. The clips are idle motions, so one frame's skinned mesh,
+/// grown by how far any joint travels over the clips (plus a limb's turn about a joint that stays put), covers
+/// them: skinning every vertex of every frame was the select's hitch (a second or two per new character).
 fn room(ch: &kumite_assets::Character, clips: [usize; 2], scale: [f32; 2]) -> Vec<glam::Vec3> {
     // (a block of 128 x 64 x 128 cells about the feet, 16 cells of it under the floor; a point out of it counts at its
     // edge)
     let size = glam::IVec3::new(128, 64, 128);
     let low = glam::Vec3::new(-64.0, -16.0, -64.0);
-    let mut cells = vec![false; (size.x * size.y * size.z) as usize];
+    let at = |i: usize| glam::IVec3::new(i as i32 % size.x, i as i32 / size.x % size.y, i as i32 / (size.x * size.y));
+    let mark = |cells: &mut [bool], p: glam::Vec3| {
+        let k = ((p / ROOM_CELL).floor() - low).as_ivec3().clamp(glam::IVec3::ZERO, size - 1);
+        if let Some(cell) = cells.get_mut(((k.z * size.y + k.y) * size.x + k.x) as usize) {
+            *cell = true;
+        }
+    };
+    // (one frame's skinned mesh — its vertices and its triangles' middles — marked in the room)
+    let skin_frame = |clip: usize, frame: usize, cells: &mut [bool]| {
+        let pose = select_pose(ch, clip, frame, scale);
+        let skin = ch.skin_matrices(&pose, glam::Mat4::IDENTITY);
+        let skinned: Vec<glam::Vec3> = ch.vertices.iter().map(|v| (0..4).filter_map(|k| Some(skin.get(v.joints[k] as usize)?.transform_point3(v.pos.into()) * v.weights[k])).sum()).collect();
+        let middles = ch.indices.as_chunks::<3>().0.iter().filter_map(|&[a, b, c]| Some((*skinned.get(a as usize)? + *skinned.get(b as usize)? + *skinned.get(c as usize)?) / 3.0));
+        for p in skinned.iter().copied().chain(middles).filter(|p| p.is_finite()) {
+            mark(cells, p);
+        }
+    };
+    // (a fresh cell set per clip, dilated by that clip's own travel and OR-ed into the union:
+    // growing the union by the largest travel would dilate the first clip's already-dilated
+    // cells again and bloat the room)
+    let mut union = vec![false; (size.x * size.y * size.z) as usize];
     for c in clips {
-        for f in 0..ch.clips.get(c).map_or(0, |c| c.frames) {
-            let skin = ch.skin_matrices(&select_pose(ch, c, f, scale), glam::Mat4::IDENTITY);
-            let at: Vec<glam::Vec3> = ch.vertices.iter().map(|v| (0..4).filter_map(|k| Some(skin.get(v.joints[k] as usize)?.transform_point3(v.pos.into()) * v.weights[k])).sum()).collect();
-            let middles = ch.indices.as_chunks::<3>().0.iter().filter_map(|&[a, b, c]| Some((*at.get(a as usize)? + *at.get(b as usize)? + *at.get(c as usize)?) / 3.0));
-            for p in at.iter().copied().chain(middles).filter(|p| p.is_finite()) {
-                let k = ((p / ROOM_CELL).floor() - low).as_ivec3().clamp(glam::IVec3::ZERO, size - 1);
-                if let Some(cell) = cells.get_mut(((k.z * size.y + k.y) * size.x + k.x) as usize) {
-                    *cell = true;
+        let frames = ch.clips.get(c).map_or(0, |c| c.frames);
+        if frames == 0 {
+            continue;
+        }
+        let mut cells = vec![false; (size.x * size.y * size.z) as usize];
+        let first = select_pose(ch, c, 0, scale);
+        skin_frame(c, 0, &mut cells);
+        // (how far a joint's origin travels from the first frame over this clip: the room's
+        // growth, plus a quarter metre for a limb turning about a joint that stays put)
+        let mut travel = 0.0f32;
+        for f in 1..frames {
+            let pose = select_pose(ch, c, f, scale);
+            for (a, b) in first.iter().zip(pose.iter()) {
+                travel = travel.max((a.w_axis.truncate() - b.w_axis.truncate()).length());
+            }
+        }
+        let want = (travel + 0.25) / ROOM_CELL;
+        // (the <= also catches a NaN travel: it fails the test and falls back, instead of
+        // growing by nothing)
+        if want <= ROOM_GROW_CAP as f32 {
+            // (the room grown by the travel plus a limb's turn, one axis at a time — see `dilate`)
+            dilate(&mut cells, size, (want.ceil() as i32).clamp(0, ROOM_GROW_CAP));
+        } else {
+            // (a clip whose joints travel further than the room's growth can cover: fall back to the
+            // old per-frame room — skin every vertex of every frame — so the room is never too small;
+            // the 1-2 s hitch returns for this character only, on the select screen only)
+            log::warn!("room: clip {c} travels {travel:.2} m, over the {ROOM_GROW_CAP}-cell growth — falling back to the per-frame room");
+            for f in 1..frames {
+                skin_frame(c, f, &mut cells);
+            }
+            dilate(&mut cells, size, ROOM_SLACK_CELLS);
+        }
+        for (u, cell) in union.iter_mut().zip(cells.iter()) {
+            *u |= *cell;
+        }
+    }
+    union.iter().enumerate().filter(|c| *c.1).map(|(i, _)| (at(i).as_vec3() + low + 0.5) * ROOM_CELL).collect()
+}
+
+/// A room's cells grown by `grow` cells a way, one axis at a time: every marked cell covers the box of
+/// that radius about it, clamped to the block's edges. (Round 5: the growth used to stop at 8 cells, so
+/// a clip whose joints travel more than 0.55 m left the room smaller than the per-frame room it replaces
+/// — a poser could overlap another mid-motion. 32 cells (3.2 m) covers any select motion's travel with
+/// margin; the block itself bounds the growth.)
+fn dilate(cells: &mut [bool], size: glam::IVec3, grow: i32) {
+    for axis in 0..3 {
+        if grow == 0 {
+            return;
+        }
+        let step = [1, size.x, size.x * size.y][axis];
+        let len = [size.x, size.y, size.z][axis];
+        let mut grown = cells.to_vec();
+        for i in 0..cells.len() {
+            if !cells[i] {
+                continue;
+            }
+            let k = (i as i32 / step) % len;
+            for d in -grow..=grow {
+                let n = k + d;
+                if n >= 0 && n < len {
+                    grown[(i as i32 + d * step) as usize] = true;
                 }
             }
         }
+        cells.copy_from_slice(&grown);
     }
-    let at = |i: usize| glam::IVec3::new(i as i32 % size.x, i as i32 / size.x % size.y, i as i32 / (size.x * size.y));
-    cells.iter().enumerate().filter(|c| *c.1).map(|(i, _)| (at(i).as_vec3() + low + 0.5) * ROOM_CELL).collect()
 }
 
 /// Cells as balls about their middles: they touch closer than a cell's diagonal.
 const ROOM_REACH: f32 = ROOM_CELL * 1.732_050_8;
 
+/// The step `keep_apart` counts a step back in (5 mm along the sight line).
+const STEP: f32 = 0.005;
+
+/// The shift units `barred_units` counts (150 m of step back: far past any place's).
+const BARS_LEN: usize = 30_000;
+
+/// The steps along `way` (in `STEP` units from no shift) at which cells `b` would come
+/// closer than `reach` to a cell of `a`, as a depth per unit: `depth[k]` counts the
+/// cell pairs barring shift `k * STEP`. The weighing is `clearance`'s, over absolute
+/// units instead of from the current shift, so one count serves every jump of
+/// `keep_apart`'s loop. (A hash map for the buckets where `clearance` has a
+/// `BTreeMap`: the difference counts are integers and commute, so bucket order cannot
+/// change the depths.)
+fn barred_units(a: &[glam::Vec3], b: &[glam::Vec3], way: glam::Vec3, reach: f32) -> Vec<i32> {
+    // (a's cells by where they are across `way`, so each of b's is weighed against its neighbours there only)
+    let side = way.cross(glam::Vec3::Y);
+    let key = |p: glam::Vec3| ((p.dot(side) / reach).floor() as i32, (p.y / reach).floor() as i32);
+    let mut near: std::collections::HashMap<(i32, i32), Vec<glam::Vec3>> = Default::default();
+    for &p in a {
+        near.entry(key(p)).or_default().push(p);
+    }
+    // (each two near across bar the steps along `way` that would bring them closer than `reach`: counted at
+    // every 5 mm, to `BARS_LEN` units. Clamping an interval's end there can bar unit `BARS_LEN` falsely, but
+    // the scan never reaches it: the shift after seven jumps is at most 7 * 2001 units (a jump is at most
+    // 2001 units where the old count could make it, and a wider bar is cleared in the one jump that meets
+    // it, landing on its true end), and the eighth scan reaches at most 2002 units past its start, so a
+    // bar clamped at 30_000 is never scanned.)
+    let mut barred = vec![0i32; BARS_LEN + 2];
+    for &q in b {
+        let (i, j) = key(q);
+        for p in (-1..=1).flat_map(|di| (-1..=1).map(move |dj| (i + di, j + dj))).filter_map(|k| near.get(&k)).flatten() {
+            let v = q - *p;
+            let along = v.dot(way);
+            let across = v.length_squared() - along * along;
+            if across < reach * reach {
+                let half = (reach * reach - across).sqrt();
+                if half - along > 0.0 {
+                    let from = ((-along - half) / STEP).ceil() as i32;
+                    let to = ((-along + half) / STEP).floor() as i32;
+                    if to < 0 {
+                        continue;
+                    }
+                    let from = from.clamp(0, BARS_LEN as i32) as usize;
+                    let to = to.clamp(0, BARS_LEN as i32) as usize;
+                    *barred.get_mut(from).unwrap_or(&mut 0) += 1;
+                    *barred.get_mut(to + 1).unwrap_or(&mut 0) -= 1;
+                }
+            }
+        }
+    }
+    // (the difference count summed into the depth at each unit)
+    let mut depth = 0;
+    for n in &mut barred {
+        depth += *n;
+        *n = depth;
+    }
+    barred
+}
+
+/// The units from `start` to the first unit no pair bars (0: `start` itself is clear,
+/// or past the count).
+fn first_free_units(bars: &[i32], start: usize) -> usize {
+    bars.get(start..).and_then(|rest| rest.iter().position(|&depth| depth == 0)).unwrap_or_else(|| bars.len().saturating_sub(start))
+}
+
 /// The least way cells `b` must move along `way` (level, a unit) to keep `reach` from every one of cells `a` (0:
-/// clear).
+/// clear). (Round 29: `keep_apart` counts with `barred_units` now; this stays for the
+/// tests' reference loop and the keep-clear check, so it is test-only.)
+#[cfg(test)]
 fn clearance(a: &[glam::Vec3], b: &[glam::Vec3], way: glam::Vec3, reach: f32) -> f32 {
     // (a's cells by where they are across `way`, so each of b's is weighed against its neighbours there only)
     let side = way.cross(glam::Vec3::Y);
@@ -3431,7 +4131,6 @@ fn clearance(a: &[glam::Vec3], b: &[glam::Vec3], way: glam::Vec3, reach: f32) ->
     }
     // (each two near across bar the steps along `way` that would bring them closer than `reach`: counted at every
     // 5 mm, to 10 m)
-    const STEP: f32 = 0.005;
     let mut barred = vec![0i32; 2002];
     for &q in b {
         let (i, j) = key(q);
@@ -4494,10 +5193,12 @@ pub fn draw_practice_hud(painter: &egui::Painter, v: &View, art: &Art, d: &Data,
     if p.value(d, "ATTACK DATA") == Some(1) {
         let t = &h["total"];
         for (k, total) in p.total.iter().enumerate() {
-            chrome(painter, v, art, d, &format!("TOTAL DMG:{total}"), num(&t["x"][k]), num(&t["y"]), Some(int(&t["colour"])), num(&t["size"]));
+            chrome_from_chars(painter, v, art, d, &|| practice_total_chars(*total), num(&t["x"][k]), num(&t["y"]), Some(int(&t["colour"])), num(&t["size"]));
         }
         let (dmg, base) = p.last;
-        at(&h["damage"], &format!("DMG:{dmg} ({:03}%)", if base > 0 { dmg * 100 / base } else { 0 }));
+        let percent = if base > 0 { dmg * 100 / base } else { 0 };
+        let t = &h["damage"];
+        chrome_from_chars(painter, v, art, d, &|| practice_damage_chars(dmg, percent), num(&t["xy"][0]), num(&t["xy"][1]), Some(int(&t["colour"])), num(&t["size"]));
     }
     // (the demo's states print neither, 0x379824 being state 0's)
     if p.demo.state == 0 {
@@ -5223,8 +5924,8 @@ pub fn tag_brawl_hud(painter: &egui::Painter, v: &View, art: &Art, d: &Data, g: 
     let [round, _, fight] = if g.round == 1 { kumite_game::bout::CALL_FIRST } else { kumite_game::bout::CALL_OTHER };
     let f = g.phase_frame;
     match g.phase {
-        TagPhase::Call if f >= fight.saturating_sub(44) => banner(painter, v, art, d, "ready", 0),
-        TagPhase::Call if f >= round + 5 => banner(painter, v, art, d, "round", g.round),
+        TagPhase::Call if f >= fight.saturating_sub(44) => hud_banner(painter, v, art, d, "ready", 0),
+        TagPhase::Call if f >= round + 5 => hud_banner(painter, v, art, d, "round", g.round),
         TagPhase::RoundOver { .. } => {
             let key = match ko {
                 Some(Announcement::TimeUp) => "time_up",
@@ -5232,15 +5933,19 @@ pub fn tag_brawl_hud(painter: &egui::Painter, v: &View, art: &Art, d: &Data, g: 
                 Some(Announcement::DoubleKo) => "double_ko",
                 _ => "ko",
             };
-            banner(painter, v, art, d, key, 0);
+            hud_banner(painter, v, art, d, key, 0);
         }
         TagPhase::Result { winner } | TagPhase::MatchOver { winner } => match winner {
-            None => banner(painter, v, art, d, "draw", 0),
+            None => hud_banner(painter, v, art, d, "draw", 0),
             // one team with players: YOU WIN / YOU LOSE; else who won
-            Some(w) if info.humans.iter().filter(|&&h| h).count() == 1 => banner(painter, v, art, d, if info.humans[w] { "you_win" } else { "you_lose" }, 0),
+            Some(w) if info.humans.iter().filter(|&&h| h).count() == 1 => hud_banner(painter, v, art, d, if info.humans[w] { "you_win" } else { "you_lose" }, 0),
             Some(w) => {
-                let name = if g.wins.len() == 2 { format!("TEAM {}", w + 1) } else { info.names[w].clone() };
-                font(painter, v, art, d, &format!("{name} WINS"), W / 2.0, 190.0, 0.6, Color32::WHITE);
+                if g.wins.len() == 2 {
+                    font_from_chars(painter, v, art, d, || "TEAM ".chars().chain(IntegerChars::unsigned((w + 1) as u64)).chain(" WINS".chars()), W / 2.0, 190.0, 0.6, Color32::WHITE);
+                } else {
+                    let name = &info.names[w];
+                    font_from_chars(painter, v, art, d, || name.chars().chain(" WINS".chars()), W / 2.0, 190.0, 0.6, Color32::WHITE);
+                }
             }
         },
         _ => {}
@@ -5399,6 +6104,379 @@ pub fn ball_hud(painter: &egui::Painter, v: &View, art: &Art, d: &Data, gauges: 
     }
 }
 
+/// Borrow BowlScene's localized text (or fallback) without the owned String returned by BowlScene::text.
+fn bowl_text<'a>(scene: &'a kumite_game::bowl::BowlScene, key: &str, fallback: &'a str) -> &'a str {
+    bowl_text_from(&scene.texts, key, fallback)
+}
+
+fn bowl_text_from<'a>(texts: &'a std::collections::BTreeMap<String, Value>, key: &str, fallback: &'a str) -> &'a str {
+    texts.get(key).and_then(Value::as_str).unwrap_or(fallback)
+}
+
+struct BowlOrdinalChars<'a> {
+    template: &'a str,
+    ordinal: &'a str,
+    template_at: usize,
+    ordinal_at: usize,
+    in_ordinal: bool,
+}
+
+impl Iterator for BowlOrdinalChars<'_> {
+    type Item = char;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            if self.in_ordinal {
+                if self.ordinal_at == self.ordinal.len() {
+                    self.in_ordinal = false;
+                    continue;
+                }
+                let rest = self.ordinal.get(self.ordinal_at..)?;
+                let ch = rest.chars().next()?;
+                self.ordinal_at += ch.len_utf8();
+                return Some(ch);
+            }
+            let rest = self.template.get(self.template_at..)?;
+            if rest.starts_with("%s") {
+                self.template_at += 2;
+                self.ordinal_at = 0;
+                self.in_ordinal = true;
+            } else {
+                let ch = rest.chars().next()?;
+                self.template_at += ch.len_utf8();
+                return Some(ch);
+            }
+        }
+    }
+}
+
+struct BowlRankChars<'a> {
+    chars: BowlOrdinalChars<'a>,
+    score: u16,
+    pending: [Option<char>; 2],
+    score_chars: Option<IntegerChars>,
+    score_padding: usize,
+}
+
+fn bowl_rank_chars<'a>(template: &'a str, ordinal: &'a str, score: u16) -> BowlRankChars<'a> {
+    BowlRankChars { chars: BowlOrdinalChars { template, ordinal, template_at: 0, ordinal_at: 0, in_ordinal: false }, score, pending: [None; 2], score_chars: None, score_padding: 0 }
+}
+
+impl BowlRankChars<'_> {
+    fn next_input(&mut self) -> Option<char> {
+        let first = self.pending[0];
+        self.pending = [self.pending[1], None];
+        first.or_else(|| self.chars.next())
+    }
+
+    fn score(&mut self) {
+        self.score_padding = 3usize.saturating_sub(decimal_digits(u32::from(self.score)));
+        self.score_chars = Some(IntegerChars::unsigned(u64::from(self.score)));
+    }
+}
+
+impl Iterator for BowlRankChars<'_> {
+    type Item = char;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            if self.score_padding > 0 {
+                self.score_padding -= 1;
+                return Some(' ');
+            }
+            if let Some(ch) = self.score_chars.as_mut().and_then(Iterator::next) {
+                return Some(ch);
+            }
+            self.score_chars = None;
+
+            let first = self.next_input()?;
+            if first != '%' {
+                return Some(first);
+            }
+            let second = self.next_input();
+            let third = second.and_then(|_| self.next_input());
+            if second == Some('3') && third == Some('d') {
+                self.score();
+            } else {
+                if let Some(second) = second {
+                    self.pending[0] = Some(second);
+                    self.pending[1] = third;
+                }
+                return Some('%');
+            }
+        }
+    }
+}
+
+fn bowlers_or_defaults<'a>(saved: Option<&'a [kumite_game::bowl::Record]>, defaults: &'a [kumite_game::bowl::Record]) -> &'a [kumite_game::bowl::Record] {
+    saved.unwrap_or(defaults)
+}
+
+fn bowl_face_picture(raw: &Value, body: usize) -> &str {
+    raw["select"]["faces"][body].as_str().unwrap_or_default()
+}
+
+fn bowl_record_name_chars(name: &str, preview: Option<char>) -> impl Iterator<Item = char> + '_ {
+    name.chars().chain(preview)
+}
+
+/// Draw Bowl chrome text through the existing row/glyph streaming path instead of collecting a font row Vec.
+/// Stream the game's printf grammar without allocating its output.
+struct PrintfChars<'a> {
+    rest: &'a str,
+    args: PrintfArgs<'a>,
+    arg_at: usize,
+    pending: [char; 18],
+    pending_at: usize,
+    pending_len: usize,
+}
+
+enum PrintfArgs<'a> {
+    Single(Option<u32>),
+    #[allow(dead_code)]
+    Slice(&'a [u32]),
+}
+
+fn printf_chars(fmt: &str, arg: u32) -> PrintfChars<'_> {
+    PrintfChars { rest: fmt, args: PrintfArgs::Single(Some(arg)), arg_at: 0, pending: ['\0'; 18], pending_at: 0, pending_len: 0 }
+}
+
+#[allow(dead_code)]
+fn printf_args_chars<'a>(fmt: &'a str, args: &'a [u32]) -> PrintfChars<'a> {
+    PrintfChars { rest: fmt, args: PrintfArgs::Slice(args), arg_at: 0, pending: ['\0'; 18], pending_at: 0, pending_len: 0 }
+}
+
+impl Iterator for PrintfChars<'_> {
+    type Item = char;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.pending_at < self.pending_len {
+            let c = self.pending[self.pending_at];
+            self.pending_at += 1;
+            return Some(c);
+        }
+        let c = self.rest.chars().next()?;
+        self.rest = &self.rest[c.len_utf8()..];
+        if c != '%' {
+            return Some(c);
+        }
+        let spec = self.rest;
+        let digits = spec.find(|c: char| !c.is_ascii_digit()).unwrap_or(spec.len());
+        let conv = spec[digits..].chars().next();
+        if !matches!(conv, Some('d' | 'D' | 'x')) {
+            return Some('%');
+        }
+        let value = match &mut self.args {
+            PrintfArgs::Single(arg) => arg.take().unwrap_or(0),
+            PrintfArgs::Slice(args) => {
+                let value = args.get(self.arg_at).copied().unwrap_or(0);
+                self.arg_at += 1;
+                value
+            }
+        };
+        let radix = if conv == Some('x') { 16 } else { 10 };
+        let mut value = value;
+        let mut number = [0; 10];
+        let mut number_len = 0;
+        loop {
+            let digit = (value % radix) as u8;
+            number[number_len] = if digit < 10 { b'0' + digit } else { b'a' + digit - 10 };
+            number_len += 1;
+            value /= radix;
+            if value == 0 {
+                break;
+            }
+        }
+        let width = spec[..digits].parse::<usize>().unwrap_or(0).min(8);
+        let pad = if spec.starts_with('0') { '0' } else { ' ' };
+        let padding = width.saturating_sub(number_len);
+        self.pending[..padding].fill(pad);
+        for (i, digit) in number[..number_len].iter().rev().enumerate() {
+            self.pending[padding + i] = char::from(*digit);
+        }
+        self.pending_at = 0;
+        self.pending_len = padding + number_len;
+        self.rest = &spec[digits + 1..];
+        self.next()
+    }
+}
+
+fn decimal_digits(mut value: u32) -> usize {
+    let mut digits = 1;
+    while value >= 10 {
+        value /= 10;
+        digits += 1;
+    }
+    digits
+}
+
+fn font_glyphs_from(chars: impl Iterator<Item = char>) -> impl Iterator<Item = char> {
+    chars.flat_map(char::to_uppercase).map(|c| if matches!(c, '´' | '`') { '\'' } else { c })
+}
+
+/// Draw the chrome font from a repeatable character stream, matching `font_in` without its row/text allocations.
+fn font_from_chars<I, F>(painter: &egui::Painter, v: &View, art: &Art, d: &Data, chars: F, x: f32, y: f32, scale: f32, tint: Color32)
+where
+    I: Iterator<Item = char>,
+    F: Fn() -> I,
+{
+    let v = &v.side(sv([x, 0.0, 0.0, 0.0])[0]);
+    let f = &d.raw["fonts"]["big"];
+    let picture = f["picture"].as_str().unwrap_or_default();
+    let Some((tex, [tw, th])) = art.pic(picture) else { return };
+    let (gw, gh) = (num(&f["glyph"][0]).max(1.0), num(&f["glyph"][1]).max(1.0));
+    let advance = |c: char| gw * scale * if "I1!.:'- ".contains(c) { 0.42 } else { 0.78 };
+    let normalized = || font_glyphs_from(chars());
+    let mut at = x - normalized().map(advance).sum::<f32>() / 2.0;
+    for c in normalized() {
+        let g = if c == '+' { '-' } else { c };
+        if let Some((r, k)) = f["rows"].as_array().into_iter().flatten().filter_map(Value::as_str).enumerate().find_map(|(r, row)| row.chars().position(|glyph| glyph == g).map(|k| (r, k))) {
+            let (u, vv) = (k as f32 * gw / tw as f32, r as f32 * gh / th as f32);
+            let uv = Rect::from_min_max(Pos2::new(u, vv), Pos2::new(u + gw / tw as f32, vv + gh / th as f32));
+            let [rx, ry, rw, rh] = sv([at - (gw * scale - advance(c)) / 2.0, y, gw * scale, gh * scale]);
+            let cell = v.rect(rx, ry, rw, rh);
+            painter.image(tex.id(), cell, uv, tint);
+            if c == '+' {
+                let m = cell.center() + egui::vec2(-0.14 * cell.width(), 0.13 * cell.height());
+                let turn = |p: Pos2| m + egui::vec2(m.y - p.y, p.x - m.x);
+                let mut mesh = egui::Mesh::with_texture(tex.id());
+                for (p, t) in [(cell.left_top(), uv.left_top()), (cell.right_top(), uv.right_top()), (cell.right_bottom(), uv.right_bottom()), (cell.left_bottom(), uv.left_bottom())] {
+                    mesh.vertices.push(egui::epaint::Vertex { pos: turn(p), uv: t, color: tint });
+                }
+                mesh.indices.extend([0, 1, 2, 0, 2, 3]);
+                painter.add(egui::Shape::mesh(mesh));
+            }
+        }
+        at += advance(c);
+    }
+}
+
+fn signed_zero_padded(value: i64, width: usize) -> impl Iterator<Item = char> {
+    let negative = value < 0;
+    let digits = IntegerChars::unsigned(value.unsigned_abs());
+    let digit_count = digits.bytes.len() - digits.at;
+    let zeroes = width.saturating_sub(digit_count + usize::from(negative));
+    negative.then_some('-').into_iter().chain(std::iter::repeat_n('0', zeroes)).chain(digits)
+}
+
+fn practice_total_chars(total: i32) -> impl Iterator<Item = char> {
+    "TOTAL DMG:".chars().chain(IntegerChars::signed(i64::from(total)))
+}
+
+fn practice_damage_chars(damage: i32, percent: i32) -> impl Iterator<Item = char> {
+    "DMG:".chars().chain(IntegerChars::signed(i64::from(damage))).chain(" (".chars()).chain(signed_zero_padded(i64::from(percent), 3)).chain("%)".chars())
+}
+
+struct IntegerChars {
+    bytes: [u8; 20],
+    at: usize,
+}
+
+impl IntegerChars {
+    fn unsigned(mut value: u64) -> Self {
+        let mut bytes = [0; 20];
+        let mut at = bytes.len();
+        loop {
+            at -= 1;
+            bytes[at] = b'0' + (value % 10) as u8;
+            value /= 10;
+            if value == 0 {
+                break;
+            }
+        }
+        Self { bytes, at }
+    }
+
+    fn signed(value: i64) -> Self {
+        let mut chars = Self::unsigned(value.unsigned_abs());
+        if value < 0 {
+            chars.at -= 1;
+            chars.bytes[chars.at] = b'-';
+        }
+        chars
+    }
+}
+
+impl Iterator for IntegerChars {
+    type Item = char;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let byte = *self.bytes.get(self.at)?;
+        self.at += 1;
+        Some(char::from(byte))
+    }
+}
+
+fn chrome_glyph_place(rows: &Value, glyph: char) -> Option<(usize, usize)> {
+    rows.as_array().into_iter().flatten().filter_map(Value::as_str).enumerate().find_map(|(row, text)| text.chars().position(|c| c == glyph).map(|column| (row, column)))
+}
+
+/// Draw chrome-font characters without collecting `fonts.big.rows`; `chars` can be replayed for wide-HUD layout.
+fn chrome_from_chars<I>(painter: &egui::Painter, v: &View, art: &Art, d: &Data, chars: &dyn Fn() -> I, x: f32, y: f32, colour: Option<usize>, size: f32) -> f32
+where
+    I: Iterator<Item = char>,
+{
+    if v.wide > 0.0 {
+        let end = chrome_from_chars(&painter.with_clip_rect(Rect::NOTHING), &v.side(x), art, d, chars, x, y, colour, size);
+        let mid = if x < W / 2.0 && end > W / 2.0 { W / 2.0 } else { (x + end) / 2.0 };
+        return chrome_from_chars(painter, &v.side(sv([mid, 0.0, 0.0, 0.0])[0]), art, d, chars, x, y, colour, size);
+    }
+    let f = &d.raw["fonts"]["big"];
+    let rows = &f["rows"];
+    let picture = colour.and_then(|c| f["colours"][c].as_str()).or(f["picture"].as_str()).unwrap_or_default();
+    let Some((tex, [tw, th])) = art.pic(picture) else { return x };
+    let (gw, gh, scale) = (num(&f["glyph"][0]).max(1.0), num(&f["glyph"][1]).max(1.0), size / 10.0);
+    let per_row = rows.as_array().into_iter().flatten().find_map(Value::as_str).map_or(1, |row| row.chars().count());
+    let mut at = x;
+    for c in chars() {
+        let place = chrome_glyph_place(rows, c);
+        if c == 'A' {
+            at -= num(&f["kern_a"]) * scale;
+        }
+        if let Some((row, column)) = place.filter(|_| c != ' ') {
+            let (u, vv) = (column as f32 * gw / tw as f32, row as f32 * gh / th as f32);
+            let uv = Rect::from_min_max(Pos2::new(u, vv), Pos2::new(u + gw / tw as f32, vv + gh / th as f32));
+            let [rx, ry, rw, rh] = sv([at, y + num(&f["foot_dy"]), gw * scale, gh * scale]);
+            painter.image(tex.id(), v.rect(rx, ry, rw, rh), uv, Color32::WHITE);
+        }
+        let (row, column) = place.unwrap_or((0, 0));
+        at += num(&f["advance"][row * per_row + column]) * scale;
+    }
+    at
+}
+
+fn hud_banner(painter: &egui::Painter, v: &View, art: &Art, d: &Data, key: &str, n: u32) {
+    let b = &d.raw["hud"]["banners"][key];
+    let text = b["text"].as_str().unwrap_or_default();
+    chrome_from_chars(painter, v, art, d, &|| printf_chars(text, n), num(&b["x"]), num(&b["y"]), Some(int(&b["colour"])), b["size"].as_f64().map_or(10.0, |s| s as f32));
+}
+
+fn bowl_chrome(painter: &egui::Painter, v: &View, art: &Art, d: &Data, text: &str, x: f32, y: f32, colour: Option<usize>, size: f32) -> f32 {
+    chrome_from_chars(painter, v, art, d, &|| text.chars(), x, y, colour, size)
+}
+
+fn bowl_chrome_chars<I: Iterator<Item = char>>(painter: &egui::Painter, v: &View, art: &Art, d: &Data, chars: &dyn Fn() -> I, x: f32, y: f32, colour: Option<usize>, size: f32) -> f32 {
+    chrome_from_chars(painter, v, art, d, chars, x, y, colour, size)
+}
+
+/// Match String::replace("%C", hand) while yielding characters without allocating the replaced String.
+fn bowl_hand_chars(text: &str, hand: char) -> impl Iterator<Item = char> + '_ {
+    let mut parts = text.split("%C");
+    let mut part = parts.next().unwrap_or_default().chars();
+    let mut insert_hand = false;
+    std::iter::from_fn(move || loop {
+        if insert_hand {
+            insert_hand = false;
+            return Some(hand);
+        }
+        if let Some(ch) = part.next() {
+            return Some(ch);
+        }
+        part = parts.next()?.chars();
+        insert_hand = true;
+    })
+}
+
 /// Tekken Bowl's HUD (OpenKumite's: the original's, 0x3E4BC0, and its gauges' sprites are not decoded): each player's
 /// score sheet (ten frames, the balls' marks, the running totals; the one bowling lit), the prompt and the meters of
 /// the throw's step (the spin meter between the hand's bounds, the power meter), SPEED in MPH (0x3EAC88) once the
@@ -5425,29 +6503,35 @@ pub fn bowl_hud(painter: &egui::Painter, v: &View, art: &Art, d: &Data, scene: &
         Phase::Throw(_) if b.rolled.is_none() => Some(3),
         _ => None,
     };
-    if let (Some(s), false) = (step, progress().bowl_off[0]) {
+    if let (Some(s), false) = (step, with_progress(|p| p.bowl_off[0])) {
         let ball = b.cards.get(b.current).map_or(0, |c| c.at().ball.min(2));
         help_line(painter, v, art, d, 93 + 4 * ball + s, 0);
     }
-    let text = |t: &str, x: f32, y: f32, colour: usize, size: f32| chrome(painter, v, art, d, t, x, y, Some(colour), size);
+    let text = |t: &str, x: f32, y: f32, colour: usize, size: f32| bowl_chrome(painter, v, art, d, t, x, y, Some(colour), size);
     // BOWL STYLE / SWITCH HANDS:R or L, 120 frames after SELECT switched the hand (0x3EBADC)
     if b.style > 0 {
-        text(&scene.text("bowl_style", "BOWL STYLE"), 239.0, 364.0, 15, 4.0);
-        text(&scene.text("switch_hands", "SWITCH HANDS:%C").replace("%C", if bowler.is_some_and(|p| p.left) { "L" } else { "R" }), 174.0, 384.0, 15, 5.0);
+        text(bowl_text(scene, "bowl_style", "BOWL STYLE"), 239.0, 364.0, 15, 4.0);
+        let hands = bowl_text(scene, "switch_hands", "SWITCH HANDS:%C");
+        let hand = if bowler.is_some_and(|p| p.left) { 'L' } else { 'R' };
+        bowl_chrome_chars(painter, v, art, d, &|| bowl_hand_chars(hands, hand), 174.0, 384.0, Some(15), 5.0);
     }
     // REPLAY while the slow replay after the roll plays, blinking (0x3EF348)
     if b.replay.on && b.replay.slow && b.replay.left == 0 && frame & 0x30 != 0 {
-        text(&scene.text("replay", "REPLAY"), 48.0, 412.0, 14, 5.0);
+        text(bowl_text(scene, "replay", "REPLAY"), 48.0, 412.0, 14, 5.0);
     }
     // SPEED from z 4000 on and over a spectator's K.O. (0x3EAD18): the mph's whole part, its hundredths, MPH; dashes
     // for a charge
     let past = b.rolled.is_some() && (b.ball.pos.z >= 4000.0 || matches!(b.phase, Phase::Charge(_)));
     if past && matches!(b.phase, Phase::Throw(_) | Phase::Charge(_) | Phase::Ko(_)) {
         let mph = b.mph();
-        let (whole, part) = if matches!(b.phase, Phase::Charge(_)) || b.speed <= 0.0 { (" --".into(), ".--".into()) } else { (format!("{:3}", mph / 100), format!(".{:02}", mph % 100)) };
         text("SPEED", 464.0, 396.0, 5, 4.0);
-        text(&whole, 448.0, 412.0, 5, 5.0);
-        text(&part, 512.0, 417.0, 5, 4.0);
+        if matches!(b.phase, Phase::Charge(_)) || b.speed <= 0.0 {
+            text(" --", 448.0, 412.0, 5, 5.0);
+            text(".--", 512.0, 417.0, 5, 4.0);
+        } else {
+            bowl_chrome_chars(painter, v, art, d, &|| printf_chars("%3d", mph / 100), 448.0, 412.0, Some(5), 5.0);
+            bowl_chrome_chars(painter, v, art, d, &|| printf_chars(".%02d", mph % 100), 512.0, 417.0, Some(5), 4.0);
+        }
         text("MPH", 564.0, 422.0, 5, 3.0);
     }
     // OVER CHARGED, blinking (0x3EB830)
@@ -5480,24 +6564,24 @@ pub fn bowl_results(painter: &egui::Painter, v: &View, art: &Art, d: &Data, scen
         for (m, body) in teams.get(p).into_iter().flatten().enumerate() {
             let x = 216.0 + 64.0 * m as f32;
             image(painter, v, art, "003_110.png", [x - 2.0, 62.0 + dy, 55.0, 56.0], Color32::WHITE);
-            image(painter, v, art, &d.picture(&["select", "faces", &body.to_string()]), [x, 64.0 + dy, 51.0, 52.0], Color32::WHITE);
+            image(painter, v, art, bowl_face_picture(&d.raw, *body), [x, 64.0 + dy, 51.0, 52.0], Color32::WHITE);
         }
-        chrome(painter, v, art, d, &format!("PLAYER{}", p + 1), 48.0, 116.0 + dy, Some(14), 5.0);
+        bowl_chrome_chars(painter, v, art, d, &|| "PLAYER".chars().chain(IntegerChars::unsigned((p + 1) as u64)), 48.0, 116.0 + dy, Some(14), 5.0);
         let (word, w, colour) = match b.winner() {
-            None => (scene.text("draw", "DRAW"), 70.0, 10),
-            Some(k) if k == p => (scene.text("winners", "WINNERS"), 115.0, if frame & 2 != 0 { 2 } else { 11 }),
-            Some(_) => (scene.text("losers", "LOSERS"), 101.0, 12),
+            None => (bowl_text(scene, "draw", "DRAW"), 70.0, 10),
+            Some(k) if k == p => (bowl_text(scene, "winners", "WINNERS"), 115.0, if frame & 2 != 0 { 2 } else { 11 }),
+            Some(_) => (bowl_text(scene, "losers", "LOSERS"), 101.0, 12),
         };
-        chrome(painter, v, art, d, &word, 472.0 - w, 78.0 + dy, Some(colour), 8.0);
-        chrome(painter, v, art, d, &format!("{:3}", card.total()), 415.0, 110.0 + dy, Some(colour), 8.0);
+        bowl_chrome(painter, v, art, d, word, 472.0 - w, 78.0 + dy, Some(colour), 8.0);
+        bowl_chrome_chars(painter, v, art, d, &|| printf_chars("%3d", u32::from(card.total())), 415.0, 110.0 + dy, Some(colour), 8.0);
         bowl_card_of(painter, v, art, d, b, p, [36.0, 128.0 + dy], frame);
         if let Some(place) = placed.get(p).copied().flatten().filter(|&k| k < 5 && frame & 0x30 != 0) {
             let c = Some(if frame & 2 != 0 { 11 } else { 2 });
             if frame & 0x40 != 0 {
-                chrome(painter, v, art, d, &scene.text("new", "NEW"), 97.0, 78.0 + dy, c, 4.0);
-                chrome(painter, v, art, d, &scene.text("record", "RECORD!"), 63.0, 96.0 + dy, c, 4.0);
+                bowl_chrome(painter, v, art, d, bowl_text(scene, "new", "NEW"), 97.0, 78.0 + dy, c, 4.0);
+                bowl_chrome(painter, v, art, d, bowl_text(scene, "record", "RECORD!"), 63.0, 96.0 + dy, c, 4.0);
             } else {
-                chrome(painter, v, art, d, ["1ST", "2ND", "3RD", "4TH", "5TH"][place], 91.0, 84.0 + dy, c, 5.0);
+                bowl_chrome(painter, v, art, d, ["1ST", "2ND", "3RD", "4TH", "5TH"][place], 91.0, 84.0 + dy, c, 5.0);
             }
         }
     }
@@ -5527,15 +6611,12 @@ pub fn bowl_records(
     cursor: Option<usize>,
     frame: u64,
 ) {
-    let mut list = list.to_vec();
-    let letters = record_letters(d);
-    if let (Some(k), Some(c)) = (new, cursor) {
-        if let (Some(r), true) = (list.get_mut(k), frame & 0x10 == 0) {
-            r.name.push(letters.get(c).copied().unwrap_or(' '));
-        }
-    }
-    bowl_top(painter, v, art, d, scene, &list, new, 255);
-    chrome(painter, v, art, d, &scene.text("king", "THE KING OF IRONBOWL"), 112.0, 40.0, Some(15), 5.0);
+    let preview = match (new, cursor) {
+        (Some(k), Some(c)) if frame & 0x10 == 0 && list.get(k).is_some() => Some((k, d.raw["records"]["letters"].as_str().unwrap_or_default().chars().nth(c).unwrap_or(' '))),
+        _ => None,
+    };
+    bowl_top_preview(painter, v, art, d, scene, list, new, 255, preview);
+    bowl_chrome(painter, v, art, d, bowl_text(scene, "king", "THE KING OF IRONBOWL"), 112.0, 40.0, Some(15), 5.0);
     if cursor.is_none() {
         exit_start(painter, v, art, d);
     }
@@ -5545,14 +6626,30 @@ pub fn bowl_records(
 fn exit_start(painter: &egui::Painter, v: &View, art: &Art, d: &Data) {
     let h = &d.raw["help"]["band"]["rect"];
     Art::shade(painter, v, sv([num(&h[0]), 419.0, num(&h[2]), 48.0]), [rgba(&d.raw["help"]["band"]["colour"]); 4]);
-    chrome(painter, v, art, d, "EXIT:START", 72.0, 440.0, Some(5), 4.0);
+    bowl_chrome(painter, v, art, d, "EXIT:START", 72.0, 440.0, Some(5), 4.0);
 }
 
 /// TOP 5 BOWLERS from the Bowl pause (0x3F3118): over the hall as it stands, with no shade of its own; the row under
 /// the cursor lit by the band (0x3F2A38) before the list (0x3F2D00), THE KING OF IRONBOWL above, the help line 109
 /// (or EXIT:START with the help off); `sheet` (the frame): the cursor's record's SCORE SHEET instead of the list.
 #[allow(clippy::too_many_arguments)]
+#[allow(dead_code)]
 pub fn bowl_pause_top(painter: &egui::Painter, v: &View, art: &Art, d: &Data, scene: &kumite_game::bowl::BowlScene, list: &[kumite_game::bowl::Record], cursor: usize, sheet: Option<u64>) {
+    bowl_pause_top_body(painter, v, art, d, scene, list, cursor, sheet);
+    bowl_pause_top_help(painter, v, art, d, scene, with_progress(|p| p.setting(d, HELP_ROW) != 0));
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn bowl_pause_top_from_progress(painter: &egui::Painter, v: &View, art: &Art, d: &Data, scene: &kumite_game::bowl::BowlScene, cursor: usize, sheet: Option<u64>) {
+    with_progress(|p| {
+        let list = bowlers_or_defaults(p.bowlers.as_deref(), &scene.records.defaults);
+        bowl_pause_top_body(painter, v, art, d, scene, list, cursor, sheet);
+        bowl_pause_top_help(painter, v, art, d, scene, p.setting(d, HELP_ROW) != 0);
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn bowl_pause_top_body(painter: &egui::Painter, v: &View, art: &Art, d: &Data, scene: &kumite_game::bowl::BowlScene, list: &[kumite_game::bowl::Record], cursor: usize, sheet: Option<u64>) {
     match (sheet, list.get(cursor)) {
         (Some(frame), Some(r)) => bowl_sheet(painter, v, art, d, scene, r, cursor, frame),
         _ => {
@@ -5560,8 +6657,11 @@ pub fn bowl_pause_top(painter: &egui::Painter, v: &View, art: &Art, d: &Data, sc
             bowl_top(painter, v, art, d, scene, list, None, 0);
         }
     }
-    chrome(painter, v, art, d, &scene.text("king", "THE KING OF IRONBOWL"), 112.0, 40.0, Some(15), 5.0);
-    if progress().setting(d, HELP_ROW) != 0 {
+    bowl_chrome(painter, v, art, d, bowl_text(scene, "king", "THE KING OF IRONBOWL"), 112.0, 40.0, Some(15), 5.0);
+}
+
+fn bowl_pause_top_help(painter: &egui::Painter, v: &View, art: &Art, d: &Data, _scene: &kumite_game::bowl::BowlScene, help: bool) {
+    if help {
         help_line(painter, v, art, d, 109, 0);
     } else {
         exit_start(painter, v, art, d);
@@ -5575,7 +6675,7 @@ pub fn bowl_pause_top(painter: &egui::Painter, v: &View, art: &Art, d: &Data, sc
 #[allow(clippy::too_many_arguments)]
 fn bowl_sheet(painter: &egui::Painter, v: &View, art: &Art, d: &Data, scene: &kumite_game::bowl::BowlScene, r: &kumite_game::bowl::Record, place: usize, frame: u64) {
     use kumite_sim::bowl::Mark;
-    chrome(painter, v, art, d, &scene.text("score_sheet", "SCORE SHEET"), 203.0, 80.0, Some(10), 5.0);
+    bowl_chrome(painter, v, art, d, bowl_text(scene, "score_sheet", "SCORE SHEET"), 203.0, 80.0, Some(10), 5.0);
     let colour = match r.score {
         300.. => [11, 2][usize::from(frame & 2 != 0)],
         230.. => 11,
@@ -5583,23 +6683,23 @@ fn bowl_sheet(painter: &egui::Painter, v: &View, art: &Art, d: &Data, scene: &ku
         100.. => 9,
         _ => 21,
     };
-    let ordinal = scene.texts.get("ordinals").and_then(|o| o.get(place)).and_then(|o| o.as_str()).unwrap_or_default().to_string();
-    let rank = scene.text("rank", "RANK %s:%3d").replace("%s", &ordinal).replace("%3d", &format!("{:3}", r.score));
-    chrome(painter, v, art, d, &rank, 106.0, 212.0, Some(colour), 8.0);
+    let ordinal = scene.texts.get("ordinals").and_then(|o| o.get(place)).and_then(Value::as_str).unwrap_or_default();
+    let rank = bowl_text(scene, "rank", "RANK %s:%3d");
+    bowl_chrome_chars(painter, v, art, d, &|| bowl_rank_chars(rank, ordinal, r.score), 106.0, 212.0, Some(colour), 8.0);
     bowl_card(painter, v, art, d, std::slice::from_ref(&r.card), None, [36.0, 100.0], (1, 10), true, frame);
     for (m, body) in r.bodies.iter().enumerate() {
         let y = 296.0 + 80.0 * m as f32;
         image(painter, v, art, "003_110.png", [202.0, y - 2.0, 55.0, 56.0], Color32::WHITE);
-        image(painter, v, art, &d.picture(&["select", "faces", &body.to_string()]), [204.0, y, 51.0, 52.0], Color32::WHITE);
+        image(painter, v, art, bowl_face_picture(&d.raw, *body), [204.0, y, 51.0, 52.0], Color32::WHITE);
     }
-    chrome(painter, v, art, d, &scene.text("summary", "SUMMARY"), 365.0, 259.0, Some(19), 5.0);
+    bowl_chrome(painter, v, art, d, bowl_text(scene, "summary", "SUMMARY"), 365.0, 259.0, Some(19), 5.0);
     let count = |kinds: &[Mark]| r.card.marks.iter().filter(|m| kinds.contains(m)).count();
     let counts = [count(&[Mark::Strike]), count(&[Mark::Spare]), count(&[Mark::Miss]), count(&[Mark::Foul]), count(&[Mark::Split])];
-    let labels = scene.texts.get("summary_rows").and_then(|l| l.as_array()).cloned().unwrap_or_default();
+    let labels = scene.texts.get("summary_rows").and_then(Value::as_array);
     for (k, (n, c)) in counts.iter().zip([2, 17, 1, 10, 22]).enumerate() {
         let y = 285.0 + 26.0 * k as f32;
-        chrome(painter, v, art, d, labels.get(k).and_then(|l| l.as_str()).unwrap_or_default(), 336.0, y, Some(c), 5.0);
-        chrome(painter, v, art, d, &format!(":{n:2}"), 476.0, y, Some(c), 5.0);
+        bowl_chrome(painter, v, art, d, labels.and_then(|rows| rows.get(k)).and_then(Value::as_str).unwrap_or_default(), 336.0, y, Some(c), 5.0);
+        bowl_chrome_chars(painter, v, art, d, &|| printf_chars(":%2d", *n as u32), 476.0, y, Some(c), 5.0);
     }
 }
 
@@ -5778,7 +6878,7 @@ fn bowl_callout(painter: &egui::Painter, v: &View, art: &Art, d: &Data, scene: &
         _ => return,
     };
     if f < 150 {
-        chrome(painter, v, art, d, c, x, y, Some(colour), 10.0);
+        bowl_chrome(painter, v, art, d, c, x, y, Some(colour), 10.0);
     }
 }
 
@@ -5833,7 +6933,7 @@ pub fn draw_bowl_options(painter: &egui::Painter, v: &View, art: &Art, d: &Data,
         Art::shade(painter, v, sv(r), [Color32::from_gray(195); 4]);
     }
     Art::shade(painter, v, sv([x - 6.0, y - 6.0, w + 12.0, h + 12.0]), [rgba(&p["colour"]); 4]);
-    let off = progress().bowl_off;
+    let off = with_progress(|p| p.bowl_off);
     let bar = |bx: f32, by: f32| {
         let (on, b0, b1) = (rgba(&p["bar"]["colour"]), num(&p["bar"]["y"][0]), num(&p["bar"]["y"][1]));
         Art::shade(painter, v, sv([155.0, by + b0, bx + 30.0, b1 - b0]), [on, Color32::TRANSPARENT, on, Color32::TRANSPARENT]);
@@ -5845,34 +6945,34 @@ pub fn draw_bowl_options(painter: &egui::Painter, v: &View, art: &Art, d: &Data,
         let y = 200.0 + 20.0 * k as f32;
         let on = !off[k];
         // (the label before its value's printf codes)
-        let text = scene.text(key, label);
+        let text = bowl_text(scene, key, label);
         let label = text.split('%').next().unwrap_or_default();
         if cursor == k {
             bar([291.0, 322.0][k], y);
             sprite(painter, v, art, arrow, [450.0, 483.0][k], y - ah, Color32::WHITE);
         }
-        let end = chrome(painter, v, art, d, label, 155.0, y, Some(if cursor == k { 11 } else { 5 }), 4.0);
-        chrome(painter, v, art, d, if on { "ON" } else { "OFF" }, end, y, Some(if on { 16 } else { 12 }), 4.0);
+        let end = bowl_chrome(painter, v, art, d, label, 155.0, y, Some(if cursor == k { 11 } else { 5 }), 4.0);
+        bowl_chrome(painter, v, art, d, if on { "ON" } else { "OFF" }, end, y, Some(if on { 16 } else { 12 }), 4.0);
     }
-    if d.jukebox_open(&progress()) {
+    if with_progress(|p| d.jukebox_open(p)) {
         // JUKEBOX: its track (OFF: none), the arrows either side under the cursor
-        let name = progress().jukebox.and_then(|k| music(d).get(k).map(|m| m.1.clone())).unwrap_or_else(|| "OFF".into());
+        let name = with_progress(|p| p.jukebox).and_then(|k| music_track(d, k).map(|m| m.1)).unwrap_or("OFF");
         if cursor == 2 {
             bar(298.0, 240.0);
             let left = d.raw["menu"]["arrows"]["pictures"][0].as_str().unwrap_or_default();
             sprite(painter, v, art, left, 296.0, 240.0 - ah, Color32::WHITE);
             sprite(painter, v, art, arrow, 475.0, 240.0 - ah, Color32::WHITE);
         }
-        let label = scene.text("jukebox", "JUKEBOX: ");
-        let end = chrome(painter, v, art, d, label.split('%').next().unwrap_or_default(), 155.0, 240.0, Some(if cursor == 2 { 11 } else { 5 }), 4.0);
-        chrome(painter, v, art, d, &name, end, 240.0, Some(17), 4.0);
+        let label = bowl_text(scene, "jukebox", "JUKEBOX: ");
+        let end = bowl_chrome(painter, v, art, d, label.split('%').next().unwrap_or_default(), 155.0, 240.0, Some(if cursor == 2 { 11 } else { 5 }), 4.0);
+        bowl_chrome(painter, v, art, d, name, end, 240.0, Some(17), 4.0);
     } else {
-        chrome(painter, v, art, d, &scene.text("bonus", "BONUS AT 200 PTS"), 155.0, 240.0, Some(17), 4.0);
+        bowl_chrome(painter, v, art, d, bowl_text(scene, "bonus", "BONUS AT 200 PTS"), 155.0, 240.0, Some(17), 4.0);
     }
     if cursor == 3 {
         bar(70.0, 260.0);
     }
-    chrome(painter, v, art, d, &scene.text("exit", "EXIT"), 155.0, 260.0, Some(if cursor == 3 { 11 } else { 5 }), 4.0);
+    bowl_chrome(painter, v, art, d, bowl_text(scene, "exit", "EXIT"), 155.0, 260.0, Some(if cursor == 3 { 11 } else { 5 }), 4.0);
     if cursor < 3 {
         help_line(painter, v, art, d, 106 + cursor, usize::from(!off.get(cursor).copied().unwrap_or(false)));
     }
@@ -5894,9 +6994,23 @@ pub fn bowl_pause_card(painter: &egui::Painter, v: &View, art: &Art, d: &Data, s
 /// its place large at x 16 with ST / ND / RD / TH after it, the team's two faces in their frames from x 176 (52 apart),
 /// the score right-aligned on 364 (size 9) and PTS at 408, the name at 468.
 pub fn bowl_top(painter: &egui::Painter, v: &View, art: &Art, d: &Data, scene: &kumite_game::bowl::BowlScene, list: &[kumite_game::bowl::Record], new: Option<usize>, back: u8) {
+    bowl_top_preview(painter, v, art, d, scene, list, new, back, None);
+}
+
+fn bowl_top_preview(
+    painter: &egui::Painter,
+    v: &View,
+    art: &Art,
+    d: &Data,
+    scene: &kumite_game::bowl::BowlScene,
+    list: &[kumite_game::bowl::Record],
+    new: Option<usize>,
+    back: u8,
+    preview: Option<(usize, char)>,
+) {
     // (`back`: after the results on their black, 255; from the pause over the hall, 0)
     Art::shade(painter, v, crate::art::FULL, [Color32::from_black_alpha(back); 4]);
-    chrome(painter, v, art, d, &scene.text("top", "TOP 5 BOWLERS"), 183.0, 64.0, Some(10), 5.0);
+    bowl_chrome(painter, v, art, d, bowl_text(scene, "top", "TOP 5 BOWLERS"), 183.0, 64.0, Some(10), 5.0);
     for (k, r) in list.iter().enumerate().take(5) {
         let y = 135.0 + 71.0 * k as f32;
         // (the new record: its row's band, colour 11)
@@ -5905,21 +7019,22 @@ pub fn bowl_top(painter: &egui::Painter, v: &View, art: &Art, d: &Data, scene: &
             record_band(painter, v, y);
         }
         let (c, score_c) = if lit { (11, 11) } else { (15, 21) };
-        let end = chrome(painter, v, art, d, &format!("{:2}", k + 1), 16.0, y - 27.0, Some(c), 10.0);
-        chrome(painter, v, art, d, ["ST", "ND", "RD"].get(k).copied().unwrap_or("TH"), end, y - 7.0, Some(c), 5.0);
+        let end = bowl_chrome_chars(painter, v, art, d, &|| printf_chars("%2d", (k + 1) as u32), 16.0, y - 27.0, Some(c), 10.0);
+        bowl_chrome(painter, v, art, d, ["ST", "ND", "RD"].get(k).copied().unwrap_or("TH"), end, y - 7.0, Some(c), 5.0);
         for (m, body) in r.bodies.iter().enumerate() {
             let x = 176.0 + 52.0 * m as f32;
             image(painter, v, art, "003_110.png", [x - 2.0, y - 59.0, 55.0, 56.0], Color32::WHITE);
-            image(painter, v, art, &d.picture(&["select", "faces", &body.to_string()]), [x, y - 57.0, 51.0, 52.0], Color32::WHITE);
+            image(painter, v, art, bowl_face_picture(&d.raw, *body), [x, y - 57.0, 51.0, 52.0], Color32::WHITE);
         }
         let x = match r.score {
             0..=9 => 364.0,
             10..=99 => 326.0,
             _ => 288.0,
         };
-        chrome(painter, v, art, d, &r.score.to_string(), x, y - 23.0, Some(score_c), 9.0);
-        chrome(painter, v, art, d, "PTS", 408.0, y - 3.0, Some(score_c), 4.0);
-        chrome(painter, v, art, d, &r.name, 468.0, y - 27.0, Some(c), 10.0);
+        bowl_chrome_chars(painter, v, art, d, &|| IntegerChars::unsigned(u64::from(r.score)), x, y - 23.0, Some(score_c), 9.0);
+        bowl_chrome(painter, v, art, d, "PTS", 408.0, y - 3.0, Some(score_c), 4.0);
+        let preview_char = preview.filter(|(row, _)| *row == k).map(|(_, ch)| ch);
+        bowl_chrome_chars(painter, v, art, d, &|| bowl_record_name_chars(&r.name, preview_char), 468.0, y - 27.0, Some(c), 10.0);
     }
 }
 
@@ -5927,6 +7042,120 @@ pub fn bowl_top(painter: &egui::Painter, v: &View, art: &Art, d: &Data, scene: &
 #[allow(clippy::unwrap_used, clippy::indexing_slicing)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bowl_rank_stream_matches_ordered_string_replacements() {
+        for (template, ordinal) in
+            [("RANK %s:%3d", "1ST"), ("%s %s = %3d / %3d", "2ND"), ("%s:%3d", "ORD%3d"), ("%s:%3d", "%s"), ("%sD", "X%3"), ("%3%s", "d"), ("no placeholders", ""), ("%s:%3d", "")]
+        {
+            for score in [0, 9, 10, 300, u16::MAX] {
+                let old = template.replace("%s", ordinal).replace("%3d", &format!("{score:3}"));
+                let new: String = bowl_rank_chars(template, ordinal, score).collect();
+                assert_eq!(new.as_bytes(), old.as_bytes(), "template={template:?}, ordinal={ordinal:?}, score={score}");
+            }
+        }
+    }
+
+    #[test]
+    fn bowl_top_list_borrow_matches_saved_or_default_clone_values() {
+        let saved = vec![kumite_game::bowl::Record { name: "SAVED".into(), score: 123, ..Default::default() }];
+        let defaults = vec![kumite_game::bowl::Record { name: "DEFAULT".into(), score: 45, ..Default::default() }];
+        let old_saved = saved.clone();
+        let borrowed_saved = bowlers_or_defaults(Some(saved.as_slice()), &defaults);
+        assert_eq!(borrowed_saved, old_saved.as_slice());
+        assert!(std::ptr::eq(borrowed_saved, saved.as_slice()), "saved records are borrowed, not cloned");
+
+        let old_defaults = defaults.clone();
+        let borrowed_defaults = bowlers_or_defaults(None, &defaults);
+        assert_eq!(borrowed_defaults, old_defaults.as_slice());
+        assert!(std::ptr::eq(borrowed_defaults, defaults.as_slice()), "default records are borrowed, not cloned");
+    }
+
+    #[test]
+    fn tag_brawl_winner_stream_matches_old_format_and_name_clone_bytes() {
+        for winner in 0..4usize {
+            let old_team = format!("TEAM {} WINS", winner + 1);
+            let new_team: String = "TEAM ".chars().chain(IntegerChars::unsigned((winner + 1) as u64)).chain(" WINS".chars()).collect();
+            assert_eq!(new_team.as_bytes(), old_team.as_bytes());
+            for name in ["KING", "ARMOR KING", "ÉCHIDNA"] {
+                let old_named = format!("{name} WINS");
+                let new_named: String = name.chars().chain(" WINS".chars()).collect();
+                assert_eq!(new_named.as_bytes(), old_named.as_bytes());
+                assert_eq!(font_glyphs_from(new_named.chars()).collect::<String>().as_bytes(), font_glyphs_from(old_named.chars()).collect::<String>().as_bytes());
+            }
+        }
+    }
+
+    #[test]
+    fn bowl_text_borrow_matches_the_owned_fallback_method() {
+        let texts = std::collections::BTreeMap::from([("present".to_owned(), serde_json::json!("localized")), ("not_string".to_owned(), serde_json::json!(12))]);
+        for (key, fallback) in [("present", "fallback"), ("missing", "fallback"), ("not_string", "fallback")] {
+            let old = texts.get(key).and_then(Value::as_str).unwrap_or(fallback).to_string();
+            let borrowed = bowl_text_from(&texts, key, fallback);
+            assert_eq!(borrowed.as_bytes(), old.as_bytes());
+        }
+    }
+
+    #[test]
+    fn bowl_hand_placeholder_stream_matches_string_replace_for_all_occurrences() {
+        for template in ["SWITCH HANDS:%C", "%C%C", "none", "left %C right %C", "%Ctail"] {
+            for hand in ['L', 'R'] {
+                let old = template.replace("%C", &hand.to_string());
+                let new: String = bowl_hand_chars(template, hand).collect();
+                assert_eq!(new.as_bytes(), old.as_bytes(), "template={template:?}, hand={hand}");
+            }
+        }
+    }
+
+    #[test]
+    fn bowl_hud_number_streams_match_old_format_bytes() {
+        for value in [0, 1, 9, 10, 99, 100, u16::MAX as u32] {
+            assert_eq!(printf_chars("%3d", value).collect::<String>().as_bytes(), format!("{value:3}").as_bytes());
+            assert_eq!(printf_chars("%2d", value).collect::<String>().as_bytes(), format!("{value:2}").as_bytes());
+            assert_eq!(IntegerChars::unsigned(u64::from(value)).collect::<String>().as_bytes(), value.to_string().as_bytes());
+            assert_eq!(printf_chars(".%02d", value % 100).collect::<String>().as_bytes(), format!(".{:02}", value % 100).as_bytes());
+        }
+    }
+
+    #[test]
+    fn bowl_record_preview_stream_matches_the_old_cloned_name_mutation() {
+        for name in ["", "PAU", "ÉCHO"] {
+            for preview in [None, Some('A'), Some(' ')] {
+                let mut old = name.to_owned();
+                if let Some(ch) = preview {
+                    old.push(ch);
+                }
+                let new: String = bowl_record_name_chars(name, preview).collect();
+                assert_eq!(new.as_bytes(), old.as_bytes(), "name={name:?}, preview={preview:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn bowl_face_and_music_borrowed_lookups_match_owned_path_values() {
+        let root = serde_json::json!({"select":{"faces":["face0.png", "face1.png", "face2.png", "face3.png"]}});
+        for body in 0..4usize {
+            let old = ["select", "faces", &body.to_string()]
+                .iter()
+                .fold(&root, |v, key| match key.parse::<usize>() {
+                    Ok(index) => &v[index],
+                    Err(_) => &v[*key],
+                })
+                .as_str()
+                .unwrap_or_default();
+            let new = bowl_face_picture(&root, body);
+            assert_eq!(new.as_bytes(), old.as_bytes(), "body={body}");
+        }
+
+        let tracks = serde_json::json!([
+            {"bgm": 7, "name": "FIRST"}, {"bgm": 254, "name": "EXIT"},
+            {"bgm": 9, "name": "SECOND"}, {"name": "NO BGM"}
+        ]);
+        let old: Vec<_> = tracks.as_array().unwrap().iter().filter_map(|m| Some((m["bgm"].as_u64().filter(|&b| b != 254)? as usize, m["name"].as_str().unwrap_or_default().to_string()))).collect();
+        let new: Vec<_> = (0..old.len()).filter_map(|k| music_track_at(tracks.as_array().unwrap(), k)).collect();
+        assert_eq!(new, old.iter().map(|(id, name)| (*id, name.as_str())).collect::<Vec<_>>());
+        assert_eq!(new.get(1).copied(), Some((9, "SECOND")));
+    }
 
     /// A front end in miniature: four characters, two selectable from the start, the schedule's next ones.
     /// ... with the PS2's unlocks (`--ttt-unlocks original`).
@@ -6911,7 +8140,9 @@ mod tests {
                     }
                 })
                 .collect();
-            let mut p = Posers { shown, loaded: vec![] };
+            // (round 20: `..Default::default()` so the next field added to `Posers` does not
+            // break this literal again — Claude's code reply #5)
+            let mut p = Posers { shown, loaded: vec![], ..Default::default() };
             p.keep_apart(&d, mode);
             let at: Vec<Vec<glam::Vec3>> = p.shown.iter().map(|m| m.room.iter().map(|&c| m.shift + place(&d, mode, m.slot, m.lift, m.height).transform_point3(c)).collect()).collect();
             for i in 0..at.len() {
@@ -6949,5 +8180,644 @@ mod tests {
         let mut big: Vec<usize> = (0..bodies.len()).collect();
         big.sort_by_key(|&b| std::cmp::Reverse(bodies[b].5.len()));
         stand(0, &[(0, big[0]), (1, big[1]), (2, big[2]), (3, big[3])]);
+    }
+
+    /// A stand-in body for synthetic posers: the smallest model the character loader
+    /// takes (one triangle skinned to one joint, as in kumite_assets' bad_files test),
+    /// loaded once. `keep_apart` never reads the character; the rooms are hand-made.
+    fn stand_in_character() -> Arc<kumite_assets::Character> {
+        static CHARACTER: std::sync::OnceLock<Arc<kumite_assets::Character>> = std::sync::OnceLock::new();
+        CHARACTER
+            .get_or_init(|| {
+                let (json, bin) = model();
+                Arc::new(kumite_assets::Character::from_glb(&glb(&json, &bin)).unwrap())
+            })
+            .clone()
+    }
+
+    /// A glb of a JSON chunk and a binary one.
+    fn glb(json: &serde_json::Value, bin: &[u8]) -> Vec<u8> {
+        let mut j = json.to_string().into_bytes();
+        j.resize(j.len().next_multiple_of(4), b' ');
+        let mut out = Vec::new();
+        for w in [0x4654_6C67, 2, (28 + j.len() + bin.len()) as u32, j.len() as u32, 0x4E4F_534A] {
+            out.extend(w.to_le_bytes());
+        }
+        out.extend(j);
+        out.extend([bin.len() as u32, 0x004E_4942].iter().flat_map(|w| w.to_le_bytes()));
+        out.extend(bin);
+        out
+    }
+
+    /// The smallest model both loaders take: one triangle skinned to one joint, a 1×1 PNG, one rotation track.
+    fn model() -> (serde_json::Value, Vec<u8>) {
+        let f = |v: &[f32]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
+        // a 1×1 RGBA PNG
+        let png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x01\0\0\0\x01\x08\x06\0\0\0\x1f\x15\xc4\x89\0\0\0\nIDATx\x9cc\0\x01\0\0\x05\0\x01\r\n-\xb4\0\0\0\0IEND\xaeB`\x82".to_vec();
+        let mut identity = [0.0; 16];
+        identity[0..16].iter_mut().step_by(5).for_each(|x| *x = 1.0);
+        let parts = [
+            f(&[0., 0., 0., 1., 0., 0., 0., 1., 0.]),
+            f(&[0.; 6]),
+            vec![0; 24],
+            f(&[1., 0., 0., 0.].repeat(3)),
+            [0u16, 1, 2].iter().flat_map(|i| i.to_le_bytes()).collect(),
+            f(&identity),
+            f(&[0.]),
+            f(&[0., 0., 0., 1.]),
+            png,
+        ];
+        let mut bin = Vec::new();
+        let mut views = Vec::new();
+        for p in &parts {
+            views.push(serde_json::json!({"buffer": 0, "byteOffset": bin.len(), "byteLength": p.len()}));
+            bin.extend(p);
+            bin.resize(bin.len().next_multiple_of(4), 0);
+        }
+        let acc = |view: usize, c: u32, count: usize, t: &str| serde_json::json!({"bufferView": view, "componentType": c, "count": count, "type": t});
+        let mut accessors = vec![
+            acc(0, 5126, 3, "VEC3"),
+            acc(1, 5126, 3, "VEC2"),
+            acc(2, 5123, 3, "VEC4"),
+            acc(3, 5126, 3, "VEC4"),
+            acc(4, 5123, 3, "SCALAR"),
+            acc(5, 5126, 1, "MAT4"),
+            acc(6, 5126, 1, "SCALAR"),
+            acc(7, 5126, 1, "VEC4"),
+        ];
+        accessors[0]["min"] = serde_json::json!([0, 0, 0]);
+        accessors[0]["max"] = serde_json::json!([1, 1, 0]);
+        accessors[6]["min"] = serde_json::json!([0]);
+        accessors[6]["max"] = serde_json::json!([0]);
+        let json = serde_json::json!({
+            "asset": {"version": "2.0"},
+            "buffers": [{"byteLength": bin.len()}],
+            "bufferViews": views,
+            "accessors": accessors,
+            "images": [{"bufferView": 8, "mimeType": "image/png"}],
+            "textures": [{"source": 0}],
+            "materials": [{"pbrMetallicRoughness": {"baseColorTexture": {"index": 0}}}],
+            "meshes": [{"primitives": [{"attributes": {"POSITION": 0, "TEXCOORD_0": 1, "JOINTS_0": 2, "WEIGHTS_0": 3}, "indices": 4, "material": 0}]}],
+            "nodes": [{"mesh": 0, "skin": 0}],
+            "skins": [{"joints": [0], "inverseBindMatrices": 5}],
+            "animations": [{"samplers": [{"input": 6, "output": 7}], "channels": [{"sampler": 0, "target": {"node": 0, "path": "rotation"}}]}],
+            "scenes": [{"nodes": [0]}],
+            "scene": 0,
+        });
+        (json, bin)
+    }
+
+    /// The miniature front end with select places and a camera injected (the fixture
+    /// has no `select.models`): places are [x, y, z, turn] in the game's units, a turn
+    /// of 32768 facing the camera squarely; the camera 5 m in front of them.
+    fn select_data(places: &[[f64; 4]]) -> Arc<Data> {
+        let mut d = data();
+        Arc::get_mut(&mut d).unwrap().raw["select"]["models"] = serde_json::json!({
+            "places": places,
+            "places_one_on_one": places,
+            "one_on_one_mode": 999,
+            "camera": {"eye": [0, 0, -5000], "pitch": 0, "yaw": 0, "h": 615},
+        });
+        d
+    }
+
+    fn synthetic_poser(slot: usize, lift: f32, room: Vec<glam::Vec3>) -> Poser {
+        Poser {
+            slot,
+            record: slot,
+            picked: false,
+            character: stand_in_character(),
+            clips: [0, 0],
+            lift,
+            height: None,
+            size: [1.0, 1.0],
+            room: Arc::new(room),
+            fingers: None,
+            hidden: Default::default(),
+            hands: Default::default(),
+            shift: glam::Vec3::ZERO,
+            frame: 0,
+        }
+    }
+
+    /// A room of cells on the real rooms' grid (middles at half-cell offsets).
+    fn grid_room(xs: std::ops::Range<i32>, ys: std::ops::Range<i32>, zs: std::ops::Range<i32>) -> Vec<glam::Vec3> {
+        let mut room = vec![];
+        for x in xs {
+            for y in ys.clone() {
+                for z in zs.clone() {
+                    room.push(glam::Vec3::new(x as f32 + 0.5, y as f32 + 0.5, z as f32 + 0.5) * ROOM_CELL);
+                }
+            }
+        }
+        room
+    }
+
+    /// The old `keep_apart` (before round 29), verbatim but for the receiver: the
+    /// reference the barred-units count is checked against.
+    fn keep_apart_reference(shown: &mut Vec<Poser>, d: &Data, mode: u32) {
+        let eye = select_camera(d).0;
+        let sight = |p: &Poser| (place(d, mode, p.slot, p.lift, p.height).w_axis.truncate() - eye) * glam::Vec3::new(1.0, 0.0, 1.0);
+        shown.sort_by(|a, b| sight(a).length().total_cmp(&sight(b).length()).then(a.slot.cmp(&b.slot)));
+        let mut rooms: Vec<Vec<glam::Vec3>> = vec![];
+        for p in shown {
+            let (at, way) = (place(d, mode, p.slot, p.lift, p.height), sight(p).normalize_or_zero());
+            let mut shift = glam::Vec3::ZERO;
+            // (a step back from one may go into another: again until clear of all, a few times at most)
+            for _ in 0..8 {
+                let room: Vec<glam::Vec3> = p.room.iter().map(|&c| at.transform_point3(c) + shift).collect();
+                let need = rooms.iter().map(|r| clearance(r, &room, way, ROOM_REACH)).fold(0.0, f32::max);
+                if need == 0.0 {
+                    break;
+                }
+                shift += way * need;
+            }
+            p.shift = shift;
+            rooms.push(p.room.iter().map(|&c| at.transform_point3(c) + shift).collect());
+        }
+    }
+
+    /// Run the new `keep_apart` and the reference on identical synthetic posers;
+    /// the shown order and every shift must match exactly. Returns the shifts.
+    fn assert_keep_apart_matches(d: &Data, shown: Vec<Poser>) -> Vec<glam::Vec3> {
+        let mut reference: Vec<Poser> = shown.iter().map(|p| synthetic_poser(p.slot, p.lift, (*p.room).clone())).collect();
+        keep_apart_reference(&mut reference, d, 0);
+        let mut posers = Posers { shown, ..Default::default() };
+        posers.keep_apart(d, 0);
+        assert_eq!(posers.shown.iter().map(|p| p.slot).collect::<Vec<_>>(), reference.iter().map(|p| p.slot).collect::<Vec<_>>(), "shown order");
+        for (new, old) in posers.shown.iter().zip(&reference) {
+            assert_eq!(new.shift, old.shift, "slot {}", new.slot);
+        }
+        posers.shown.iter().map(|p| p.shift).collect()
+    }
+
+    #[test]
+    fn first_free_units_finds_the_first_unbarred_unit() {
+        // (a depth array, as `barred_units` returns: units 0..=5000 barred once)
+        let mut bars = vec![0i32; 6002];
+        for depth in &mut bars[..=5000] {
+            *depth = 1;
+        }
+        assert_eq!(first_free_units(&bars, 0), 5001);
+        assert_eq!(first_free_units(&bars, 5001), 0);
+        assert_eq!(first_free_units(&bars, 2500), 2501);
+        assert_eq!(first_free_units(&bars, bars.len()), 0);
+    }
+
+    /// Round 29: the barred-units `keep_apart` stands synthetic posers exactly where
+    /// the old per-jump `clearance` loop stood them — disjoint, overlapping, three and
+    /// four together, and lifted apart. Rooms on the coarse cell grid, so no
+    /// ceil/floor boundary is near enough to flip.
+    #[test]
+    fn keep_apart_matches_the_reference_on_synthetic_rooms() {
+        let room = || grid_room(-3..3, 0..10, -1..1);
+        let places = [[0.0, 0.0, 0.0, 32768.0], [260.0, 0.0, 0.0, 32768.0], [-260.0, 0.0, 0.0, 32768.0], [520.0, 0.0, 0.0, 32768.0]];
+        let d = select_data(&places);
+        // an overlapping pair: the farther steps back
+        let shifts = assert_keep_apart_matches(&d, vec![synthetic_poser(0, 0.0, room()), synthetic_poser(1, 0.0, room())]);
+        assert!(shifts.iter().any(|s| s.length() > 0.1), "the pair overlaps: {shifts:?}");
+        // three and four together
+        let shifts = assert_keep_apart_matches(&d, (0..3).map(|slot| synthetic_poser(slot, 0.0, room())).collect());
+        assert!(shifts.iter().filter(|s| s.length() > 0.0).count() >= 2, "three together: {shifts:?}");
+        assert_keep_apart_matches(&d, (0..4).map(|slot| synthetic_poser(slot, 0.0, room())).collect());
+        // lifted into and out of each other
+        assert_keep_apart_matches(&d, vec![synthetic_poser(0, 0.0, room()), synthetic_poser(1, 500.0, room())]);
+        let shifts = assert_keep_apart_matches(&d, vec![synthetic_poser(0, 0.0, room()), synthetic_poser(1, 2000.0, room())]);
+        assert!(shifts.iter().all(|s| *s == glam::Vec3::ZERO), "lifted clear: {shifts:?}");
+        // rooms of different shapes
+        assert_keep_apart_matches(
+            &d,
+            vec![synthetic_poser(0, 0.0, grid_room(-6..2, 0..14, -2..2)), synthetic_poser(1, 120.0, grid_room(-1..4, 0..7, -1..2)), synthetic_poser(2, 0.0, grid_room(-2..2, 0..18, -1..1))],
+        );
+        // disjoint places: nobody steps back
+        let far = select_data(&[[-2000.0, 0.0, 0.0, 32768.0], [2000.0, 0.0, 0.0, 32768.0], [-2000.0, 0.0, 2000.0, 32768.0], [2000.0, 0.0, 2000.0, 32768.0]]);
+        let shifts = assert_keep_apart_matches(&far, (0..4).map(|slot| synthetic_poser(slot, 0.0, room())).collect());
+        assert!(shifts.iter().all(|s| *s == glam::Vec3::ZERO), "disjoint: {shifts:?}");
+    }
+
+    /// Round 30: `compute_shifts` (the worker's pure form) stands the same set
+    /// exactly where the synchronous `keep_apart` does, slot order and shift
+    /// bits alike, from the same pre-keep-apart shown set.
+    #[test]
+    fn compute_shifts_matches_keep_apart() {
+        let room = || grid_room(-3..3, 0..10, -1..1);
+        let d = select_data(&[[0.0, 0.0, 0.0, 32768.0], [260.0, 0.0, 0.0, 32768.0], [-260.0, 120.0, 0.0, 32768.0], [520.0, 0.0, 0.0, 32768.0]]);
+        let shown: Vec<Poser> = (0..4).map(|slot| synthetic_poser(slot, slot as f32 * 40.0, room())).collect();
+        let eye = select_camera(&d).0;
+        let inputs: Vec<(usize, glam::Mat4, Arc<Vec<glam::Vec3>>)> = shown.iter().map(|p| (p.slot, place(&d, 0, p.slot, p.lift, p.height), Arc::clone(&p.room))).collect();
+        let (shifts, stats) = compute_shifts(eye, inputs);
+        let mut posers = Posers { shown, ..Default::default() };
+        let sync_stats = posers.keep_apart(&d, 0);
+        assert_eq!(shifts.iter().map(|(slot, _)| *slot).collect::<Vec<_>>(), posers.shown.iter().map(|p| p.slot).collect::<Vec<_>>(), "slot order");
+        for ((slot, shift), poser) in shifts.iter().zip(&posers.shown) {
+            assert_eq!(shift.to_array().map(f32::to_bits), poser.shift.to_array().map(f32::to_bits), "slot {slot} shift bits");
+        }
+        assert_eq!((stats.pairs, stats.iterations, stats.room_cells), (sync_stats.pairs, sync_stats.iterations, sync_stats.room_cells));
+        assert!(shifts.iter().any(|(_, shift)| shift.length() > 0.1), "the set overlaps: {shifts:?}");
+    }
+
+    /// Round 30: no along-the-sight-line disjoint skip. A room a metre behind
+    /// another along `way` still bars the shift that would bring it into the
+    /// nearer one; only perpendicular separation leaves every unit free.
+    #[test]
+    fn barred_units_still_bars_along_the_way() {
+        let a = vec![glam::Vec3::ZERO];
+        let behind = vec![glam::Vec3::new(-1.0, 0.0, 0.0)];
+        let bars = barred_units(&a, &behind, glam::Vec3::X, ROOM_REACH);
+        assert!(bars[200] > 0, "shifting 1 m along way brings b into a: barred");
+        assert_eq!(bars[0], 0, "unshifted, a metre apart along way is clear");
+        let aside = vec![glam::Vec3::new(0.0, 1.0, 0.0)];
+        assert!(barred_units(&a, &aside, glam::Vec3::X, ROOM_REACH).iter().all(|&depth| depth == 0), "perpendicular separation bars nothing");
+    }
+
+    /// Round 30: a miss goes to the worker, the exact shift lands on drain, and
+    /// the same set again is a cache hit that restores it at once. An empty
+    /// shown set clears the target.
+    #[test]
+    fn update_shifts_worker_then_cache() {
+        let room = || grid_room(-3..3, 0..10, -1..1);
+        let d = select_data(&[[0.0, 0.0, 0.0, 32768.0], [260.0, 0.0, 0.0, 32768.0]]);
+        let shown = vec![synthetic_poser(0, 0.0, room()), synthetic_poser(1, 0.0, room())];
+        let mut posers = Posers { shown, ..Default::default() };
+        let update = posers.update_shifts(&d, 0);
+        assert!(update.triggered && update.miss && !update.hit);
+        assert_eq!((update.stats.pairs, update.stats.room_cells), (1, 240));
+        // the same set while pending does not re-request
+        assert!(!posers.update_shifts(&d, 0).triggered);
+        for _ in 0..5000 {
+            if posers.drain_shifts().1 > 0 {
+                break;
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert!(posers.shift_applied.is_some(), "the worker result landed");
+        let exact: Vec<glam::Vec3> = posers.shown.iter().map(|p| p.shift).collect();
+        assert!(exact.iter().any(|shift| shift.length() > 0.1), "the pair overlaps: {exact:?}");
+        // zero the shifts and forget the application: the cache restores them
+        for p in &mut posers.shown {
+            p.shift = glam::Vec3::ZERO;
+        }
+        posers.shift_applied = None;
+        let update = posers.update_shifts(&d, 0);
+        assert!(update.triggered && update.hit && !update.miss);
+        assert_eq!(posers.shown.iter().map(|p| p.shift).collect::<Vec<_>>(), exact);
+        // an empty shown set clears target and applied, and cancels pending
+        posers.shown.clear();
+        assert!(!posers.update_shifts(&d, 0).triggered);
+        assert!(posers.shift_target.is_none() && posers.shift_applied.is_none());
+    }
+
+    /// Round 29: on random rooms, slots and lifts the new shifts stay within one
+    /// `STEP` (5 mm, the accepted rounding divergence) of the reference's.
+    #[test]
+    fn keep_apart_random_rooms_stay_within_a_step_of_the_reference() {
+        let d = select_data(&[[0.0, 0.0, 0.0, 32768.0], [260.0, 0.0, 0.0, 32768.0], [-260.0, 0.0, 0.0, 32768.0], [520.0, 0.0, 0.0, 32768.0]]);
+        let mut state = 0x2545_F491_4F6C_DD1Du64;
+        let mut next = move || {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (state >> 33) as u32
+        };
+        for case in 0..50 {
+            let n = 2 + (next() % 3) as usize;
+            let mut slots = [0usize, 1, 2, 3];
+            for i in 0..n {
+                let j = i + next() as usize % (4 - i);
+                slots.swap(i, j);
+            }
+            let shown: Vec<Poser> = slots[..n]
+                .iter()
+                .map(|&slot| {
+                    let lift = (next() % 301) as f32;
+                    let mut room = vec![];
+                    for x in -4..4 {
+                        for y in 0..11 {
+                            for z in -2..2 {
+                                if next() % 3 == 0 {
+                                    room.push(glam::Vec3::new(x as f32 + 0.5, y as f32 + 0.5, z as f32 + 0.5) * ROOM_CELL);
+                                }
+                            }
+                        }
+                    }
+                    synthetic_poser(slot, lift, room)
+                })
+                .collect();
+            let mut reference: Vec<Poser> = shown.iter().map(|p| synthetic_poser(p.slot, p.lift, (*p.room).clone())).collect();
+            keep_apart_reference(&mut reference, &d, 0);
+            let mut posers = Posers { shown, ..Default::default() };
+            posers.keep_apart(&d, 0);
+            assert_eq!(posers.shown.iter().map(|p| p.slot).collect::<Vec<_>>(), reference.iter().map(|p| p.slot).collect::<Vec<_>>(), "case {case}: shown order");
+            for (new, old) in posers.shown.iter().zip(&reference) {
+                let apart = (new.shift - old.shift).length();
+                assert!(apart <= STEP + 1e-6, "case {case} slot {}: new {:?} reference {:?} ({apart} apart)", new.slot, new.shift, old.shift);
+            }
+        }
+    }
+
+    /// The room's growth covers the box about a marked cell, clamped to the block's edges, and leaves
+    /// the room alone when it grows by nothing.
+    #[test]
+    fn the_rooms_growth_covers_its_box() {
+        let size = glam::IVec3::new(5, 4, 3);
+        let at = |x: i32, y: i32, z: i32| ((z * size.y + y) * size.x + x) as usize;
+        // (the middle cell (2, 1, 1), grown by one: a 3 x 3 x 3 box about it)
+        let mut cells = vec![false; (5 * 4 * 3) as usize];
+        cells[at(2, 1, 1)] = true;
+        dilate(&mut cells, size, 1);
+        for (i, c) in cells.iter().enumerate() {
+            let (x, y, z) = (i as i32 % 5, i as i32 / 5 % 4, i as i32 / 20);
+            assert_eq!(*c, (1..=3).contains(&x) && (0..=2).contains(&y) && (0..=2).contains(&z), "cell {x},{y},{z}");
+        }
+        // (a corner cell grows only inwards)
+        let mut edge = vec![false; (5 * 4 * 3) as usize];
+        edge[at(0, 0, 0)] = true;
+        dilate(&mut edge, size, 2);
+        assert!(edge[at(0, 0, 0)] && edge[at(2, 0, 0)] && edge[at(0, 2, 0)] && edge[at(0, 0, 2)]);
+        assert!(!edge[at(4, 0, 0)] && !edge[at(0, 3, 0)] && !edge[at(0, 3, 2)]);
+        // (no growth: untouched)
+        let mut still = vec![false; (5 * 4 * 3) as usize];
+        still[at(2, 1, 1)] = true;
+        dilate(&mut still, size, 0);
+        assert_eq!(still.iter().filter(|c| **c).count(), 1);
+    }
+
+    /// One marked cell, grown by two: the full 5 x 5 x 5 box about it — the one-axis-at-a-time
+    /// passes each read the previous pass's output, so the growth is the box, not a cross.
+    #[test]
+    fn the_rooms_growth_makes_the_whole_box() {
+        let size = glam::IVec3::new(5, 5, 5);
+        let mut cells = vec![false; 125];
+        cells[62] = true; // the middle cell (2, 2, 2)
+        dilate(&mut cells, size, 2);
+        assert!(cells.iter().all(|c| *c), "all 125 cells");
+    }
+
+    /// The growth is the full box about each marked cell, clamped to the block: compare against
+    /// a brute-force box on random blocks (round 11, from Claude's code reply, adapted to the
+    /// real types — `&mut [bool]` and `glam::IVec3`).
+    #[test]
+    fn dilate_matches_a_brute_force_box_on_random_blocks() {
+        let n = 8i32;
+        let size = glam::IVec3::new(n, n, n);
+        let idx = |x: i32, y: i32, z: i32| ((z * size.y + y) * size.x + x) as usize;
+        let brute = |cells: &[bool], g: i32| -> Vec<bool> {
+            let mut out = vec![false; cells.len()];
+            for z in 0..n {
+                for y in 0..n {
+                    for x in 0..n {
+                        if !cells[idx(x, y, z)] {
+                            continue;
+                        }
+                        for dz in (z - g).max(0)..=(z + g).min(n - 1) {
+                            for dy in (y - g).max(0)..=(y + g).min(n - 1) {
+                                for dx in (x - g).max(0)..=(x + g).min(n - 1) {
+                                    out[idx(dx, dy, dz)] = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            out
+        };
+        let mut s = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = move || {
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (s >> 33) as u32
+        };
+        for g in 0..=3i32 {
+            for _ in 0..8 {
+                let cells0: Vec<bool> = (0..(n * n * n) as usize).map(|_| next() % 23 == 0).collect();
+                let want = brute(&cells0, g);
+                let mut got = cells0.clone();
+                dilate(&mut got, size, g);
+                assert_eq!(got, want, "grow {g}");
+            }
+        }
+    }
+
+    /// The movesets index is read + parsed once per select visit, not once per
+    /// character: two calls share the same `Arc`, and a missing index is the
+    /// same cached miss (an older pack's: the defaults apply, without a
+    /// re-read on every new character).
+    #[test]
+    fn the_moveset_index_is_read_once_per_select_visit() {
+        let dir = std::env::temp_dir().join(format!("openkumite-moveset-index-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("gamedata/movesets")).unwrap();
+        std::fs::write(dir.join("manifest.json"), r#"{"format": 8}"#).unwrap();
+        std::fs::write(dir.join("gamedata/movesets/index.json"), r#"{"models": [{"model_record": 7, "glb": "m.glb", "moveset_file": "s.json", "moveset_id": 1, "motion_scale": 2048}]}"#).unwrap();
+        let assets = kumite_assets::Assets::new(&dir).unwrap();
+        let mut posers = Posers::default();
+        let first = posers.moveset_index(&assets).unwrap();
+        let second = posers.moveset_index(&assets).unwrap();
+        assert!(std::sync::Arc::ptr_eq(&first, &second), "one parse, shared");
+        assert_eq!(first.models.iter().find(|m| m.model_record == 7).and_then(|m| m.motion_scale), Some(2048));
+        let _ = std::fs::remove_dir_all(&dir);
+        // (a missing index: the miss itself is cached, not re-read)
+        let bare = std::env::temp_dir().join(format!("openkumite-moveset-index-bare-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&bare);
+        std::fs::create_dir_all(&bare).unwrap();
+        std::fs::write(bare.join("manifest.json"), r#"{"format": 8}"#).unwrap();
+        let bare_assets = kumite_assets::Assets::new(&bare).unwrap();
+        let mut empty = Posers::default();
+        assert!(empty.moveset_index(&bare_assets).is_none());
+        assert!(empty.moveset_index(&bare_assets).is_none());
+        assert!(empty.moveset_index.is_some(), "the miss is cached");
+        let _ = std::fs::remove_dir_all(&bare);
+    }
+
+    /// `select_load` extracts the per-character values the background job needs: the motion
+    /// names, height, scale and ops from the select JSON, and the moveset entry for the record
+    /// (or the defaults when the index has none).
+    #[test]
+    fn select_load_extracts_the_per_character_values() {
+        let select = serde_json::json!({
+            "models": {
+                "motions": [["stand.glb", "pick.glb", 0.0], ["other.glb", "pick2.glb", 1.5]],
+                "heights": [null, 1.75],
+                "scales": [4096, 2048],
+                "ops": [[[], []], [[[1, 2, 3]], []]],
+            }
+        });
+        let moveset = kumite_sim::data::MovesetIndex {
+            models: vec![kumite_sim::data::ModelEntry {
+                model_record: 7,
+                glb: "m.glb".to_string(),
+                moveset_file: "s.json".to_string(),
+                moveset_id: 1,
+                hands: None,
+                face: None,
+                motion_scale: Some(2048),
+            }],
+        };
+        let got = select_load(&select, Some(&moveset), 7, 1);
+        assert_eq!(got.names, serde_json::json!(["other.glb", "pick2.glb", 1.5]));
+        assert!(!got.copier, "not the copier");
+        assert_eq!(got.height, Some(1.75));
+        assert_eq!(got.scale, 0.5, "2048 / 4096");
+        assert_eq!(got.ops, [vec![[1, 2, 3]], vec![]]);
+        assert_eq!(got.entry.as_ref().and_then(|e| e.motion_scale), Some(2048));
+        // (a character the index has no entry for: the defaults apply, no entry)
+        let plain = select_load(&select, Some(&moveset), 99, 0);
+        assert_eq!(plain.names, serde_json::json!(["stand.glb", "pick.glb", 0.0]));
+        assert_eq!(plain.height, None);
+        assert_eq!(plain.scale, 1.0, "4096 / 4096");
+        assert!(plain.entry.is_none());
+        // (the copier: no motions of his own, so he stands as the fighter he is — COPY_DEFAULT's names)
+        let mut motions = vec![serde_json::json!(["stand.glb", "pick.glb", 0.0]); 16];
+        motions[kumite_game::COPY_DEFAULT as usize] = serde_json::json!(["stand9.glb", "pick9.glb", 0.0]);
+        motions[kumite_game::COPIER as usize] = serde_json::Value::Null;
+        let copier = serde_json::json!({ "models": { "motions": motions, "heights": [], "scales": [], "ops": [] } });
+        let got = select_load(&copier, None, 7, kumite_game::COPIER as usize);
+        assert!(got.copier, "the copier");
+        assert_eq!(got.names, serde_json::json!(["stand9.glb", "pick9.glb", 0.0]));
+        assert!(got.entry.is_none(), "no moveset: no entry");
+    }
+
+    /// (Round 28, DeepSeek reply #4: the miss-path guard — request only on a true miss.)
+    #[test]
+    fn select_miss_requests_only_when_not_loaded_not_failed_not_pending() {
+        use std::collections::HashSet;
+        let mut loaded = HashSet::new();
+        let mut failed = HashSet::new();
+
+        // Miss: not loaded, not failed, not pending -> request.
+        assert!(should_request(7, &loaded, &failed, false));
+
+        // Already loaded -> do not request.
+        loaded.insert(7);
+        assert!(!should_request(7, &loaded, &failed, false));
+        loaded.remove(&7);
+
+        // Pending -> do not request.
+        assert!(!should_request(7, &loaded, &failed, true));
+
+        // Failed -> do not request again this visit.
+        failed.insert(7);
+        assert!(!should_request(7, &loaded, &failed, false));
+    }
+
+    /// (Round 28: the real miss path, not just the guard. `step` with a wanted record
+    /// whose body cannot load — a bare temp assets dir — must return with a pending
+    /// request and no poser built; the failure then arrives through the drain, lands in
+    /// `failed`, and is not re-requested. A synchronous load would leave nothing pending.)
+    #[test]
+    fn practice_damage_character_streams_match_signed_format_bytes() {
+        for value in [i32::MIN, -10_000, -100, -10, -1, 0, 1, 9, 10, 99, 100, 999, 1_000, i32::MAX] {
+            let old = format!("{value:03}");
+            let new: String = signed_zero_padded(i64::from(value), 3).collect();
+            assert_eq!(new.as_bytes(), old.as_bytes(), "zero-padded value {value}");
+
+            let old_total = format!("TOTAL DMG:{value}");
+            let new_total: String = practice_total_chars(value).collect();
+            assert_eq!(new_total.as_bytes(), old_total.as_bytes(), "total value {value}");
+        }
+        for (damage, percent) in [(i32::MIN, i32::MIN), (-1, -1), (0, 0), (1, 9), (99, 100), (999, 1_000), (i32::MAX, i32::MAX)] {
+            let old = format!("DMG:{damage} ({percent:03}%)");
+            let new: String = practice_damage_chars(damage, percent).collect();
+            assert_eq!(new.as_bytes(), old.as_bytes(), "damage={damage}, percent={percent}");
+        }
+    }
+
+    #[test]
+    fn select_shown_rows_match_legacy_vec_order_and_plate_tail() {
+        for picks in [vec![], vec![(3, 2)], vec![(1, 0), (4, 3), (8, 1), (9, 0), (10, 2)]] {
+            for hover in [None, Some(5), Some(1)] {
+                let old: Vec<_> = picks.iter().map(|&(i, costume)| (i, Some(costume))).chain(hover.map(|i| (i, None))).collect();
+                let new: Vec<_> = shown_rows(&picks, hover).collect();
+                assert_eq!(new, old, "picks={picks:?}, hover={hover:?}");
+                assert_eq!(new.len(), picks.len() + usize::from(hover.is_some()));
+
+                let old_tail: Vec<_> = old.iter().skip(old.len().saturating_sub(3)).copied().collect();
+                let new_tail: Vec<_> = shown_rows(&picks, hover).skip(new.len().saturating_sub(3)).collect();
+                assert_eq!(new_tail, old_tail, "plate tail, picks={picks:?}, hover={hover:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn select_borrowed_picture_and_name_lookups_match_owned_paths() {
+        let d = Data {
+            raw: serde_json::json!({
+                "select": {"random_face": "random.png", "locked_face": "locked.png", "faces": ["face0.png", "face1.png", "face2.png"], "tags": ["tag0.png", "tag1.png", "tag6.png"], "quick": {"names": {"texts": ["ZERO", "MODEL ONE"]}}},
+                "hud": {"plates": [{"picture": "plate0.png"}, {"picture": "plate1.png"}]}
+            }),
+            slots: vec![],
+            start: vec![],
+            schedule: vec![],
+            rivals: vec![],
+            fallback: vec![],
+            pairs: vec![],
+            arenas: vec![],
+            arcade: vec![],
+            round_frames: vec![],
+            endings: None,
+            ball: None,
+            force: false,
+            survival: vec![],
+            original_unlocks: false,
+            selections: std::collections::HashMap::from([(7, 1)]),
+        };
+        for path in [["select", "random_face"], ["select", "locked_face"]] {
+            let old = d.picture(&path);
+            let borrowed = d.picture_ref(&path);
+            assert_eq!(borrowed.as_bytes(), old.as_bytes());
+        }
+        for index in 0..=4 {
+            let old = d.picture(&["select", "faces", &index.to_string()]);
+            let borrowed = d.picture_index_ref(&["select", "faces"], index);
+            assert_eq!(borrowed.as_bytes(), old.as_bytes(), "face index {index}");
+
+            let old_tag = d.picture(&["select", "tags", &index.to_string()]);
+            let borrowed_tag = d.picture_index_ref(&["select", "tags"], index);
+            assert_eq!(borrowed_tag.as_bytes(), old_tag.as_bytes(), "tag index {index}");
+        }
+        for index in 0..=2 {
+            let old = d.picture(&["hud", "plates", &index.to_string(), "picture"]);
+            let borrowed = d.raw["hud"]["plates"][index]["picture"].as_str().unwrap_or_default();
+            assert_eq!(borrowed.as_bytes(), old.as_bytes(), "plate index {index}");
+        }
+        let old_name = d.name(7).unwrap();
+        let borrowed_name = d.name_ref(7).unwrap();
+        assert_eq!(borrowed_name.as_bytes(), old_name.as_bytes());
+        assert_eq!(borrowed_name.as_ptr(), d.raw["select"]["quick"]["names"]["texts"][1].as_str().unwrap().as_ptr());
+        assert_eq!(d.name_ref(99), None);
+    }
+
+    #[test]
+    fn select_step_on_a_miss_requests_async_and_never_loads_synchronously() {
+        let mut d = every();
+        Arc::get_mut(&mut d).unwrap().raw["select"]["models"] = serde_json::json!({});
+        let roster = roster();
+        let mut select = Select::new(ARCADE, &d, None);
+        select.sides[0].cursor = 0; // character 0, first costume record 10
+        let dir = std::env::temp_dir().join(format!("openkumite-select-miss-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("manifest.json"), r#"{"format": 8}"#).unwrap();
+        let assets = kumite_assets::Assets::new(&dir).unwrap();
+
+        let mut posers = Posers::default();
+        posers.step(&assets, &d, &roster, &select);
+        assert!(posers.shown.is_empty(), "no poser is built on the miss frame");
+        assert!(posers.loaded.is_empty() && posers.failed.is_empty(), "nothing loaded or failed synchronously");
+        assert!(posers.preload.is_pending(&10), "the wanted record was requested async");
+
+        // the worker's failure arrives through a later drain and is remembered
+        for _ in 0..1000 {
+            if posers.failed.contains(&10) {
+                break;
+            }
+            posers.step(&assets, &d, &roster, &select);
+            #[cfg(not(target_arch = "wasm32"))]
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(posers.failed.contains(&10), "the failed record is remembered for the visit");
+        assert!(posers.shown.is_empty(), "the slot stays empty for a failed record");
+        assert!(!posers.preload.is_pending(&10), "a failed record is not re-requested");
+        posers.step(&assets, &d, &roster, &select);
+        assert!(!posers.preload.is_pending(&10), "and still not re-requested on the next frame");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

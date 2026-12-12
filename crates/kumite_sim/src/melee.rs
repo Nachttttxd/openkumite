@@ -52,6 +52,8 @@ pub struct Melee {
     target_held: Vec<bool>,
     /// The throws / holds in progress: the pair and the moves that linked them.
     pub links: Vec<(usize, usize, [Current; 2])>,
+    /// Snapshot scratch for the throw-hits pass (reused, never observed).
+    links_scratch: Vec<(usize, usize, [Current; 2])>,
     pub clock: u32,
     pub state: MeleeState,
     /// Hits of the last step (attacker / victim are actor indices).
@@ -108,6 +110,7 @@ impl Melee {
             locked: vec![false; 4],
             target_held: vec![false; 4],
             links: Vec::new(),
+            links_scratch: Vec::new(),
             clock: ROUND_FRAMES,
             state: MeleeState::Fighting,
             hits: Vec::new(),
@@ -139,6 +142,7 @@ impl Melee {
             locked: vec![false; n],
             target_held: vec![false; n],
             links: Vec::new(),
+            links_scratch: Vec::new(),
             clock: ROUND_FRAMES,
             state: MeleeState::Fighting,
             hits: Vec::new(),
@@ -228,9 +232,24 @@ impl Melee {
     /// changed target turned to see the new one: the tag brawl's CPUs think before the step, so against the
     /// opponent the step fights and its pad's sides. Returns the actors that changed target.
     pub fn retarget_now(&mut self) -> Vec<usize> {
-        let before = self.target.clone();
+        // (stack snapshot of the targets; the returned list is the only allocation, and only when nonempty)
+        let n = self.actors.len();
+        let mut before_buf = [0usize; 16];
+        let before_vec: Vec<usize>;
+        let before: &[usize] = if n <= 16 {
+            before_buf[..n].copy_from_slice(&self.target[..n]);
+            &before_buf[..n]
+        } else {
+            before_vec = self.target.clone();
+            &before_vec
+        };
         self.retarget();
-        let changed: Vec<usize> = (0..self.actors.len()).filter(|&i| self.target[i] != before[i]).collect();
+        let mut changed: Vec<usize> = Vec::new();
+        for i in 0..n {
+            if self.target[i] != before[i] {
+                changed.push(i);
+            }
+        }
         for &i in &changed {
             let o = self.facing(i);
             self.actors[i].opponent = sight_of(&self.actors[o], &self.fight.data);
@@ -273,6 +292,9 @@ impl Melee {
     }
 
     fn retarget(&mut self) {
+        // (candidate foes in a reused stack buffer, heap only past 16 foes)
+        let mut candidates_buf = [0usize; 16];
+        let mut candidates_vec: Vec<usize> = Vec::new();
         for i in 0..self.actors.len() {
             if self.linked_with(i).is_some() {
                 continue;
@@ -285,14 +307,60 @@ impl Melee {
                 self.locked[i] = false;
             }
             let crowd = |j: usize| (0..self.actors.len()).filter(|&k| k != i && self.team[k] == self.team[i] && self.target[k] == j && self.standing(k) && !self.actors[k].inactive).count();
-            let dist = |j: usize| self.pick_cost(i, j) + self.crowd_cost * crowd(j) as f32;
-            // (actors out of play are nobody's target)
-            let foes: Vec<usize> = (0..self.actors.len()).filter(|&j| self.team[j] != self.team[i] && !self.actors[j].inactive).collect();
-            let standing: Vec<usize> = foes.iter().copied().filter(|&j| self.standing(j)).collect();
-            let pool = if standing.is_empty() { &foes } else { &standing };
-            let Some(&best) = pool.iter().min_by(|&&a, &&b| dist(a).total_cmp(&dist(b))) else { continue };
+            // (pick_cost's i-side basis hoisted out of the per-candidate calls: actors are immutable during
+            // one selection and root() is a pure add, so each candidate's f32 arithmetic keeps its exact
+            // operation order and result; the pub pick_cost stays for other callers)
+            let (sin, cos) = self.actors[i].yaw.dsin_cos();
+            let root_i = self.actors[i].root();
+            let behind_cost = self.behind_cost;
+            let dist = |j: usize| {
+                let d = self.actors[j].root() - root_i;
+                let len = d.length();
+                let behind = if len > 1.0 { (1.0 - (d.x * sin + d.z * cos) / len) / 2.0 } else { 0.0 };
+                len + behind_cost * behind + self.crowd_cost * crowd(j) as f32
+            };
+            // (actors out of play are nobody's target; standing foes compacted to the front, order kept,
+            // and if none stand the whole foe list stays the pool)
+            candidates_vec.clear();
+            let mut candidate_count = 0usize;
+            for j in 0..self.actors.len() {
+                if self.team[j] != self.team[i] && !self.actors[j].inactive {
+                    if candidate_count < 16 {
+                        candidates_buf[candidate_count] = j;
+                    } else {
+                        if candidate_count == 16 {
+                            candidates_vec.reserve(self.actors.len());
+                            candidates_vec.extend_from_slice(&candidates_buf);
+                        }
+                        candidates_vec.push(j);
+                    }
+                    candidate_count += 1;
+                }
+            }
+            let candidates: &mut [usize] = if candidate_count > 16 { &mut candidates_vec[..] } else { &mut candidates_buf[..candidate_count] };
+            let mut standing_count = 0usize;
+            for p in 0..candidate_count {
+                let j = candidates[p];
+                if self.standing(j) {
+                    candidates[standing_count] = j;
+                    standing_count += 1;
+                }
+            }
+            let pool: &[usize] = if standing_count == 0 { &candidates[..candidate_count] } else { &candidates[..standing_count] };
+            // (cached best distance: dist is pure within one i — target[i] is assigned only below — so each
+            // candidate is evaluated once instead of twice per comparison; replace only on Less keeps
+            // min_by's first-on-equal tie)
+            let mut best_iter = pool.iter();
+            let Some(&first) = best_iter.next() else { continue };
+            let (mut best, mut best_dist) = (first, None);
+            for &j in best_iter {
+                let (dj, db) = (dist(j), *best_dist.get_or_insert_with(|| dist(best)));
+                if dj.total_cmp(&db) == std::cmp::Ordering::Less {
+                    (best, best_dist) = (j, Some(dj));
+                }
+            }
             let cur = self.target[i];
-            if !pool.contains(&cur) || dist(best) + RETARGET_MARGIN < dist(cur) {
+            if !pool.contains(&cur) || best_dist.unwrap_or_else(|| dist(best)) + RETARGET_MARGIN < dist(cur) {
                 self.target[i] = best;
             }
         }
@@ -330,10 +398,10 @@ impl Melee {
             (None, None) => {}
         }
         let map = [a, b];
-        for mut h in self.fight.hits.drain(..) {
+        for h in &mut self.fight.hits {
             (h.attacker, h.victim) = (map[h.attacker], map[h.victim]);
-            self.hits.push(h);
         }
+        self.hits.append(&mut self.fight.hits);
     }
 
     /// One 60 Hz step: each actor's pad, collision volumes (last frame's pose) and animations.
@@ -341,7 +409,19 @@ impl Melee {
         let n = self.actors.len();
         self.fight.frame += 1;
         // (whose strikes landed last step: the objects' fire is gone on a hit)
-        let landed: Vec<bool> = (0..n).map(|k| self.hits.iter().any(|h| h.attacker == k)).collect();
+        let mut landed_buf = [false; 64];
+        let landed_vec: Vec<bool>;
+        let landed: &[bool] = if n <= 64 {
+            for h in &self.hits {
+                if h.attacker < n {
+                    landed_buf[h.attacker] = true;
+                }
+            }
+            &landed_buf[..n]
+        } else {
+            landed_vec = (0..n).map(|k| self.hits.iter().any(|h| h.attacker == k)).collect();
+            &landed_vec
+        };
         self.hits.clear();
         let gd = self.fight.data.clone();
         for i in 0..n {
@@ -382,19 +462,50 @@ impl Melee {
             if c.is_some_and(|c| gd.characters.unthrowable.contains(&c)) && self.actors[i].character != c {
                 sight.unthrowable = true;
             }
-            let other = self.actors[o].moveset.clone();
+            let other = (self.actors[i].current.bank != Bank::Partner).then(|| self.actors[o].moveset.clone());
             let f = &mut self.actors[i];
             f.opponent = sight;
-            if f.current.bank != Bank::Partner {
+            if let Some(other) = other {
                 f.partner = Some(other);
             }
             // (Ball's back-steps end early, as in its pair fight)
             f.early_end = if self.fight.ball_rules { gd.ball.end(f.alias) } else { None };
         }
-        let frozen: Vec<bool> = self.actors.iter().map(|f| f.freeze > 0).collect();
-        let roots_before: Vec<Vec3> = self.actors.iter().map(Fighter::root).collect();
+        // (snapshots before the moves, on the stack for up to 16 actors)
+        let mut frozen_buf = [false; 16];
+        let frozen_vec: Vec<bool>;
+        let frozen: &[bool] = if n <= 16 {
+            for (i, f) in self.actors.iter().enumerate() {
+                frozen_buf[i] = f.freeze > 0;
+            }
+            &frozen_buf[..n]
+        } else {
+            frozen_vec = self.actors.iter().map(|f| f.freeze > 0).collect();
+            &frozen_vec
+        };
+        let mut roots_buf = [Vec3::ZERO; 16];
+        let roots_vec: Vec<Vec3>;
+        let roots_before: &[Vec3] = if n <= 16 {
+            for (i, f) in self.actors.iter().enumerate() {
+                roots_buf[i] = f.root();
+            }
+            &roots_buf[..n]
+        } else {
+            roots_vec = self.actors.iter().map(Fighter::root).collect();
+            &roots_vec
+        };
         // (each one's move frame before this step: a throw's victim that does not move on is held for good)
-        let frame_before: Vec<u32> = self.actors.iter().map(|f| f.frame).collect();
+        let mut frame_buf = [0u32; 16];
+        let frame_vec: Vec<u32>;
+        let frame_before: &[u32] = if n <= 16 {
+            for (i, f) in self.actors.iter().enumerate() {
+                frame_buf[i] = f.frame;
+            }
+            &frame_buf[..n]
+        } else {
+            frame_vec = self.actors.iter().map(|f| f.frame).collect();
+            &frame_vec
+        };
         let fighting = self.state == MeleeState::Fighting;
         for i in 0..n {
             if self.actors[i].inactive {
@@ -411,13 +522,37 @@ impl Melee {
         }
         // throws and holds: a link move pairs the actor with its partner (a thrown actor breaking free) or its
         // target. Two throws on one pair on the same frame: the frame's parity picks the winner (0x800455A0)
-        let mut linking: Vec<(usize, usize)> = (0..n).filter(|&i| self.actors[i].started_with == Some(TRANSITION_LINK)).map(|i| (i, self.facing(i))).collect();
+        // (every linking pair found and judged before any pair runs, as the retain did)
+        let mut linking_buf = [(0usize, 0usize); 16];
+        let mut linking_vec: Vec<(usize, usize)> = Vec::new();
+        let mut linking_count = 0usize;
+        for i in 0..n {
+            if self.actors[i].started_with == Some(TRANSITION_LINK) {
+                let pair = (i, self.facing(i));
+                if linking_count < 16 {
+                    linking_buf[linking_count] = pair;
+                } else {
+                    if linking_count == 16 {
+                        linking_vec.reserve(n);
+                        linking_vec.extend_from_slice(&linking_buf);
+                    }
+                    linking_vec.push(pair);
+                }
+                linking_count += 1;
+            }
+        }
+        let linking: &mut [(usize, usize)] = if linking_count > 16 { &mut linking_vec[..] } else { &mut linking_buf[..linking_count] };
         let even = self.fight.frame.is_multiple_of(2);
-        linking.retain(|&(i, j)| {
+        let mut kept_count = 0usize;
+        for p in 0..linking_count {
+            let (i, j) = linking[p];
             let both = self.actors[j].started_with == Some(TRANSITION_LINK) && self.facing(j) == i;
-            !both || self.actors[i].thrown || self.actors[j].thrown || (i < j) == even
-        });
-        for (i, j) in linking {
+            if !both || self.actors[i].thrown || self.actors[j].thrown || (i < j) == even {
+                linking[kept_count] = (i, j);
+                kept_count += 1;
+            }
+        }
+        for &(i, j) in linking.iter().take(kept_count) {
             self.on_pair(i, j, |f| f.link(&gd, 0, None));
         }
         // facing, after every actor's logic, against where its opponent is now
@@ -450,7 +585,9 @@ impl Melee {
                 f.health = (f.health - f.self_damage * ONE).clamp(0, f.max_health);
             }
         }
-        for (a, b, _) in self.links.clone() {
+        self.links_scratch.clone_from(&self.links);
+        for i in 0..self.links_scratch.len() {
+            let (a, b, _) = self.links_scratch[i];
             self.on_pair(a, b, |f| f.throw_hits(&gd));
         }
         self.links.retain(|&(a, b, c)| {
@@ -476,17 +613,38 @@ impl Melee {
             !over
         });
         // the effect objects, seeing last step's contacts (as the pair fight's)
-        crate::step_objects(&mut self.objects, &gd, &self.actors, bodies, anims, &landed, true);
+        crate::step_objects(&mut self.objects, &gd, &self.actors, bodies, anims, landed, true);
         for f in &mut self.actors {
             (f.struck, f.whiffed, f.pushed, f.grabbed) = (false, false, false, None);
         }
         let free = |m: &Self, i: usize| !m.actors[i].inactive && m.linked_with(i).is_none();
         // (Tekken Tag's: the volumes in the pose of this frame; Tekken 3's the frame before's)
-        let posed = |m: &Self| -> Vec<Option<BodyVolumes>> { (0..n).map(|i| if m.tag_pairs { anims[i].volumes(&m.actors[i], &gd) } else { None }).collect() };
-        let now = posed(self);
+        // round82: stack snapshots (16 covers tag brawl 4 / coop cap 12), Vec fallback; the
+        // second snapshot reuses the buffer (first is dead after the push loop) at its original point
+        let mut posed_stack: [Option<BodyVolumes>; 16] = std::array::from_fn(|_| None);
+        let mut posed_heap: Vec<Option<BodyVolumes>> = Vec::new();
+        let now: &[Option<BodyVolumes>] = if n <= 16 {
+            for i in 0..n {
+                posed_stack[i] = if self.tag_pairs { anims[i].volumes(&self.actors[i], &gd) } else { None };
+            }
+            &posed_stack[..n]
+        } else {
+            posed_heap.extend((0..n).map(|i| if self.tag_pairs { anims[i].volumes(&self.actors[i], &gd) } else { None }));
+            &posed_heap[..n]
+        };
         // each one's place of the last push, which Tekken Tag's push measures its step from: the same for each pair
         // shortcut: a second pair measures from there through the first pair's push, upgrade if a crowd pushes oddly
-        let push_prev: Vec<Option<Vec3>> = self.actors.iter().map(|f| f.push_prev).collect();
+        let mut push_prev_stack: [Option<Vec3>; 16] = [None; 16];
+        let mut push_prev_heap: Vec<Option<Vec3>> = Vec::new();
+        let push_prev: &[Option<Vec3>] = if n <= 16 {
+            for i in 0..n {
+                push_prev_stack[i] = self.actors[i].push_prev;
+            }
+            &push_prev_stack[..n]
+        } else {
+            push_prev_heap.extend(self.actors.iter().map(|f| f.push_prev));
+            &push_prev_heap[..]
+        };
         // body push between every pair outside a throw (team mates too)
         for a in 0..n {
             for b in a + 1..n {
@@ -502,10 +660,24 @@ impl Melee {
             }
         }
         // the leash: back towards the group's centre (outside a throw)
-        let active: Vec<usize> = (0..n).filter(|&i| !self.actors[i].inactive).collect();
+        let mut active_stack = [0usize; 16];
+        let mut active_heap: Vec<usize> = Vec::new();
+        let active: &[usize] = if n <= 16 {
+            let mut len = 0;
+            for (i, actor) in self.actors.iter().enumerate().take(n) {
+                if !actor.inactive {
+                    active_stack[len] = i;
+                    len += 1;
+                }
+            }
+            &active_stack[..len]
+        } else {
+            active_heap.extend((0..n).filter(|&i| !self.actors[i].inactive));
+            &active_heap[..]
+        };
         if let (false, Some(leash)) = (active.is_empty(), self.leash) {
             let centre = active.iter().map(|&i| self.actors[i].root()).sum::<Vec3>() / active.len() as f32;
-            for &i in &active {
+            for &i in active {
                 let d = self.actors[i].root() - centre;
                 let flat = Vec3::new(d.x, 0.0, d.z);
                 let len = flat.length();
@@ -514,43 +686,92 @@ impl Melee {
                 }
             }
         }
-        let now = posed(self);
-        // hits between the teams; the frame's parity orders the pairs
-        let mut pairs: Vec<(usize, usize)> = (0..n).flat_map(|a| (0..n).map(move |b| (a, b))).filter(|&(a, b)| a < b && self.team[a] != self.team[b]).collect();
-        if !even {
-            pairs.reverse();
-        }
-        for (a, b) in pairs {
-            if !free(self, a) || !free(self, b) || (!self.standing(a) && !self.standing(b)) {
-                continue;
+        let now: &[Option<BodyVolumes>] = if n <= 16 {
+            for i in 0..n {
+                posed_stack[i] = if self.tag_pairs { anims[i].volumes(&self.actors[i], &gd) } else { None };
             }
-            let pair = [now[a].as_ref().unwrap_or(bodies[a]), now[b].as_ref().unwrap_or(bodies[b])];
-            // (the two's striking objects, owned by their slots)
-            let own = |o: &crate::objects::Object| [a, b].iter().position(|&k| k == o.owner).filter(|_| o.strikes).map(|owner| crate::objects::Object { owner, ..o.clone() });
-            self.fight.objects.list = self.objects.list.iter().filter_map(own).collect();
-            let slot = |o: usize| [a, b].iter().position(|&k| k == o);
-            self.fight.objects.registered = self.objects.registered.as_ref().map(|r| r.iter().filter_map(|&(o, p, q)| Some((slot(o)?, p, q))).collect());
-            self.on_pair(a, b, |f| f.resolve_hits(&gd, pair));
+            &posed_stack[..n]
+        } else {
+            posed_heap.clear();
+            posed_heap.extend((0..n).map(|i| if self.tag_pairs { anims[i].volumes(&self.actors[i], &gd) } else { None }));
+            &posed_heap[..n]
+        };
+        // hits between the teams; the frame's parity orders the pairs
+        // (team never changes during a step, so filtering in-loop keeps the collected order)
+        for ai in 0..n {
+            let a = if even { ai } else { n - 1 - ai };
+            for bi in 0..n.saturating_sub(a + 1) {
+                let b = if even { a + 1 + bi } else { n - 1 - bi };
+                if self.team[a] == self.team[b] {
+                    continue;
+                }
+                if !free(self, a) || !free(self, b) || (!self.standing(a) && !self.standing(b)) {
+                    continue;
+                }
+                let pair = [now[a].as_ref().unwrap_or(bodies[a]), now[b].as_ref().unwrap_or(bodies[b])];
+                // (the two's striking objects, owned by their slots)
+                let own = |o: &crate::objects::Object| [a, b].iter().position(|&k| k == o.owner).filter(|_| o.strikes).map(|owner| crate::objects::Object { owner, ..o.clone() });
+                self.fight.objects.list.clear();
+                self.fight.objects.list.extend(self.objects.list.iter().filter_map(own));
+                let slot = |o: usize| [a, b].iter().position(|&k| k == o);
+                match (&mut self.fight.objects.registered, &self.objects.registered) {
+                    (Some(dst), Some(src)) => {
+                        dst.clear();
+                        dst.extend(src.iter().filter_map(|&(o, p, q)| Some((slot(o)?, p, q))));
+                    }
+                    (dst, src) => *dst = src.as_ref().map(|r| r.iter().filter_map(|&(o, p, q)| Some((slot(o)?, p, q))).collect()),
+                }
+                self.on_pair(a, b, |f| f.resolve_hits(&gd, pair));
+            }
         }
         self.fight.objects.list.clear();
         if !gd.tag_moves {
-            let gon: Vec<bool> = self.actors.iter().map(|f| f.character == Some(17)).collect();
-            self.objects.on_hits(&self.hits, &gon);
+            let mut gon_buf = [false; 64];
+            let gon_vec: Vec<bool>;
+            let gon: &[bool] = if self.actors.len() <= 64 {
+                for (dst, f) in gon_buf.iter_mut().zip(&self.actors) {
+                    *dst = f.character == Some(17);
+                }
+                &gon_buf[..self.actors.len()]
+            } else {
+                gon_vec = self.actors.iter().map(|f| f.character == Some(17)).collect();
+                &gon_vec
+            };
+            self.objects.on_hits(&self.hits, gon);
         } else {
             self.objects.tag_hits(&self.hits);
         }
         if self.state == MeleeState::Fighting && self.links.is_empty() {
             self.clock = self.clock.saturating_sub(1);
             let teams = self.teams();
-            let left: Vec<usize> = (0..teams).filter(|&t| (0..n).any(|i| self.team[i] == t && self.standing(i))).collect();
+            let mut left_stack = [0usize; 16];
+            let mut left_heap: Vec<usize> = Vec::new();
+            let left: &[usize] = if teams <= 16 {
+                let mut len = 0;
+                for t in 0..teams {
+                    if (0..n).any(|i| self.team[i] == t && self.standing(i)) {
+                        left_stack[len] = t;
+                        len += 1;
+                    }
+                }
+                &left_stack[..len]
+            } else {
+                left_heap.extend((0..teams).filter(|&t| (0..n).any(|i| self.team[i] == t && self.standing(i))));
+                &left_heap[..]
+            };
             if left.len() <= 1 {
                 self.state = left.first().map_or(MeleeState::DoubleKo, |&w| MeleeState::Ko { winner: w });
             } else if self.clock == 0 {
                 // the most health left wins (a tie at the top: nobody)
                 let total = |t: usize| (0..n).filter(|&i| self.team[i] == t).map(|i| self.actors[i].health.max(0) as i64).sum::<i64>();
                 let best = (0..teams).map(total).max().unwrap_or(0);
-                let top: Vec<usize> = (0..teams).filter(|&t| total(t) == best).collect();
-                self.state = MeleeState::TimeUp { winner: (top.len() == 1).then(|| top[0]) };
+                let mut top = (0usize, 0usize);
+                for t in 0..teams {
+                    if total(t) == best {
+                        top = (top.0 + 1, t);
+                    }
+                }
+                self.state = MeleeState::TimeUp { winner: (top.0 == 1).then_some(top.1) };
             }
         }
     }

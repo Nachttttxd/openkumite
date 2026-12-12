@@ -64,6 +64,10 @@ struct Globals {
 @group(1) @binding(0) var tex: texture_2d<f32>;
 @group(1) @binding(1) var samp: sampler;
 @group(2) @binding(0) var<uniform> bones: array<mat4x4<f32>, 161>;
+// A sky mesh's rigid transform for this frame (a stage's turning part, the Bowl's ball and pins, an ending's held
+// props): the matrix the CPU used to bake into its vertices, now applied here, so only the matrix is uploaded;
+// identity for a mesh that never moves.
+@group(2) @binding(1) var<uniform> spin: mat4x4<f32>;
 
 struct VsOut {
     @builtin(position) clip: vec4<f32>,
@@ -112,6 +116,106 @@ fn vs_skinned(@location(0) pos: vec3<f32>, @location(1) uv: vec2<f32>,
     return o;
 }
 
+// Ledger 97 opt-in (ttt_light_fast, DeepSeek adapted): identical to vs_skinned except the
+// per-vertex ttt_light() colour is skipped (colour stays 1) in Tekken Tag mode; env-map
+// coordinates and depth bias are kept. NOT visually identical — a probe of vertex-light cost.
+@vertex
+fn vs_skinned_light_fast(@location(0) pos: vec3<f32>, @location(1) uv: vec2<f32>,
+              @location(2) joints: vec4<u32>, @location(3) weights: vec4<f32>, @location(4) normal: vec3<f32>,
+              @location(5) look: vec4<f32>) -> VsOut {
+    let skin = weights.x * bones[joints.x] + weights.y * bones[joints.y]
+             + weights.z * bones[joints.z] + weights.w * bones[joints.w];
+    let p = (skin * vec4(pos, 1.0)).xyz;
+    var o: VsOut;
+    o.clip = g.view_proj * vec4(p, 1.0);
+    o.uv = uv;
+    o.color = vec4(1.0);
+    o.world = p;
+    o.normal = (skin * vec4(normal, 0.0)).xyz;
+    if (g.key_color.w > 1.5) {
+        if (look.y > 1.5 && look.y < 2.5) {
+            o.env = vec4(ttt_env(o.normal), look.zw);
+        }
+        if (look.x > 0.0) {
+            let b = g.view_proj * vec4(p + g.forward.xyz * look.x, 1.0);
+            o.clip.z = b.z / b.w * o.clip.w;
+        }
+    }
+    return o;
+}
+
+
+// Ledger 118 opt-in (skinned_slim_varyings): Tag-mode skinned draws through a slim
+// varying set. CPU gates selection on Tag mode (key_color.w would be 2), non-early
+// only; the slim fragment is the Tag lit() result only and is never used otherwise.
+struct VsOutSlim {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) @interpolate(perspective, centroid) uv: vec2<f32>,
+    @location(1) color: vec4<f32>,
+    @location(2) env: vec4<f32>,
+};
+fn skinned_slim(pos: vec3<f32>, uv: vec2<f32>, joints: vec4<u32>, weights: vec4<f32>, normal: vec3<f32>, look: vec4<f32>, light: bool) -> VsOutSlim {
+    let skin = weights.x * bones[joints.x] + weights.y * bones[joints.y]
+             + weights.z * bones[joints.z] + weights.w * bones[joints.w];
+    let p = (skin * vec4(pos, 1.0)).xyz;
+    let n = (skin * vec4(normal, 0.0)).xyz;
+    var o: VsOutSlim;
+    o.clip = g.view_proj * vec4(p, 1.0);
+    o.uv = uv;
+    o.color = vec4(1.0);
+    if (light) { o.color = vec4(ttt_light_nw(n, p, look), 1.0); }
+    if (look.y > 1.5 && look.y < 2.5) { o.env = vec4(ttt_env(n), look.zw); }
+    if (look.x > 0.0) {
+        let b = g.view_proj * vec4(p + g.forward.xyz * look.x, 1.0);
+        o.clip.z = b.z / b.w * o.clip.w;
+    }
+    return o;
+}
+@vertex
+fn vs_skinned_slim(@location(0) pos: vec3<f32>, @location(1) uv: vec2<f32>,
+              @location(2) joints: vec4<u32>, @location(3) weights: vec4<f32>, @location(4) normal: vec3<f32>,
+              @location(5) look: vec4<f32>) -> VsOutSlim {
+    return skinned_slim(pos, uv, joints, weights, normal, look, true);
+}
+fn skinned_slim_zero_skip(pos: vec3<f32>, uv: vec2<f32>, joints: vec4<u32>, weights: vec4<f32>, normal: vec3<f32>, look: vec4<f32>, light: bool) -> VsOutSlim {
+    var skin = mat4x4<f32>(vec4(0.0), vec4(0.0), vec4(0.0), vec4(0.0));
+    if (weights.x != 0.0) { skin += weights.x * bones[joints.x]; }
+    if (weights.y != 0.0) { skin += weights.y * bones[joints.y]; }
+    if (weights.z != 0.0) { skin += weights.z * bones[joints.z]; }
+    if (weights.w != 0.0) { skin += weights.w * bones[joints.w]; }
+    let p = (skin * vec4(pos, 1.0)).xyz;
+    let n = (skin * vec4(normal, 0.0)).xyz;
+    var o: VsOutSlim;
+    o.clip = g.view_proj * vec4(p, 1.0);
+    o.uv = uv;
+    o.color = vec4(1.0);
+    if (light) { o.color = vec4(ttt_light_nw(n, p, look), 1.0); }
+    if (look.y > 1.5 && look.y < 2.5) { o.env = vec4(ttt_env(n), look.zw); }
+    if (look.x > 0.0) {
+        let b = g.view_proj * vec4(p + g.forward.xyz * look.x, 1.0);
+        o.clip.z = b.z / b.w * o.clip.w;
+    }
+    return o;
+}
+@vertex
+fn vs_skinned_slim_zero_skip(@location(0) pos: vec3<f32>, @location(1) uv: vec2<f32>,
+              @location(2) joints: vec4<u32>, @location(3) weights: vec4<f32>, @location(4) normal: vec3<f32>,
+              @location(5) look: vec4<f32>) -> VsOutSlim {
+    return skinned_slim_zero_skip(pos, uv, joints, weights, normal, look, true);
+}
+@vertex
+fn vs_skinned_slim_light_fast_zero_skip(@location(0) pos: vec3<f32>, @location(1) uv: vec2<f32>,
+              @location(2) joints: vec4<u32>, @location(3) weights: vec4<f32>, @location(4) normal: vec3<f32>,
+              @location(5) look: vec4<f32>) -> VsOutSlim {
+    return skinned_slim_zero_skip(pos, uv, joints, weights, normal, look, false);
+}
+@vertex
+fn vs_skinned_slim_light_fast(@location(0) pos: vec3<f32>, @location(1) uv: vec2<f32>,
+              @location(2) joints: vec4<u32>, @location(3) weights: vec4<f32>, @location(4) normal: vec3<f32>,
+              @location(5) look: vec4<f32>) -> VsOutSlim {
+    return skinned_slim(pos, uv, joints, weights, normal, look, false);
+}
+
 // The way to the eye from the fighter's root (VU0 word 11: the eye less player +0x590, normalised).
 fn ttt_to_eye() -> vec3<f32> {
     return normalize(g.eye.xyz - bones[0][3].xyz);
@@ -121,10 +225,11 @@ fn ttt_to_eye() -> vec3<f32> {
 // summed normal (program 0x000, not normalised), 1 and 2 none (the GS's decal), 3 those on the normalised normal and
 // light 0's highlight added to light 0 (0x04A), 4 the highlight alone (0x0EA): (R . L0)^(2^n) x strength, R the
 // way to the eye reflected about the normal; the hit light as in Tekken 3's. Saturating at 255.
-fn ttt_light(o: VsOut, look: vec4<f32>) -> vec3<f32> {
+fn ttt_light(o: VsOut, look: vec4<f32>) -> vec3<f32> { return ttt_light_nw(o.normal, o.world, look); }
+fn ttt_light_nw(normal_in: vec3<f32>, world: vec3<f32>, look: vec4<f32>) -> vec3<f32> {
     let mode = look.y;
     if (mode > 0.5 && mode < 2.5) { return vec3(1.0); }
-    var n = o.normal;
+    var n = normal_in;
     var s = 0.0;
     if (mode > 2.5) {
         n = normalize(n);
@@ -135,7 +240,7 @@ fn ttt_light(o: VsOut, look: vec4<f32>) -> vec3<f32> {
     }
     let cap = vec3(255.0 / 128.0);
     if (mode > 3.5) { return min(g.key_color.rgb * s, cap); }
-    let hit = g.hit_colour.rgb * max(0.0, dot(n, normalize(g.hit_pos.xyz - o.world + vec3(0.0, 0.0001, 0.0))));
+    let hit = g.hit_colour.rgb * max(0.0, dot(n, normalize(g.hit_pos.xyz - world + vec3(0.0, 0.0001, 0.0))));
     // (light 2 the model's own when its last bone's y.w is set: an ending's actor, 0x353448)
     var l2 = mat2x4<f32>(g.lights[2], g.lights[3]);
     if (bones[160][1].w > 0.5) { l2 = mat2x4<f32>(bones[160][0], bones[160][1]); }
@@ -184,7 +289,7 @@ fn vs_shadow_map(@location(0) pos: vec3<f32>, @location(1) uv: vec2<f32>,
                  @location(2) joints: vec4<u32>, @location(3) weights: vec4<f32>, @location(4) normal: vec3<f32>) -> VsOut {
     var o = shadow_vertex(pos, uv, joints, weights);
     let q = shadow_picture_at(o.world);
-    o.clip = vec4(q.x, -q.y, 0.5, 1.0);
+    o.clip = vec4(q.x, -q.y, 1.0 - (clamp(o.color.x, -0.9, 4.0) + 1.0) / 5.0, 1.0);
     return o;
 }
 
@@ -201,6 +306,31 @@ fn shadow_picture_at(p: vec3<f32>) -> vec2<f32> {
     return vec2(dot(d, a), dot(d, cross(l, a))) * g.shadow_map.z;
 }
 
+struct VsOutShadowSlim { @builtin(position) clip: vec4<f32> }
+struct VsOutShadowMapSlim { @builtin(position) clip: vec4<f32>, @location(0) height: f32 }
+@vertex
+fn vs_shadow_slim(@location(0) pos: vec3<f32>, @location(1) uv: vec2<f32>,
+                  @location(2) joints: vec4<u32>, @location(3) weights: vec4<f32>, @location(4) normal: vec3<f32>) -> VsOutShadowSlim {
+    var o: VsOutShadowSlim;
+    o.clip = shadow_vertex(pos, uv, joints, weights).clip;
+    return o;
+}
+@vertex
+fn vs_shadow_map_slim(@location(0) pos: vec3<f32>, @location(1) uv: vec2<f32>,
+                      @location(2) joints: vec4<u32>, @location(3) weights: vec4<f32>, @location(4) normal: vec3<f32>) -> VsOutShadowMapSlim {
+    let d = shadow_vertex(pos, uv, joints, weights);
+    let q = shadow_picture_at(d.world);
+    var o: VsOutShadowMapSlim;
+    o.clip = vec4(q.x, -q.y, 1.0 - (clamp(d.color.x, -0.9, 4.0) + 1.0) / 5.0, 1.0);
+    o.height = d.color.x;
+    return o;
+}
+@fragment
+fn fs_shadow_slim() -> @location(0) vec4<f32> { return g.shadow_colour; }
+@fragment
+fn fs_shadow_map_slim(i: VsOutShadowMapSlim) -> @location(0) vec4<f32> {
+    return vec4((clamp(i.height, -0.9, 4.0) + 1.0) / 5.0);
+}
 @fragment
 fn fs_shadow_map(i: VsOut) -> @location(0) vec4<f32> {
     return vec4((clamp(i.color.x, -0.9, 4.0) + 1.0) / 5.0);
@@ -216,7 +346,7 @@ fn shadow_height(v: f32) -> f32 {
 @vertex
 fn vs_floor_shadow(@location(0) pos: vec3<f32>, @location(1) uv: vec2<f32>, @location(2) color: vec4<f32>,
                    @location(3) cell: vec4<f32>, @location(4) normal: vec4<f32>) -> VsOut {
-    var o = static_vertex(pos, uv, color, cell, normal, g.floor);
+    var o = static_vertex(pos, uv, color, cell, normal, g.floor, false);
     o.clip.z = o.clip.z - 0.00002 * o.clip.w;
     // (not Eddy's grass, its levels past the ground: 0x3415D4 lays its cells without 0x341218's shadow flags,
     // +0x148, read by 0x340E28's shadow pass; the ground under it takes the shadows)
@@ -245,6 +375,8 @@ fn fs_floor_shadow(i: VsOut) -> @location(0) vec4<f32> {
 // The darkening at `uv` of a point `h` over the floor's plane: each fighter's where it rises above the point along
 // the light (a picture step, 2 cm, over it), its four texels about `uv` blended as a linear filter blends them.
 fn shadow_at(uv: vec2<f32>, h: f32) -> f32 {
+    // Ledger 86 (Manus round 78): coverage is exactly zero outside the picture, so skip the loads.
+    if (any(uv < vec2(0.0)) || any(uv > vec2(1.0))) { return 1.0; }
     let size = vec2<f32>(textureDimensions(tex));
     let t = clamp(uv, vec2(0.0), vec2(1.0)) * size - 0.5;
     let w = t - floor(t);
@@ -252,8 +384,10 @@ fn shadow_at(uv: vec2<f32>, h: f32) -> f32 {
     for (var k = 0; k < 4; k++) {
         let o = vec2(f32(k & 1), f32(k >> 1u));
         let at = clamp(vec2<i32>(floor(t) + o), vec2(0), vec2<i32>(size) - 1);
-        let s = textureLoad(tex, at, 0);
-        let above = vec4<f32>(vec4(shadow_height(s.r), shadow_height(s.g), shadow_height(s.b), shadow_height(s.a)) > vec4(h + 0.02));
+        // (ledger 140: texel-centre sample + scalar selects, not textureLoad / bool-vector
+        // conversion — the 0.7.4 shadow-height shader is the Adreno startup-crash suspect)
+        let s = textureSampleLevel(tex, samp, (vec2<f32>(at) + 0.5) / size, 0.0);
+        let above = vec4<f32>(select(0.0, 1.0, shadow_height(s.r) > h + 0.02), select(0.0, 1.0, shadow_height(s.g) > h + 0.02), select(0.0, 1.0, shadow_height(s.b) > h + 0.02), select(0.0, 1.0, shadow_height(s.a) > h + 0.02));
         c += mix(1.0 - w.x, w.x, o.x) * mix(1.0 - w.y, w.y, o.y) * above;
     }
     let a = g.shadow_map.w * f32(all(uv >= vec2(0.0)) && all(uv <= vec2(1.0)));
@@ -280,7 +414,8 @@ fn vs_world(@location(0) pos: vec3<f32>, @location(1) uv: vec2<f32>, @location(2
 // A texel as the pass draws: the frame's linear colour, or (g.gamma) its sRGB bytes
 fn texel(uv: vec2<f32>) -> vec4<f32> {
     let t = textureSample(tex, samp, uv);
-    if (g.gamma.x < 0.5) { return t; }
+    // (ledger 90 gamma_plain_textures: g.gamma.z means plain views, t is already sRGB bytes)
+    if (g.gamma.x < 0.5 || g.gamma.z > 0.5) { return t; }
     return vec4(linear_to_srgb(t.rgb), t.a);
 }
 
@@ -318,14 +453,155 @@ fn fs_blob(i: VsOut) -> @location(0) vec4<f32> {
 @vertex
 fn vs_static(@location(0) pos: vec3<f32>, @location(1) uv: vec2<f32>, @location(2) color: vec4<f32>,
              @location(3) cell: vec4<f32>, @location(4) normal: vec4<f32>) -> VsOut {
-    return static_vertex(pos, uv, color, cell, normal, g.floor);
+    return static_vertex(pos, uv, color, cell, normal, g.floor, false);
+}
+
+// A/B variant used only by static stage strips. The vertex layout and all outputs
+// are identical; non-cell vertices avoid evaluating cell_shift and distance.
+// Ledger 122 opt-in slim statics: normal/env varyings dropped; env_uv and
+// every other value preserved exactly via static_vertex conversion.
+struct VsOutStaticSlim {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) @interpolate(perspective, centroid) uv: vec2<f32>,
+    @location(1) color: vec4<f32>,
+    @location(2) world: vec3<f32>,
+    @location(3) dropped: f32,
+    @location(4) fog: f32,
+    @location(5) @interpolate(linear) shade: f32,
+};
+@vertex
+fn vs_static_slim(@location(0) pos: vec3<f32>, @location(1) uv: vec2<f32>, @location(2) color: vec4<f32>,
+                  @location(3) cell: vec4<f32>, @location(4) normal: vec4<f32>) -> VsOutStaticSlim {
+    let d = static_vertex(pos, uv, color, cell, normal, g.floor, false);
+    var o: VsOutStaticSlim;
+    o.clip = d.clip; o.uv = d.uv; o.color = d.color; o.world = d.world;
+    o.dropped = d.dropped; o.fog = d.fog; o.shade = d.shade;
+    return o;
+}
+@vertex
+fn vs_static_slim_fast(@location(0) pos: vec3<f32>, @location(1) uv: vec2<f32>, @location(2) color: vec4<f32>,
+                       @location(3) cell: vec4<f32>, @location(4) normal: vec4<f32>) -> VsOutStaticSlim {
+    let d = static_vertex(pos, uv, color, cell, normal, g.floor, true);
+    var o: VsOutStaticSlim;
+    o.clip = d.clip; o.uv = d.uv; o.color = d.color; o.world = d.world;
+    o.dropped = d.dropped; o.fog = d.fog; o.shade = d.shade;
+    return o;
+}
+fn slim_to_vsout(i: VsOutStaticSlim) -> VsOut {
+    var o: VsOut;
+    o.clip = i.clip; o.uv = i.uv; o.color = i.color; o.world = i.world;
+    o.normal = vec3(0.0); o.dropped = i.dropped; o.fog = i.fog;
+    o.env = vec4(0.0); o.shade = i.shade;
+    return o;
+}
+fn to_slim(d: VsOut) -> VsOutStaticSlim {
+    var o: VsOutStaticSlim;
+    o.clip = d.clip; o.uv = d.uv; o.color = d.color; o.world = d.world;
+    o.dropped = d.dropped; o.fog = d.fog; o.shade = d.shade;
+    return o;
+}
+@vertex
+fn vs_particle_slim(@location(0) pos: vec3<f32>, @location(1) uv: vec2<f32>, @location(2) color: vec4<f32>,
+                    @location(3) cell: vec4<f32>, @location(4) normal: vec4<f32>) -> VsOutStaticSlim {
+    return to_slim(static_vertex(pos, uv, color, cell, normal, mat4x4<f32>(vec4(1.0, 0.0, 0.0, 0.0), vec4(0.0, 1.0, 0.0, 0.0), vec4(0.0, 0.0, 1.0, 0.0), vec4(0.0, 0.0, 0.0, 1.0)), false));
+}
+@vertex
+fn vs_floor_shadow_slim(@location(0) pos: vec3<f32>, @location(1) uv: vec2<f32>, @location(2) color: vec4<f32>,
+                        @location(3) cell: vec4<f32>, @location(4) normal: vec4<f32>) -> VsOutStaticSlim {
+    var d = static_vertex(pos, uv, color, cell, normal, g.floor, false);
+    d.clip.z = d.clip.z - 0.00002 * d.clip.w;
+    if (g.grass_info.w > 0.5 && cell.w > 0.5 && cell.z > 0.5) { d.dropped = 1.0; }
+    return to_slim(d);
+}
+@vertex
+fn vs_world_slim(@location(0) pos: vec3<f32>, @location(1) uv: vec2<f32>, @location(2) color: vec4<f32>) -> VsOutStaticSlim {
+    var o: VsOutStaticSlim;
+    o.clip = g.view_proj * vec4(pos, 1.0); o.uv = uv; o.color = color; o.world = pos;
+    return o;
+}
+@fragment
+fn fs_floor_shadow_slim(i: VsOutStaticSlim) -> @location(0) vec4<f32> {
+    let n = cross(dpdx(i.world), dpdy(i.world));
+    let h = i.world.y - g.shadow.z;
+    if (i.dropped > 0.0 || (n.y * n.y < 0.25 * dot(n, n) && h > 0.5)) { discard; }
+    let uv = 0.5 + 0.5 * shadow_picture_at(i.world);
+    var f = shadow_at(uv, h);
+    if (g.enhance.x > 0.5) {
+        let d = 0.5 * 0.015 * g.shadow_map.z;
+        f = 0.25 * (shadow_at(uv + vec2(-d, -d), h) + shadow_at(uv + vec2(d, -d), h) + shadow_at(uv + vec2(-d, d), h) + shadow_at(uv + vec2(d, d), h));
+    }
+    return vec4(select(srgb_to_linear(vec3(f)), vec3(f), g.gamma.x > 0.5), 1.0);
+}
+@fragment
+fn fs_blob_slim(i: VsOutStaticSlim) -> @location(0) vec4<f32> {
+    let grey = 0.5;
+    let k = srgb_to_linear(max(vec3(grey) - i.color.rgb, vec3(0.0))) / srgb_to_linear(vec3(grey));
+    return vec4(k, 1.0);
+}
+@fragment
+fn fs_particle_add_slim(i: VsOutStaticSlim) -> @location(0) vec4<f32> {
+    let t = texel(i.uv);
+    if (t.a < 0.5) { discard; }
+    return vec4(t.rgb * i.color.rgb, 0.0);
+}
+@fragment
+fn fs_particle_alpha_slim(i: VsOutStaticSlim) -> @location(0) vec4<f32> {
+    let t = texel(i.uv);
+    if (t.a < 0.5) { discard; }
+    return vec4(t.rgb * i.color.rgb, i.color.a);
+}
+@fragment
+fn fs_particle_soft_alpha_slim(i: VsOutStaticSlim) -> @location(0) vec4<f32> {
+    let t = texel(i.uv);
+    return vec4(t.rgb * i.color.rgb, t.a * i.color.a);
+}
+@fragment
+fn fs_particle_soft_add_slim(i: VsOutStaticSlim) -> @location(0) vec4<f32> {
+    let t = texel(i.uv);
+    return vec4(t.rgb * i.color.rgb, 0.0);
+}
+@fragment
+fn fs_static_slim(i: VsOutStaticSlim) -> @location(0) vec4<f32> { let t = static_texel(slim_to_vsout(i)); return vec4(t.rgb, cut(t.a)); }
+@fragment
+fn fs_static_z_slim(i: VsOutStaticSlim) -> @location(0) vec4<f32> { let t = static_texel(slim_to_vsout(i)); if (t.a * i.color.a < 254.5 / 255.0) { discard; } return vec4(t.rgb, 1.0); }
+@fragment
+fn fs_stage_add_slim(i: VsOutStaticSlim) -> @location(0) vec4<f32> {
+    if (i.dropped > 0.0) { discard; }
+    let t = texel(i.uv);
+    return vec4(mix(t.rgb * i.color.rgb, g.fog_colour.rgb, i.fog) * t.a * i.color.a, 0.0);
+}
+@fragment
+fn fs_stage_blend_slim(i: VsOutStaticSlim) -> @location(0) vec4<f32> {
+    if (i.dropped > 0.0) { discard; }
+    let t = texel(i.uv);
+    return vec4(mix(t.rgb * i.color.rgb, g.fog_colour.rgb, i.fog), t.a * i.color.a);
+}
+@fragment
+fn fs_stage_shade_slim(i: VsOutStaticSlim) -> @location(0) vec4<f32> {
+    if (i.dropped > 0.0) { discard; }
+    let t = texel(i.uv);
+    let a = t.a * i.color.a;
+    return vec4(vec3(max(a - 1.0, 0.0)), min(a, 1.0));
+}
+@fragment
+fn fs_static_fringe_slim(i: VsOutStaticSlim) -> @location(0) vec4<f32> {
+    let t = static_texel(slim_to_vsout(i));
+    let a = t.a * i.color.a;
+    if (a >= 254.5 / 255.0) { discard; }
+    return vec4(t.rgb, a);
+}
+
+@vertex
+fn vs_static_fast(@location(0) pos: vec3<f32>, @location(1) uv: vec2<f32>, @location(2) color: vec4<f32>,
+                  @location(3) cell: vec4<f32>, @location(4) normal: vec4<f32>) -> VsOut {
+    return static_vertex(pos, uv, color, cell, normal, g.floor, true);
 }
 
 // The effects' quads: at their world places, not moved with the floor's whole map periods (#426)
 @vertex
 fn vs_particle(@location(0) pos: vec3<f32>, @location(1) uv: vec2<f32>, @location(2) color: vec4<f32>,
                @location(3) cell: vec4<f32>, @location(4) normal: vec4<f32>) -> VsOut {
-    return static_vertex(pos, uv, color, cell, normal, mat4x4<f32>(vec4(1.0, 0.0, 0.0, 0.0), vec4(0.0, 1.0, 0.0, 0.0), vec4(0.0, 0.0, 1.0, 0.0), vec4(0.0, 0.0, 0.0, 1.0)));
+    return static_vertex(pos, uv, color, cell, normal, mat4x4<f32>(vec4(1.0, 0.0, 0.0, 0.0), vec4(0.0, 1.0, 0.0, 0.0), vec4(0.0, 0.0, 1.0, 0.0), vec4(0.0, 0.0, 0.0, 1.0)), false);
 }
 
 // Tekken Tag's arena: the texture coordinates its VU1 microcode makes (n.w, the batch's flags): 1 (0x16E) and 2
@@ -419,12 +695,22 @@ fn cut_near(depth: f32, cell: vec4<f32>) -> bool {
 
 // A stage mesh's vertex, moved with the floor; a floor cell's vertex of another level than its cell's, or of a cell
 // beyond the reach, goes off the picture (its triangle with it).
-fn static_vertex(pos: vec3<f32>, uv: vec2<f32>, color: vec4<f32>, cell: vec4<f32>, normal: vec4<f32>, place: mat4x4<f32>) -> VsOut {
+fn static_vertex(pos: vec3<f32>, uv: vec2<f32>, color: vec4<f32>, cell: vec4<f32>, normal: vec4<f32>, place: mat4x4<f32>, fast_cell_ops: bool) -> VsOut {
     var o: VsOut;
     let on = g.floor_cell.z > 0.5 && cell.w > 0.5;
-    let shift = select(vec2(0.0), cell_shift(cell), on);
+    var shift = vec2(0.0);
+    if (fast_cell_ops) {
+        if (on) { shift = cell_shift(cell); }
+    } else {
+        shift = select(vec2(0.0), cell_shift(cell), on);
+    }
     var p = (place * vec4(pos.x + shift.x, pos.y, pos.z + shift.y, 1.0)).xyz;
-    let d = distance(cell.xy + shift, g.floor_centre.xy);
+    var d = 0.0;
+    if (fast_cell_ops) {
+        if (on) { d = distance(cell.xy + shift, g.floor_centre.xy); }
+    } else {
+        d = distance(cell.xy + shift, g.floor_centre.xy);
+    }
     if (on) { p += grass_move(p, pos.y, d); }
     o.clip = g.view_proj * vec4(p, 1.0);
     let away = d > g.floor_cell.w;
@@ -441,7 +727,14 @@ fn static_vertex(pos: vec3<f32>, uv: vec2<f32>, color: vec4<f32>, cell: vec4<f32
     o.fog = fog_of(normal, o.clip.w);
     // (a grass cell's vertices (its levels past the ground) reach the GS as colour 128 and alpha 128 x the lattice's
     // scale: GS dumps, the scale's constants written)
-    o.color = select(color, vec4(1.0, 1.0, 1.0, grass_scale(d)), on && g.grass_info.w > 0.5 && cell.z > 0.5);
+    if (fast_cell_ops) {
+        o.color = color;
+        if (on && g.grass_info.w > 0.5 && cell.z > 0.5) {
+            o.color = vec4(1.0, 1.0, 1.0, grass_scale(d));
+        }
+    } else {
+        o.color = select(color, vec4(1.0, 1.0, 1.0, grass_scale(d)), on && g.grass_info.w > 0.5 && cell.z > 0.5);
+    }
     o.world = p;
     o.normal = vec3(0.0);
     // Tekken 3's floor: the colour of its grid's vertex here (the nearest edge's beyond the grid)
@@ -464,22 +757,30 @@ fn vs_backdrop(@location(0) pos: vec3<f32>, @location(1) uv: vec2<f32>, @locatio
 }
 
 // The backdrop drum: rotation-only view, so it stays centred on the camera; drawn first, no depth.
-@vertex
-fn vs_sky(@location(0) pos: vec3<f32>, @location(1) uv: vec2<f32>, @location(2) color: vec4<f32>,
-          @location(3) cell: vec4<f32>, @location(4) normal: vec4<f32>) -> VsOut {
+fn sky_vertex(pos: vec3<f32>, uv: vec2<f32>, color: vec4<f32>, cell: vec4<f32>, normal: vec4<f32>) -> VsOut {
     var o: VsOut;
-    o.clip = g.sky_view_proj * vec4(pos, 1.0);
+    // (a turning part's vertices turned by its frame's matrix; the matrix is the identity for a mesh that never
+    // moves, so this is exact there — and the ground and reflection tests below use the turned position, as the
+    // baked vertices they replace were already turned)
+    let p = (spin * vec4(pos, 1.0)).xyz;
+    o.clip = g.sky_view_proj * vec4(p, 1.0);
     // (a unit drum around the eye: w is the depth, its height not changing it; y times it keeps a row at one height)
-    if (g.sky_eye.w > 0.5) { o.clip = g.sky_view_proj * vec4(pos.x, pos.y * o.clip.w, pos.z, 1.0); }
+    if (g.sky_eye.w > 0.5) { o.clip = g.sky_view_proj * vec4(p.x, p.y * o.clip.w, p.z, 1.0); }
     // (an arcade scene's ground, 5 cm under the floor, drawn over it: its depth where the eye's ray to it crosses a
     // centimetre over the floor)
     let e = g.sky_eye.xyz;
-    if (g.gamma.y > 0.5 && pos.y < 0.0 && pos.y > -0.06 && e.y > 0.01) {
-        let r = g.sky_view_proj * vec4(e + (pos - e) * (e.y - 0.01) / (e.y - pos.y), 1.0);
+    if (g.gamma.y > 0.5 && p.y < 0.0 && p.y > -0.06 && e.y > 0.01) {
+        let r = g.sky_view_proj * vec4(e + (p - e) * (e.y - 0.01) / (e.y - p.y), 1.0);
         o.clip.z = r.z / r.w * o.clip.w;
     }
     o.dropped = select(0.0, 1.0, cut_near(o.clip.w, cell));
-    o.uv = env_uv(uv, normal, pos, g.sky_eye.xyz);
+    // (the normal turned by the same spin as the position: env-mapping reflects about the turned
+    // normal, as the old CPU path should have done — the spin is a pure rotation about a pivot,
+    // so its upper 3x3 turns normals correctly, and it is a no-op for the identity spin, so
+    // meshes that never move are untouched)
+    let spin3 = mat3x3<f32>(spin[0].xyz, spin[1].xyz, spin[2].xyz);
+    let n = vec4(spin3 * normal.xyz, normal.w);
+    o.uv = env_uv(uv, n, p, g.sky_eye.xyz);
     o.fog = fog_of(normal, o.clip.w);
     o.color = color;
     o.world = vec3(0.0);
@@ -487,12 +788,40 @@ fn vs_sky(@location(0) pos: vec3<f32>, @location(1) uv: vec2<f32>, @location(2) 
     return o;
 }
 
+@vertex
+fn vs_sky(@location(0) pos: vec3<f32>, @location(1) uv: vec2<f32>, @location(2) color: vec4<f32>,
+          @location(3) cell: vec4<f32>, @location(4) normal: vec4<f32>) -> VsOut {
+    return sky_vertex(pos, uv, color, cell, normal);
+}
+@vertex
+fn vs_sky_slim(@location(0) pos: vec3<f32>, @location(1) uv: vec2<f32>, @location(2) color: vec4<f32>,
+               @location(3) cell: vec4<f32>, @location(4) normal: vec4<f32>) -> VsOutStaticSlim {
+    let d = sky_vertex(pos, uv, color, cell, normal);
+    var o: VsOutStaticSlim;
+    o.clip = d.clip; o.uv = d.uv; o.color = d.color; o.world = d.world;
+    o.dropped = d.dropped; o.fog = d.fog; o.shade = d.shade;
+    return o;
+}
+@vertex
+fn vs_backdrop_slim(@location(0) pos: vec3<f32>, @location(1) uv: vec2<f32>, @location(2) color: vec4<f32>) -> VsOutStaticSlim {
+    var o: VsOutStaticSlim;
+    o.clip = vec4(pos.xy, 0.0, 1.0); o.uv = uv; o.color = color;
+    return o;
+}
+@fragment
+fn fs_unlit_slim(i: VsOutStaticSlim) -> @location(0) vec4<f32> {
+    if (i.dropped > 0.0) { discard; }
+    let t = texel(i.uv);
+    let a = cut(t.a);
+    let rgb = select(t.rgb * i.color.rgb, srgb_to_linear(linear_to_srgb(t.rgb) * i.color.rgb), g.gamma.y > 0.5 && g.gamma.z < 0.5);
+    return vec4(mix(rgb, g.fog_colour.rgb, i.fog), a);
+}
 @fragment
 fn fs_unlit(i: VsOut) -> @location(0) vec4<f32> {
     if (i.dropped > 0.0) { discard; }
     let t = texel(i.uv);
     let a = cut(t.a);
-    let rgb = select(t.rgb * i.color.rgb, srgb_to_linear(linear_to_srgb(t.rgb) * i.color.rgb), g.gamma.y > 0.5);
+    let rgb = select(t.rgb * i.color.rgb, srgb_to_linear(linear_to_srgb(t.rgb) * i.color.rgb), g.gamma.y > 0.5 && g.gamma.z < 0.5);
     return vec4(mix(rgb, g.fog_colour.rgb, i.fog), a);
 }
 
@@ -540,7 +869,7 @@ fn static_texel(i: VsOut) -> vec4<f32> {
     // Tekken 3's floor as the PS1's GPU draws it: the texel's bytes times its colour (an integer) >> 7, at most 255,
     // dithered to 5 bits by its ordered matrix on its own pixels (480 lines, 368 across the 4:3 picture)
     if (g.floor_grid.w > 0.0) {
-        let r8 = min(floor(round(linear_to_srgb(rgb) * 255.0) * floor(i.shade * 128.0 + 0.001) / 128.0), vec3(255.0));
+        let r8 = min(floor(round(select(linear_to_srgb(rgb), rgb, g.gamma.z > 0.5) * 255.0) * floor(i.shade * 128.0 + 0.001) / 128.0), vec3(255.0));
         var dither = array<f32, 16>(-4.0, 0.0, -3.0, 1.0, 2.0, -2.0, 3.0, -1.0, -3.0, 1.0, -4.0, 0.0, 3.0, -1.0, 2.0, -2.0);
         let q = vec2<u32>(i.clip.xy / (g.floor_grid.w * vec2(640.0 / 368.0, 1.0)));
         let d = dither[(q.y & 3u) * 4u + (q.x & 3u)];
@@ -602,6 +931,66 @@ fn fs_lit_add(i: VsOut) -> @location(0) vec4<f32> { return added(i, false); }
 @fragment
 fn fs_lit_add_z(i: VsOut) -> @location(0) vec4<f32> { return added(i, true); }
 
+// Ledger 94 opt-in (ttt_frag_fast): same entry points through lit_ttt_fast, which returns
+// before the derivative/hit-light work Tekken Tag mode never uses. Shade reuses fs_lit_shade*.
+@fragment
+fn fs_lit_ttt_fast(i: VsOut) -> @location(0) vec4<f32> {
+    let t = fighter_texel(i);
+    let a = cut(t.a);
+    return vec4(lit_ttt_fast(i, t.rgb), a);
+}
+
+fn blended_ttt_fast(i: VsOut, z: bool) -> vec4<f32> {
+    let t = alpha_test(fighter_texel(i), z);
+    return vec4(lit_ttt_fast(i, t.rgb), t.a);
+}
+
+fn added_ttt_fast(i: VsOut, z: bool) -> vec4<f32> {
+    let t = alpha_test(fighter_texel(i), z);
+    return vec4(lit_ttt_fast(i, t.rgb) * t.a, 0.0);
+}
+
+@fragment
+fn fs_lit_blend_ttt_fast(i: VsOut) -> @location(0) vec4<f32> { return blended_ttt_fast(i, false); }
+@fragment
+fn fs_lit_blend_z_ttt_fast(i: VsOut) -> @location(0) vec4<f32> { return blended_ttt_fast(i, true); }
+@fragment
+fn fs_lit_add_ttt_fast(i: VsOut) -> @location(0) vec4<f32> { return added_ttt_fast(i, false); }
+@fragment
+fn fs_lit_add_z_ttt_fast(i: VsOut) -> @location(0) vec4<f32> { return added_ttt_fast(i, true); }
+
+
+// Ledger 118 slim fragments: Tag lit() result only (CPU-gated), alpha_test/cut/env
+// texel identical to the VsOut entries above.
+fn fighter_texel_slim(i: VsOutSlim) -> vec4<f32> {
+    return texel(i.uv + select(vec2(0.0), fract(i.env.xy) * i.env.zw, i.env.z > 0.0));
+}
+@fragment
+fn fs_lit_slim(i: VsOutSlim) -> @location(0) vec4<f32> {
+    let t = fighter_texel_slim(i);
+    return vec4(min(t.rgb * i.color.rgb, vec3(1.0)), cut(t.a));
+}
+fn blended_slim(i: VsOutSlim, z: bool) -> vec4<f32> {
+    let t = alpha_test(fighter_texel_slim(i), z);
+    return vec4(min(t.rgb * i.color.rgb, vec3(1.0)), t.a);
+}
+fn added_slim(i: VsOutSlim, z: bool) -> vec4<f32> {
+    let t = alpha_test(fighter_texel_slim(i), z);
+    return vec4(min(t.rgb * i.color.rgb, vec3(1.0)) * t.a, 0.0);
+}
+@fragment
+fn fs_lit_blend_slim(i: VsOutSlim) -> @location(0) vec4<f32> { return blended_slim(i, false); }
+@fragment
+fn fs_lit_blend_z_slim(i: VsOutSlim) -> @location(0) vec4<f32> { return blended_slim(i, true); }
+@fragment
+fn fs_lit_shade_slim(i: VsOutSlim) -> @location(0) vec4<f32> { return vec4(0.0, 0.0, 0.0, alpha_test(fighter_texel_slim(i), false).a); }
+@fragment
+fn fs_lit_shade_z_slim(i: VsOutSlim) -> @location(0) vec4<f32> { return vec4(0.0, 0.0, 0.0, alpha_test(fighter_texel_slim(i), true).a); }
+@fragment
+fn fs_lit_add_slim(i: VsOutSlim) -> @location(0) vec4<f32> { return added_slim(i, false); }
+@fragment
+fn fs_lit_add_z_slim(i: VsOutSlim) -> @location(0) vec4<f32> { return added_slim(i, true); }
+
 // A character's texel; an environment map's repeating over its part of the texture.
 // (one sample, outside any branch: browsers reject textureSample in non-uniform control flow)
 fn fighter_texel(i: VsOut) -> vec4<f32> {
@@ -625,6 +1014,29 @@ fn lit(i: VsOut, t: vec3<f32>) -> vec3<f32> {
             // modulation saturating at 255
             return min(t * i.color.rgb, vec3(1.0));
         }
+        let lum = g.ambient.rgb + g.key_color.rgb * max(0.0, dot(n, g.light_dir.xyz)) + g.fill.rgb * max(0.0, n.y);
+        return min(t * (g.material.rgb * lum + hit), vec3(1.0));
+    }
+    let l = abs(dot(flat, g.light_dir.xyz));
+    let h = abs(dot(flat, to_hit));
+    return t * (0.55 + 0.6 * l + g.hit_colour.rgb * h);
+}
+
+// lit() with the Tekken Tag return first: identical results, but in Tag mode the flat-normal
+// derivatives and hit-light normalize (both unused there) are never computed. The <= 1.5
+// branches duplicate lit() exactly.
+fn lit_ttt_fast(i: VsOut, t: vec3<f32>) -> vec3<f32> {
+    if (g.key_color.w > 1.5) {
+        return min(t * i.color.rgb, vec3(1.0));
+    }
+    let flat = normalize(cross(dpdx(i.world), dpdy(i.world)));
+    let to_hit = normalize(g.hit_pos.xyz - i.world + vec3(0.0, 0.0001, 0.0));
+    if (g.key_color.w > 0.5) {
+        var n = flat;
+        if (dot(i.normal, i.normal) > 1e-8) {
+            n = normalize(i.normal);
+        }
+        let hit = g.hit_colour.rgb * max(0.0, dot(n, to_hit));
         let lum = g.ambient.rgb + g.key_color.rgb * max(0.0, dot(n, g.light_dir.xyz)) + g.fill.rgb * max(0.0, n.y);
         return min(t * (g.material.rgb * lum + hit), vec3(1.0));
     }
