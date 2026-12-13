@@ -2272,6 +2272,8 @@ pub struct Renderer {
     mega_strip_batches: std::cell::RefCell<Vec<strip_batch::MegaStripBatch>>,
     /// Ledger 139 opt-in evidence accumulator (load-time only).
     evidence: std::cell::RefCell<diag::EvidenceProbe>,
+    /// Ledger 143 ScreenEvidence sample counter.
+    screen_evidence_frames: u64,
     /// Recreate the pre-round-34 stage/strip pass boundary for the GPU picture A/B only.
     #[cfg(test)]
     separate_stage_strips_for_test: bool,
@@ -3539,6 +3541,7 @@ impl Renderer {
             strip_batches: Default::default(),
             mega_strip_batches: Default::default(),
             evidence: Default::default(),
+            screen_evidence_frames: 0,
             #[cfg(test)]
             separate_stage_strips_for_test: false,
             profiler: None,
@@ -5303,6 +5306,44 @@ impl Renderer {
             self.prep_visible_split.record(prep_path, nanos_to_us(t0.elapsed()));
             if let Some(line) = self.prep_visible_split.check_flush(std::time::Instant::now()) {
                 log::info!("{line}");
+            }
+        }
+
+        // Ledger 143 ScreenEvidence: sampled projected-bounds census.
+        if tog.evidence_probe {
+            self.screen_evidence_frames += 1;
+            if self.screen_evidence_frames % 120 == 1 {
+                let scene = [((self.config.width as f32 * self.settings.scale).round()).max(1.0), ((self.config.height as f32 * self.settings.scale).round()).max(1.0)];
+                let clip = view_proj * cam.floor;
+                let mut ev = diag::ScreenEvidence { scene_px: f64::from(scene[0] * scene[1]), ..Default::default() };
+                for (m, vis) in statics.iter().zip(self.visible.iter()) {
+                    if !vis {
+                        continue;
+                    }
+                    let mut lo = [f32::INFINITY; 2];
+                    let mut hi = [f32::NEG_INFINITY; 2];
+                    let mut behind = false;
+                    for i in 0..8 {
+                        let c = Vec3::select(glam::BVec3::new(i & 1 != 0, i & 2 != 0, i & 4 != 0), m.bounds[1], m.bounds[0]);
+                        let p = clip * c.extend(1.0);
+                        if !(p.w > 0.0 && p.is_finite()) {
+                            behind = true;
+                            break;
+                        }
+                        let ndc = [p.x / p.w, p.y / p.w];
+                        lo = [lo[0].min(ndc[0]), lo[1].min(ndc[1])];
+                        hi = [hi[0].max(ndc[0]), hi[1].max(ndc[1])];
+                    }
+                    let px = if behind {
+                        None
+                    } else {
+                        let w = (hi[0].clamp(-1.0, 1.0) - lo[0].clamp(-1.0, 1.0)).max(0.0) * 0.5 * scene[0];
+                        let h = (hi[1].clamp(-1.0, 1.0) - lo[1].clamp(-1.0, 1.0)).max(0.0) * 0.5 * scene[1];
+                        Some(f64::from(w * h))
+                    };
+                    ev.record(m.blend, u64::from(m.count / 3), px);
+                }
+                log::info!("{}", ev.summary());
             }
         }
         // Tekken Tag's shadows: alpha zero contributes nothing, and must not fall through to the opaque legacy pass.

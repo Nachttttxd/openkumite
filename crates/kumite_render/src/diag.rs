@@ -547,6 +547,54 @@ impl EvidenceProbe {
     }
 }
 
+/// Ledger 143 (Arena ScreenEvidence): screen-space correction to ledger
+/// 139. World area cannot decide coverage/triangle gates; this records
+/// projected bounds area (px, clamped to scene) of visible statics by
+/// blend. Bounds px is an UPPER bound on covered px (overdraw_ub), and
+/// tris in tiny-bounds meshes bound triangle-culling premise. Opt-in via
+/// evidence_probe, sampled frame only, zero cost off.
+#[derive(Clone, Debug, Default)]
+pub struct ScreenEvidence {
+    pub visible_meshes: u64,
+    pub visible_tris: u64,
+    pub bounds_px: f64,
+    pub px_by_blend: [f64; 6],
+    pub tris_by_blend: [u64; 6],
+    /// meshes/tris whose projected bounds < [1,4,16,64] px
+    pub tiny_meshes: [u64; 4],
+    pub tiny_tris: [u64; 4],
+    pub behind: u64,
+    pub scene_px: f64,
+}
+impl ScreenEvidence {
+    pub fn record(&mut self, blend: u8, tris: u64, bounds_px: Option<f64>) {
+        self.visible_meshes += 1;
+        self.visible_tris += tris;
+        let b = usize::from(blend.min(5));
+        self.tris_by_blend[b] += tris;
+        match bounds_px {
+            None => self.behind += 1,
+            Some(px) => {
+                let px = px.max(0.0);
+                self.bounds_px += px;
+                self.px_by_blend[b] += px;
+                for (i, lim) in [1.0, 4.0, 16.0, 64.0].iter().enumerate() {
+                    if px < *lim {
+                        self.tiny_meshes[i] += 1;
+                        self.tiny_tris[i] += tris;
+                    }
+                }
+            }
+        }
+    }
+    pub fn summary(&self) -> String {
+        let over = if self.scene_px > 0.0 { self.bounds_px / self.scene_px } else { 0.0 };
+        format!("evidence-screen: visible_meshes={} visible_tris={} bounds_px={:.0} scene_px={:.0} overdraw_ub={:.3} behind={} px_by_blend={:?} tris_by_blend={:?} tiny_meshes[<1,<4,<16,<64]={:?} tiny_tris={:?}",
+            self.visible_meshes, self.visible_tris, self.bounds_px, self.scene_px, over, self.behind,
+            self.px_by_blend.map(|v| v as u64), self.tris_by_blend, self.tiny_meshes, self.tiny_tris)
+    }
+}
+
 /// Passes to skip, to bisect a slow frame on device. `true` = skip it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PassToggles {
@@ -2019,6 +2067,17 @@ mod fast_static_cell_ops_toggle_tests {
         p.record_texture(2, 1, &[0, 0, 0, 0, 0, 0, 0, 255], 1);
         assert_eq!((p.textures, p.texels, p.alpha_zero, p.alpha_full), (1, 2, 1, 1));
         assert!(p.summary().contains("evidence-probe:"));
+    }
+
+    #[test]
+    fn screen_evidence_counts() {
+        let mut e = super::ScreenEvidence { scene_px: 1000.0, ..Default::default() };
+        e.record(1, 10, Some(0.5));
+        e.record(1, 20, Some(100.0));
+        e.record(9, 5, None);
+        assert_eq!((e.visible_meshes, e.visible_tris, e.behind), (3, 35, 1));
+        assert_eq!(e.tiny_tris, [10, 10, 10, 10]);
+        assert!(e.summary().contains("overdraw_ub=0.100") || e.summary().contains("overdraw_ub=0.101"));
     }
 
     #[test]

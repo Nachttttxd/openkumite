@@ -19,7 +19,7 @@
 //! already in the ledger. `kumite_batch_ab.txt` always forces a run regardless.
 
 /// Bump when a round changes batching and the A/B must re-verify every stage once.
-pub const LEDGER_VERSION: u32 = 142; // ledger141 + Adreno startup: minimal vs_particle, no dpdx in fs_floor_shadow
+pub const LEDGER_VERSION: u32 = 143; // Arena ScreenEvidence projected-bounds census
 
 /// What the gate decided for one stage load.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
