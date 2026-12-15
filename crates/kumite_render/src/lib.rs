@@ -414,7 +414,7 @@ pub struct Image {
 pub struct SkinVertex {
     pub pos: [f32; 3],
     pub uv: [f32; 2],
-    pub joints: [u16; 4],
+    pub joints: [u32; 4],
     pub weights: [f32; 4],
     /// Bind-pose normal (zero: lit by the face's own normal).
     pub normal: [f32; 3],
@@ -3104,7 +3104,7 @@ impl Renderer {
         let static_layout = layout(&[Some(&globals_layout), Some(&texture_layout)]);
         let sky_layout = layout(&[Some(&globals_layout), Some(&texture_layout), Some(&spin_layout)]);
 
-        let skin_attrs = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x2, 2 => Uint16x4, 3 => Float32x4, 4 => Float32x3, 5 => Float32x4];
+        let skin_attrs = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x2, 2 => Uint32x4, 3 => Float32x4, 4 => Float32x3, 5 => Float32x4];
         let static_attrs = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x2, 2 => Float32x4, 3 => Float32x4, 4 => Float32x4];
         use wgpu::CompareFunction::{Always, Less, LessEqual};
         let skin_vb = [wgpu::VertexBufferLayout { array_stride: std::mem::size_of::<SkinVertex>() as u64, step_mode: wgpu::VertexStepMode::Vertex, attributes: &skin_attrs }];

@@ -773,11 +773,11 @@ static SHADOWS: std::sync::OnceLock<kumite_assets::Shadows> = std::sync::OnceLoc
 /// A character's GPU model, with the shadow mesh its model record casts; a `fighter` its game has none for (Tekken
 /// 3's Gon and Doctor B. in Tekken Tag) casts its own model's opaque faces: every fighter casts a shadow.
 fn skinned_character(r: &Renderer, c: &kumite_assets::Character, record: usize, fighter: bool) -> SkinnedModel {
-    let verts: Vec<SkinVertex> = c.vertices.iter().map(|v| SkinVertex { pos: v.pos, uv: v.uv, joints: v.joints, weights: v.weights, normal: v.normal, look: v.look }).collect();
+    let verts: Vec<SkinVertex> = c.vertices.iter().map(|v| SkinVertex { pos: v.pos, uv: v.uv, joints: v.joints.map(u32::from), weights: v.weights, normal: v.normal, look: v.look }).collect();
     let texture = if c.filtered { r.texture_smooth(c.texture.width, c.texture.height, &c.texture.rgba) } else { r.texture(c.texture.width, c.texture.height, &c.texture.rgba) };
     let mut model = r.skinned(&verts, &c.indices, c.blend_from, c.layers, texture);
     if let Some((v, i)) = SHADOWS.get().and_then(|s| s.of(record)).and_then(|m| c.shadow(m)) {
-        let v: Vec<SkinVertex> = v.iter().map(|v| SkinVertex { pos: v.pos, uv: v.uv, joints: v.joints, weights: v.weights, normal: v.normal, look: v.look }).collect();
+        let v: Vec<SkinVertex> = v.iter().map(|v| SkinVertex { pos: v.pos, uv: v.uv, joints: v.joints.map(u32::from), weights: v.weights, normal: v.normal, look: v.look }).collect();
         r.set_shadow(&mut model, &v, &i);
     } else if fighter {
         r.set_shadow(&mut model, &verts, c.indices.get(..c.blend_from).unwrap_or(&c.indices));
@@ -2763,7 +2763,8 @@ impl App {
                 if clips.is_empty() {
                     continue;
                 }
-                let verts: Vec<SkinVertex> = ch.vertices.iter().map(|v| SkinVertex { pos: v.pos, uv: v.uv, joints: v.joints, weights: v.weights, normal: v.normal, look: v.look }).collect();
+                let verts: Vec<SkinVertex> =
+                    ch.vertices.iter().map(|v| SkinVertex { pos: v.pos, uv: v.uv, joints: v.joints.map(u32::from), weights: v.weights, normal: v.normal, look: v.look }).collect();
                 let model = r.skinned(&verts, &ch.indices, ch.blend_from, ch.layers, r.texture(ch.texture.width, ch.texture.height, &ch.texture.rgba));
                 let corner = |f: fn(glam::Vec3, glam::Vec3) -> glam::Vec3| ch.vertices.iter().map(|v| glam::Vec3::from(v.pos)).reduce(f).unwrap_or_default();
                 let bounds = [corner(glam::Vec3::min), corner(glam::Vec3::max)];

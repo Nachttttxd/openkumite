@@ -80,7 +80,7 @@ fn ttt_fighters_on_an_arena() {
     // facing each other 2 m apart (a motion's forward is -z): one standing, one at frame 20 of its moveset's 30th motion
     let mut gpu = Vec::new();
     for (k, c) in fighters.iter().enumerate() {
-        let verts: Vec<SkinVertex> = c.vertices.iter().map(|v| SkinVertex { pos: v.pos, uv: v.uv, joints: v.joints, weights: v.weights, normal: v.normal, look: v.look }).collect();
+        let verts: Vec<SkinVertex> = c.vertices.iter().map(|v| SkinVertex { pos: v.pos, uv: v.uv, joints: v.joints.map(u32::from), weights: v.weights, normal: v.normal, look: v.look }).collect();
         assert!(c.clips.len() > 30);
         let model = r.skinned(&verts, &c.indices, c.blend_from, c.layers, r.texture(c.texture.width, c.texture.height, &c.texture.rgba));
         let (clip, frame) = if k == 0 { (c.clip("motion_0000").unwrap(), 0) } else { (30, 20) };
@@ -132,7 +132,7 @@ fn a_long_shadow_is_not_cut_short() {
     for f in set["motions"].as_array().unwrap() {
         c.add_motions(&std::fs::read(root.join("motions").join(f.as_str().unwrap())).unwrap()).unwrap();
     }
-    let verts: Vec<SkinVertex> = c.vertices.iter().map(|v| SkinVertex { pos: v.pos, uv: v.uv, joints: v.joints, weights: v.weights, normal: v.normal, look: v.look }).collect();
+    let verts: Vec<SkinVertex> = c.vertices.iter().map(|v| SkinVertex { pos: v.pos, uv: v.uv, joints: v.joints.map(u32::from), weights: v.weights, normal: v.normal, look: v.look }).collect();
     let mut model = r.skinned(&verts, &c.indices, c.blend_from, c.layers, r.texture(c.texture.width, c.texture.height, &c.texture.rgba));
     r.set_shadow(&mut model, &verts, &c.indices);
     r.update_bones(&model, &c.skin_matrices(&c.pose(c.clip("motion_0000").unwrap(), 0, true), Mat4::IDENTITY));
