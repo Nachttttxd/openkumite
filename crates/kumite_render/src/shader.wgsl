@@ -503,7 +503,14 @@ fn to_slim(d: VsOut) -> VsOutStaticSlim {
 @vertex
 fn vs_particle_slim(@location(0) pos: vec3<f32>, @location(1) uv: vec2<f32>, @location(2) color: vec4<f32>,
                     @location(3) cell: vec4<f32>, @location(4) normal: vec4<f32>) -> VsOutStaticSlim {
-    return to_slim(static_vertex(pos, uv, color, cell, normal, mat4x4<f32>(vec4(1.0, 0.0, 0.0, 0.0), vec4(0.0, 1.0, 0.0, 0.0), vec4(0.0, 0.0, 1.0, 0.0), vec4(0.0, 0.0, 0.0, 1.0)), false));
+    // Ledger 142: minimal particle vertex (see vs_particle).
+    var o: VsOutStaticSlim;
+    o.clip = g.view_proj * vec4(pos, 1.0);
+    o.uv = uv;
+    o.color = color;
+    o.world = pos;
+    o.dropped = select(0.0, 1.0, cut_near(o.clip.w, cell));
+    return o;
 }
 @vertex
 fn vs_floor_shadow_slim(@location(0) pos: vec3<f32>, @location(1) uv: vec2<f32>, @location(2) color: vec4<f32>,
@@ -601,7 +608,20 @@ fn vs_static_fast(@location(0) pos: vec3<f32>, @location(1) uv: vec2<f32>, @loca
 @vertex
 fn vs_particle(@location(0) pos: vec3<f32>, @location(1) uv: vec2<f32>, @location(2) color: vec4<f32>,
                @location(3) cell: vec4<f32>, @location(4) normal: vec4<f32>) -> VsOut {
-    return static_vertex(pos, uv, color, cell, normal, mat4x4<f32>(vec4(1.0, 0.0, 0.0, 0.0), vec4(0.0, 1.0, 0.0, 0.0), vec4(0.0, 0.0, 1.0, 0.0), vec4(0.0, 0.0, 0.0, 1.0)), false);
+    // Ledger 142: minimal particle vertex, not static_vertex with an identity
+    // matrix. Particle quads are already at their world places with zero
+    // cell/normal flags and fs_particle* read only uv/color, so the stage
+    // machinery static_vertex dragged in (grass lattice, env_uv, cell LOD,
+    // dynamic floor_shades indexing) was dead work in a startup pipeline —
+    // an Adreno Vulkan compiler-crash suspect after ledger 140 still crashed.
+    var o: VsOut;
+    o.clip = g.view_proj * vec4(pos, 1.0);
+    o.uv = uv;
+    o.color = color;
+    o.world = pos;
+    o.normal = vec3(0.0);
+    o.dropped = select(0.0, 1.0, cut_near(o.clip.w, cell));
+    return o;
 }
 
 // Tekken Tag's arena: the texture coordinates its VU1 microcode makes (n.w, the batch's flags): 1 (0x16E) and 2

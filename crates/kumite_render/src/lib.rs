@@ -8301,6 +8301,22 @@ mod tests {
         }
     }
 
+    /// Ledger 142 (adreno-iso v4, particle only): vs_particle(_slim) are
+    /// minimal (no static_vertex / identity matrix). Test lock only; the
+    /// fs_floor_shadow dpdx removal (B) is deliberately absent in v4.
+    #[test]
+    fn adreno_startup_shader_shape() {
+        let src = include_str!("shader.wgsl");
+        for entry in ["fn vs_particle(", "fn vs_particle_slim("] {
+            let start = src.find(entry).unwrap_or_else(|| panic!("{entry} exists"));
+            let rest = &src[start..];
+            let end = ["\nfn ", "\n@vertex", "\n@fragment"].iter().filter_map(|m| rest[1..].find(m).map(|i| i + 1)).min().unwrap_or(rest.len());
+            let body = &rest[..end];
+            assert!(!body.contains("dpdx(") && !body.contains("dpdy("), "{entry} has no derivatives");
+            assert!(!body.contains("static_vertex(pos"), "{entry} does not drag in static_vertex");
+        }
+    }
+
     /// Ledger 97: vs_skinned_light_fast exists and never calls ttt_light.
     #[test]
     fn ttt_light_fast_shader_shape() {
