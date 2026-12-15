@@ -63,25 +63,11 @@ struct Globals {
 @group(0) @binding(0) var<uniform> g: Globals;
 @group(1) @binding(0) var tex: texture_2d<f32>;
 @group(1) @binding(1) var samp: sampler;
-// Ledger 141: the 161 skinning matrices are split over two uniform arrays (81 + 80), each
-// under 6 KB (5,184 and 5,120 bytes), instead of one 10,304-byte array. On the Snapdragon
-// 695's Adreno 619 (upstream issue #418) skinned characters exploded into huge stretched
-// triangles while stage and HUD stayed intact, on both games and before 0.7.4 — the shape
-// of a large-uniform-block driver bug (suspected threshold ~6 KB); the Mali-G57 was fine.
-// Binding 1 stays the sky meshes' `spin` (its own layout; the two never share a pipeline).
-@group(2) @binding(0) var<uniform> bones_lo: array<mat4x4<f32>, 81>;
+@group(2) @binding(0) var<uniform> bones: array<mat4x4<f32>, 161>;
 // A sky mesh's rigid transform for this frame (a stage's turning part, the Bowl's ball and pins, an ending's held
 // props): the matrix the CPU used to bake into its vertices, now applied here, so only the matrix is uploaded;
 // identity for a mesh that never moves.
 @group(2) @binding(1) var<uniform> spin: mat4x4<f32>;
-@group(2) @binding(2) var<uniform> bones_hi: array<mat4x4<f32>, 80>;
-
-// Bone `i` of 0..161 across the split above. The branch (not `select`) so only the half
-// holding `i` is ever indexed.
-fn bone(i: u32) -> mat4x4<f32> {
-    if (i < 81u) { return bones_lo[i]; }
-    return bones_hi[i - 81u];
-}
 
 struct VsOut {
     @builtin(position) clip: vec4<f32>,
@@ -106,8 +92,8 @@ struct VsOut {
 fn vs_skinned(@location(0) pos: vec3<f32>, @location(1) uv: vec2<f32>,
               @location(2) joints: vec4<u32>, @location(3) weights: vec4<f32>, @location(4) normal: vec3<f32>,
               @location(5) look: vec4<f32>) -> VsOut {
-    let skin = weights.x * bone(joints.x) + weights.y * bone(joints.y)
-             + weights.z * bone(joints.z) + weights.w * bone(joints.w);
+    let skin = weights.x * bones[joints.x] + weights.y * bones[joints.y]
+             + weights.z * bones[joints.z] + weights.w * bones[joints.w];
     let p = (skin * vec4(pos, 1.0)).xyz;
     var o: VsOut;
     o.clip = g.view_proj * vec4(p, 1.0);
@@ -137,8 +123,8 @@ fn vs_skinned(@location(0) pos: vec3<f32>, @location(1) uv: vec2<f32>,
 fn vs_skinned_light_fast(@location(0) pos: vec3<f32>, @location(1) uv: vec2<f32>,
               @location(2) joints: vec4<u32>, @location(3) weights: vec4<f32>, @location(4) normal: vec3<f32>,
               @location(5) look: vec4<f32>) -> VsOut {
-    let skin = weights.x * bone(joints.x) + weights.y * bone(joints.y)
-             + weights.z * bone(joints.z) + weights.w * bone(joints.w);
+    let skin = weights.x * bones[joints.x] + weights.y * bones[joints.y]
+             + weights.z * bones[joints.z] + weights.w * bones[joints.w];
     let p = (skin * vec4(pos, 1.0)).xyz;
     var o: VsOut;
     o.clip = g.view_proj * vec4(p, 1.0);
@@ -169,8 +155,8 @@ struct VsOutSlim {
     @location(2) env: vec4<f32>,
 };
 fn skinned_slim(pos: vec3<f32>, uv: vec2<f32>, joints: vec4<u32>, weights: vec4<f32>, normal: vec3<f32>, look: vec4<f32>, light: bool) -> VsOutSlim {
-    let skin = weights.x * bone(joints.x) + weights.y * bone(joints.y)
-             + weights.z * bone(joints.z) + weights.w * bone(joints.w);
+    let skin = weights.x * bones[joints.x] + weights.y * bones[joints.y]
+             + weights.z * bones[joints.z] + weights.w * bones[joints.w];
     let p = (skin * vec4(pos, 1.0)).xyz;
     let n = (skin * vec4(normal, 0.0)).xyz;
     var o: VsOutSlim;
@@ -193,10 +179,10 @@ fn vs_skinned_slim(@location(0) pos: vec3<f32>, @location(1) uv: vec2<f32>,
 }
 fn skinned_slim_zero_skip(pos: vec3<f32>, uv: vec2<f32>, joints: vec4<u32>, weights: vec4<f32>, normal: vec3<f32>, look: vec4<f32>, light: bool) -> VsOutSlim {
     var skin = mat4x4<f32>(vec4(0.0), vec4(0.0), vec4(0.0), vec4(0.0));
-    if (weights.x != 0.0) { skin += weights.x * bone(joints.x); }
-    if (weights.y != 0.0) { skin += weights.y * bone(joints.y); }
-    if (weights.z != 0.0) { skin += weights.z * bone(joints.z); }
-    if (weights.w != 0.0) { skin += weights.w * bone(joints.w); }
+    if (weights.x != 0.0) { skin += weights.x * bones[joints.x]; }
+    if (weights.y != 0.0) { skin += weights.y * bones[joints.y]; }
+    if (weights.z != 0.0) { skin += weights.z * bones[joints.z]; }
+    if (weights.w != 0.0) { skin += weights.w * bones[joints.w]; }
     let p = (skin * vec4(pos, 1.0)).xyz;
     let n = (skin * vec4(normal, 0.0)).xyz;
     var o: VsOutSlim;
@@ -232,7 +218,7 @@ fn vs_skinned_slim_light_fast(@location(0) pos: vec3<f32>, @location(1) uv: vec2
 
 // The way to the eye from the fighter's root (VU0 word 11: the eye less player +0x590, normalised).
 fn ttt_to_eye() -> vec3<f32> {
-    return normalize(g.eye.xyz - bone(0u)[3].xyz);
+    return normalize(g.eye.xyz - bones[0][3].xyz);
 }
 
 // A Tekken Tag fighter's vertex colour (128 = 1), by its lighting `look.y`: 0 the ambient and three lights on its
@@ -257,8 +243,7 @@ fn ttt_light_nw(normal_in: vec3<f32>, world: vec3<f32>, look: vec4<f32>) -> vec3
     let hit = g.hit_colour.rgb * max(0.0, dot(n, normalize(g.hit_pos.xyz - world + vec3(0.0, 0.0001, 0.0))));
     // (light 2 the model's own when its last bone's y.w is set: an ending's actor, 0x353448)
     var l2 = mat2x4<f32>(g.lights[2], g.lights[3]);
-    let fill_bone = bone(160u);
-    if (fill_bone[1].w > 0.5) { l2 = mat2x4<f32>(fill_bone[0], fill_bone[1]); }
+    if (bones[160][1].w > 0.5) { l2 = mat2x4<f32>(bones[160][0], bones[160][1]); }
     let l = g.ambient.rgb + g.key_color.rgb * (max(0.0, dot(n, g.light_dir.xyz)) + s)
         + g.lights[1].rgb * max(0.0, dot(n, g.lights[0].xyz)) + l2[1].rgb * max(0.0, dot(n, l2[0].xyz));
     return min(l, cap) + hit;
@@ -280,8 +265,8 @@ fn vs_shadow(@location(0) pos: vec3<f32>, @location(1) uv: vec2<f32>,
 
 // A shadow mesh's vertex skinned and moved along the light onto the floor's plane.
 fn shadow_vertex(pos: vec3<f32>, uv: vec2<f32>, joints: vec4<u32>, weights: vec4<f32>) -> VsOut {
-    let skin = weights.x * bone(joints.x) + weights.y * bone(joints.y)
-             + weights.z * bone(joints.z) + weights.w * bone(joints.w);
+    let skin = weights.x * bones[joints.x] + weights.y * bones[joints.y]
+             + weights.z * bones[joints.z] + weights.w * bones[joints.w];
     var p = (skin * vec4(pos, 1.0)).xyz;
     let h = p.y - g.shadow.z;
     p = vec3(p.x - h * g.shadow.x, g.shadow.z + 0.003, p.z - h * g.shadow.y);
