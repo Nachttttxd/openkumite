@@ -106,8 +106,7 @@ struct VsOut {
 fn vs_skinned(@location(0) pos: vec3<f32>, @location(1) uv: vec2<f32>,
               @location(2) joints: vec4<u32>, @location(3) weights: vec4<f32>, @location(4) normal: vec3<f32>,
               @location(5) look: vec4<f32>) -> VsOut {
-    let skin = weights.x * bone(joints.x) + weights.y * bone(joints.y)
-             + weights.z * bone(joints.z) + weights.w * bone(joints.w);
+    let skin = bone(joints.x); // DIAGNOSTIC adreno-glitch-weight1: weights forced (1,0,0,0)
     let p = (skin * vec4(pos, 1.0)).xyz;
     var o: VsOut;
     o.clip = g.view_proj * vec4(p, 1.0);
@@ -137,8 +136,7 @@ fn vs_skinned(@location(0) pos: vec3<f32>, @location(1) uv: vec2<f32>,
 fn vs_skinned_light_fast(@location(0) pos: vec3<f32>, @location(1) uv: vec2<f32>,
               @location(2) joints: vec4<u32>, @location(3) weights: vec4<f32>, @location(4) normal: vec3<f32>,
               @location(5) look: vec4<f32>) -> VsOut {
-    let skin = weights.x * bone(joints.x) + weights.y * bone(joints.y)
-             + weights.z * bone(joints.z) + weights.w * bone(joints.w);
+    let skin = bone(joints.x); // DIAGNOSTIC adreno-glitch-weight1: weights forced (1,0,0,0)
     let p = (skin * vec4(pos, 1.0)).xyz;
     var o: VsOut;
     o.clip = g.view_proj * vec4(p, 1.0);
@@ -169,8 +167,7 @@ struct VsOutSlim {
     @location(2) env: vec4<f32>,
 };
 fn skinned_slim(pos: vec3<f32>, uv: vec2<f32>, joints: vec4<u32>, weights: vec4<f32>, normal: vec3<f32>, look: vec4<f32>, light: bool) -> VsOutSlim {
-    let skin = weights.x * bone(joints.x) + weights.y * bone(joints.y)
-             + weights.z * bone(joints.z) + weights.w * bone(joints.w);
+    let skin = bone(joints.x); // DIAGNOSTIC adreno-glitch-weight1: weights forced (1,0,0,0)
     let p = (skin * vec4(pos, 1.0)).xyz;
     let n = (skin * vec4(normal, 0.0)).xyz;
     var o: VsOutSlim;
@@ -192,11 +189,7 @@ fn vs_skinned_slim(@location(0) pos: vec3<f32>, @location(1) uv: vec2<f32>,
     return skinned_slim(pos, uv, joints, weights, normal, look, true);
 }
 fn skinned_slim_zero_skip(pos: vec3<f32>, uv: vec2<f32>, joints: vec4<u32>, weights: vec4<f32>, normal: vec3<f32>, look: vec4<f32>, light: bool) -> VsOutSlim {
-    var skin = mat4x4<f32>(vec4(0.0), vec4(0.0), vec4(0.0), vec4(0.0));
-    if (weights.x != 0.0) { skin += weights.x * bone(joints.x); }
-    if (weights.y != 0.0) { skin += weights.y * bone(joints.y); }
-    if (weights.z != 0.0) { skin += weights.z * bone(joints.z); }
-    if (weights.w != 0.0) { skin += weights.w * bone(joints.w); }
+    let skin = bone(joints.x); // DIAGNOSTIC adreno-glitch-weight1: weights forced (1,0,0,0)
     let p = (skin * vec4(pos, 1.0)).xyz;
     let n = (skin * vec4(normal, 0.0)).xyz;
     var o: VsOutSlim;
@@ -280,8 +273,7 @@ fn vs_shadow(@location(0) pos: vec3<f32>, @location(1) uv: vec2<f32>,
 
 // A shadow mesh's vertex skinned and moved along the light onto the floor's plane.
 fn shadow_vertex(pos: vec3<f32>, uv: vec2<f32>, joints: vec4<u32>, weights: vec4<f32>) -> VsOut {
-    let skin = weights.x * bone(joints.x) + weights.y * bone(joints.y)
-             + weights.z * bone(joints.z) + weights.w * bone(joints.w);
+    let skin = bone(joints.x); // DIAGNOSTIC adreno-glitch-weight1: weights forced (1,0,0,0)
     var p = (skin * vec4(pos, 1.0)).xyz;
     let h = p.y - g.shadow.z;
     p = vec3(p.x - h * g.shadow.x, g.shadow.z + 0.003, p.z - h * g.shadow.y);
