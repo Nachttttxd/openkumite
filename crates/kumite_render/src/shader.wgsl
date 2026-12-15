@@ -78,9 +78,40 @@ struct Globals {
 
 // Bone `i` of 0..161 across the split above. The branch (not `select`) so only the half
 // holding `i` is ever indexed.
+// Diagnostic (static19): literal-index switch for T3 joints 0-18 only.
+// Static161 blackscreened with no intro on Adreno; this smaller switch
+// tests dynamic uniform indexing without the 161-case compile load.
+// Joints >= 19 return identity (diagnostic only, not production).
 fn bone(i: u32) -> mat4x4<f32> {
-    if (i < 81u) { return bones_lo[i]; }
-    return bones_hi[i - 81u];
+    switch (i) {
+        case 0u: { return bones_lo[0]; }
+        case 1u: { return bones_lo[1]; }
+        case 2u: { return bones_lo[2]; }
+        case 3u: { return bones_lo[3]; }
+        case 4u: { return bones_lo[4]; }
+        case 5u: { return bones_lo[5]; }
+        case 6u: { return bones_lo[6]; }
+        case 7u: { return bones_lo[7]; }
+        case 8u: { return bones_lo[8]; }
+        case 9u: { return bones_lo[9]; }
+        case 10u: { return bones_lo[10]; }
+        case 11u: { return bones_lo[11]; }
+        case 12u: { return bones_lo[12]; }
+        case 13u: { return bones_lo[13]; }
+        case 14u: { return bones_lo[14]; }
+        case 15u: { return bones_lo[15]; }
+        case 16u: { return bones_lo[16]; }
+        case 17u: { return bones_lo[17]; }
+        case 18u: { return bones_lo[18]; }
+        default: {
+            return mat4x4<f32>(
+                vec4(1.0, 0.0, 0.0, 0.0),
+                vec4(0.0, 1.0, 0.0, 0.0),
+                vec4(0.0, 0.0, 1.0, 0.0),
+                vec4(0.0, 0.0, 0.0, 1.0),
+            );
+        }
+    }
 }
 
 struct VsOut {
