@@ -76,11 +76,16 @@ struct Globals {
 @group(2) @binding(1) var<uniform> spin: mat4x4<f32>;
 @group(2) @binding(2) var<uniform> bones_hi: array<mat4x4<f32>, 80>;
 
-// Bone `i` of 0..161 across the split above. The branch (not `select`) so only the half
-// holding `i` is ever indexed.
+// DIAGNOSTIC (Adreno glitch isolation): identity for every bone, ignoring the uploaded
+// matrices and the joint index entirely. Characters render in bind pose; if geometry
+// still explodes, bone data/indexing/upload are all exonerated.
 fn bone(i: u32) -> mat4x4<f32> {
-    if (i < 81u) { return bones_lo[i]; }
-    return bones_hi[i - 81u];
+    return mat4x4<f32>(
+        vec4<f32>(1.0, 0.0, 0.0, 0.0),
+        vec4<f32>(0.0, 1.0, 0.0, 0.0),
+        vec4<f32>(0.0, 0.0, 1.0, 0.0),
+        vec4<f32>(0.0, 0.0, 0.0, 1.0),
+    );
 }
 
 struct VsOut {
