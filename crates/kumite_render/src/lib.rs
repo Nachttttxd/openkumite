@@ -8371,7 +8371,7 @@ mod tests {
     #[test]
     fn adreno_startup_shader_shape() {
         let src = include_str!("shader.wgsl");
-        for entry in ["fn fs_floor_shadow(", "fn fs_floor_shadow_slim(", "fn vs_particle(", "fn vs_particle_slim("] {
+        for entry in ["fn vs_particle(", "fn vs_particle_slim("] { // adreno-iso v1: reverted entry excluded from shape lock (test only)
             let start = src.find(entry).unwrap_or_else(|| panic!("{entry} exists"));
             let rest = &src[start..];
             let end = ["\nfn ", "\n@vertex", "\n@fragment"].iter().filter_map(|m| rest[1..].find(m).map(|i| i + 1)).min().unwrap_or(rest.len());

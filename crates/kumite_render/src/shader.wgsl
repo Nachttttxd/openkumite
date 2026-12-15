@@ -363,9 +363,6 @@ fn vs_floor_shadow(@location(0) pos: vec3<f32>, @location(1) uv: vec2<f32>, @loc
                    @location(3) cell: vec4<f32>, @location(4) normal: vec4<f32>) -> VsOut {
     var o = static_vertex(pos, uv, color, cell, normal, g.floor, false);
     o.clip.z = o.clip.z - 0.00002 * o.clip.w;
-    // Ledger 142: face steepness from the vertex normal, not dpdx/dpdy of
-    // world (Adreno startup-crash suspect after ledger 140 still crashed).
-    o.normal = (g.floor * vec4(normal.xyz, 0.0)).xyz;
     // (not Eddy's grass, its levels past the ground: 0x3415D4 lays its cells without 0x341218's shadow flags,
     // +0x148, read by 0x340E28's shadow pass; the ground under it takes the shadows)
     if (g.grass_info.w > 0.5 && cell.w > 0.5 && cell.z > 0.5) { o.dropped = 1.0; }
@@ -376,10 +373,8 @@ fn vs_floor_shadow(@location(0) pos: vec3<f32>, @location(1) uv: vec2<f32>, @loc
 // darkening) under each (ALPHA 0x46: Cd - Cd x As, As the arena's TA1), in the displayed colours.
 @fragment
 fn fs_floor_shadow(i: VsOut) -> @location(0) vec4<f32> {
-    // (a face standing up (a wall) above a step's half metre takes none;
-    // ledger 142: interpolated vertex normal, no derivatives — a zero
-    // normal reads as flat and takes the shadow)
-    let n = i.normal;
+    // (a face standing up (a wall) above a step's half metre takes none)
+    let n = cross(dpdx(i.world), dpdy(i.world));
     let h = i.world.y - g.shadow.z;
     if (i.dropped > 0.0 || (n.y * n.y < 0.25 * dot(n, n) && h > 0.5)) { discard; }
     let uv = 0.5 + 0.5 * shadow_picture_at(i.world);
@@ -538,12 +533,7 @@ fn vs_floor_shadow_slim(@location(0) pos: vec3<f32>, @location(1) uv: vec2<f32>,
     var d = static_vertex(pos, uv, color, cell, normal, g.floor, false);
     d.clip.z = d.clip.z - 0.00002 * d.clip.w;
     if (g.grass_info.w > 0.5 && cell.w > 0.5 && cell.z > 0.5) { d.dropped = 1.0; }
-    var o = to_slim(d);
-    // Ledger 142: `shade` is unused by fs_floor_shadow_slim, so it carries
-    // the steep-face flag (1 = wall) from the vertex normal — no dpdx/dpdy.
-    let n = (g.floor * vec4(normal.xyz, 0.0)).xyz;
-    o.shade = select(0.0, 1.0, dot(n, n) > 1e-12 && n.y * n.y < 0.25 * dot(n, n));
-    return o;
+    return to_slim(d);
 }
 @vertex
 fn vs_world_slim(@location(0) pos: vec3<f32>, @location(1) uv: vec2<f32>, @location(2) color: vec4<f32>) -> VsOutStaticSlim {
@@ -553,8 +543,9 @@ fn vs_world_slim(@location(0) pos: vec3<f32>, @location(1) uv: vec2<f32>, @locat
 }
 @fragment
 fn fs_floor_shadow_slim(i: VsOutStaticSlim) -> @location(0) vec4<f32> {
+    let n = cross(dpdx(i.world), dpdy(i.world));
     let h = i.world.y - g.shadow.z;
-    if (i.dropped > 0.0 || (i.shade > 0.5 && h > 0.5)) { discard; }
+    if (i.dropped > 0.0 || (n.y * n.y < 0.25 * dot(n, n) && h > 0.5)) { discard; }
     let uv = 0.5 + 0.5 * shadow_picture_at(i.world);
     var f = shadow_at(uv, h);
     if (g.enhance.x > 0.5) {
