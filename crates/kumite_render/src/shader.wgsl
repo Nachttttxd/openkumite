@@ -63,24 +63,22 @@ struct Globals {
 @group(0) @binding(0) var<uniform> g: Globals;
 @group(1) @binding(0) var tex: texture_2d<f32>;
 @group(1) @binding(1) var samp: sampler;
-// Ledger 141: the 161 skinning matrices are split over two uniform arrays (81 + 80), each
-// under 6 KB (5,184 and 5,120 bytes), instead of one 10,304-byte array. On the Snapdragon
-// 695's Adreno 619 (upstream issue #418) skinned characters exploded into huge stretched
-// triangles while stage and HUD stayed intact, on both games and before 0.7.4 — the shape
-// of a large-uniform-block driver bug (suspected threshold ~6 KB); the Mali-G57 was fine.
+// Ledger 164 (glitch test from 143): the 161 skinning matrices in one read-only
+// storage buffer instead of ledger 141's two uniform arrays — the split did not fix
+// the Adreno 619 character explosion (#418; Tekken 3 joints <19 never indexed the hi
+// half), so dynamic indexing into a large uniform array is the remaining suspect form.
 // Binding 1 stays the sky meshes' `spin` (its own layout; the two never share a pipeline).
-@group(2) @binding(0) var<uniform> bones_lo: array<mat4x4<f32>, 81>;
+// Wasm/WebGL2 has no vertex storage buffers, so there the renderer rewrites this
+// declaration to a uniform array (10,304 B, inside WebGL2's 16 KB block limit).
+@group(2) @binding(0) var<storage, read> bones: array<mat4x4<f32>, 161>;
 // A sky mesh's rigid transform for this frame (a stage's turning part, the Bowl's ball and pins, an ending's held
 // props): the matrix the CPU used to bake into its vertices, now applied here, so only the matrix is uploaded;
 // identity for a mesh that never moves.
 @group(2) @binding(1) var<uniform> spin: mat4x4<f32>;
-@group(2) @binding(2) var<uniform> bones_hi: array<mat4x4<f32>, 80>;
 
-// Bone `i` of 0..161 across the split above. The branch (not `select`) so only the half
-// holding `i` is ever indexed.
+// Bone `i` of 0..161 (the last is the model's fill light, `set_fill`).
 fn bone(i: u32) -> mat4x4<f32> {
-    if (i < 81u) { return bones_lo[i]; }
-    return bones_hi[i - 81u];
+    return bones[i];
 }
 
 struct VsOut {
