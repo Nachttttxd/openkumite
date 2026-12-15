@@ -397,10 +397,6 @@ fn blend_range(blend_from: u32, layers: [u32; 2], count: u32, k: usize) -> Optio
     Some((from, to))
 }
 
-fn bones_unchanged(last: Option<&[u8]>, bytes: &[u8]) -> bool {
-    last.is_some_and(|l| l == bytes)
-}
-
 /// A captured frame: tightly packed RGBA8.
 pub struct Image {
     pub width: u32,
@@ -2116,6 +2112,21 @@ const _: () = assert!(BONES_SPLIT * 64 < 6 * 1024 && BONES_HI * 64 < 6 * 1024, "
 /// chunk is empty when the model has no bones in that half.
 fn bone_chunks(bytes: &[u8]) -> (&[u8], &[u8]) {
     bytes.split_at(bytes.len().min(BONES_SPLIT * 64))
+}
+
+/// Adreno glitch test (from ledger 143): every bone update uploads all
+/// `MAX_BONES` matrices — the pose matrices given (at most `MAX_BONES - 1`),
+/// identity in every unused pose slot, and the last slot carrying `set_fill`'s
+/// remembered fill bytes (identity until `set_fill` is first called), so no
+/// slot can retain stale or uninitialised contents from an earlier pose/model.
+fn full_bone_matrices(pose: &[Mat4], fill: Option<[u8; 64]>) -> [Mat4; MAX_BONES] {
+    let mut full = [Mat4::IDENTITY; MAX_BONES];
+    let n = pose.len().min(MAX_BONES - 1);
+    full[..n].copy_from_slice(&pose[..n]);
+    if let Some(fill) = fill {
+        full[MAX_BONES - 1] = bytemuck::cast(fill);
+    }
+    full
 }
 
 /// The scratch pool's buffers are rewritten in place via `queue.write_buffer` when a slot is
@@ -4374,6 +4385,12 @@ impl Renderer {
     /// machine and materialises the blend before the byte compare, so its
     /// picture is unchanged. Wasm keeps direct writes (`ANIM_CONSOLIDATE`
     /// is false there) but still skips exact repeats.
+    ///
+    /// Adreno glitch test branch: the exact-bytes skip is removed and every
+    /// call uploads all 161 matrices (`full_bone_matrices`: identity in
+    /// unused pose slots), direct or queued by the same policy as before, so
+    /// a partial/stale bone upload cannot explain the geometry explosion if
+    /// it persists. Shader and bindings are unchanged from ledger 143.
     pub fn update_bones(&self, model: &SkinnedModel, bones: &[Mat4]) -> BoneWrite {
         self.update_bones_impl(model, bones, false)
     }
@@ -4393,7 +4410,7 @@ impl Renderer {
         // Materialise the bytes to send: the smooth-motion blend, or the
         // matrices as given.
         let blended;
-        let bytes: &[u8] = if let (true, Ok(mut m)) = (self.settings.smooth_motion, model.motion.lock()) {
+        let pose: &[Mat4] = if let (true, Ok(mut m)) = (self.settings.smooth_motion, model.motion.lock()) {
             // smooth motion: between the last step's matrices and these, by the time since this step
             if m.0 != step || m.2.len() != n {
                 let first = m.2.len() != n;
@@ -4402,21 +4419,20 @@ impl Renderer {
             }
             m.2 = bones[..n].to_vec();
             blended = m.1.iter().zip(&m.2).map(|(a, b)| *a + (*b - *a) * k).collect::<Vec<Mat4>>();
-            bytemuck::cast_slice(&blended)
+            &blended
         } else {
-            bytemuck::cast_slice(&bones[..n])
+            &bones[..n]
         };
+        // Full upload: all 161 matrices every call, identity in unused slots.
+        let fill = model.last_fill.lock().ok().and_then(|last| *last);
+        let full = full_bone_matrices(pose, fill);
+        let bytes: &[u8] = bytemuck::cast_slice(&full);
         let len = bytes.len();
         // Exact-bytes skip against the last bytes sent or queued. The
         // remembered buffer is reused, so a changed frame pays one memcpy.
         let fresh_or_resized = match model.last_bones.lock() {
             Ok(mut last) => {
-                if bones_unchanged(last.as_deref(), bytes) {
-                    self.count(|c| {
-                        c.bone_skipped.fetch_add(1, Relaxed);
-                    });
-                    return BoneWrite::Skipped;
-                }
+                // No exact-bytes skip on this test branch: upload every call.
                 let fresh = last.as_ref().is_none_or(|l| l.len() != len);
                 match last.as_mut() {
                     Some(buf) => {
@@ -8495,56 +8511,49 @@ mod tests {
         assert!(super::top_n_by_triangles(vec![], 5).is_empty());
     }
 
-    // (Round 31: the bone exact-bytes skip, DeepSeek's design strengthened —
-    // bit equality, not float equality.)
     #[test]
-    fn bones_unchanged_is_bit_equality() {
-        let a = bytemuck::bytes_of(&Mat4::IDENTITY).to_vec();
-        assert!(super::bones_unchanged(Some(&a), &a));
-        // -0.0 against 0.0 differs in bits: not skippable.
-        let mut neg = Mat4::IDENTITY;
-        neg.x_axis.x = -0.0;
-        let pos = Mat4::from_cols(glam::Vec4::new(0.0, 0.0, 0.0, 0.0), neg.y_axis, neg.z_axis, neg.w_axis);
-        assert!(!super::bones_unchanged(Some(bytemuck::bytes_of(&pos)), bytemuck::bytes_of(&neg)));
-        // A changed element is not skippable.
-        let mut moved = Mat4::IDENTITY;
-        moved.w_axis.x = 1.0;
-        assert!(!super::bones_unchanged(Some(&a), bytemuck::bytes_of(&moved)));
-    }
-
-    #[test]
-    fn bones_unchanged_never_skips_fresh_or_resized() {
-        let a = vec![0u8; 64];
-        assert!(!super::bones_unchanged(None, &a), "first write is never a skip");
-        assert!(!super::bones_unchanged(Some(&a), &a[..32]), "n shrinking is not skippable");
-        let bigger = vec![0u8; 128];
-        assert!(!super::bones_unchanged(Some(&a), &bigger), "n growing is not skippable");
-        assert!(super::bones_unchanged(Some(&[]), &[]), "empty against empty is unchanged");
+    fn full_bone_matrices_pad_unused_slots_with_identity() {
+        // Adreno glitch test: a short pose still uploads all 161 matrices,
+        // identity beyond the pose, fill bytes in the last slot.
+        let pose = [Mat4::from_translation(Vec3::X), Mat4::from_translation(Vec3::Y)];
+        let fill: [u8; 64] = bytemuck::cast(Mat4::from_translation(Vec3::Z));
+        let full = super::full_bone_matrices(&pose, Some(fill));
+        assert_eq!(full.len(), super::MAX_BONES);
+        assert_eq!(&full[..2], &pose);
+        assert!(full[2..super::MAX_BONES - 1].iter().all(|m| *m == Mat4::IDENTITY), "unused pose slots are identity");
+        assert_eq!(full[super::MAX_BONES - 1], Mat4::from_translation(Vec3::Z), "last slot carries the fill");
+        let no_fill = super::full_bone_matrices(&[], None);
+        assert!(no_fill.iter().all(|m| *m == Mat4::IDENTITY), "no pose, no fill: all identity");
+        // A full 160-matrix pose is kept whole; the fill slot is not a pose slot.
+        let pose160 = vec![Mat4::from_translation(Vec3::X); super::MAX_BONES - 1];
+        let full = super::full_bone_matrices(&pose160, None);
+        assert!(full[..super::MAX_BONES - 1].iter().all(|m| *m == Mat4::from_translation(Vec3::X)));
+        assert_eq!(full[super::MAX_BONES - 1], Mat4::IDENTITY);
     }
 
     #[test]
     fn bone_updates_stay_disjoint_from_the_fill_bone() {
         // Ledger 141's split: 81 + 80 = 161, each half's buffer under 6 KB.
-        // update_bones writes at most MAX_BONES-1 matrices — all of lo, all but
-        // the last of hi; set_fill writes hi's last entry. Never overlap.
+        // The full-upload test writes all 161 matrices (81 lo + 80 hi, the
+        // fill carried in hi's last entry); set_fill writes that same entry.
         assert_eq!(super::MAX_BONES, 161);
         assert_eq!(super::BONES_SPLIT, 81);
         assert_eq!(super::BONES_HI, 80);
         assert_eq!(super::BONES_SPLIT + super::BONES_HI, super::MAX_BONES);
-        let hi_update_end = (super::MAX_BONES - 1 - super::BONES_SPLIT) * std::mem::size_of::<Mat4>();
+        let hi_update_end = super::BONES_HI * std::mem::size_of::<Mat4>();
         let fill_at = (super::MAX_BONES - 1 - super::BONES_SPLIT) * 64;
-        assert_eq!(hi_update_end, fill_at, "hi update range ends exactly where the fill bone begins");
+        assert_eq!(hi_update_end, fill_at + 64, "the full hi upload ends after the fill bone");
         assert_eq!(fill_at + 64, super::BONES_HI * 64, "the fill bone is hi's last entry");
     }
 
     #[test]
     fn bone_chunks_split_at_the_lo_hi_boundary() {
-        // 160 pose matrices (the most update_bones sends): 81 lo + 79 hi, the
-        // boundary byte-exact; shorter writes stay wholly in lo.
-        let bytes: Vec<u8> = (0..160 * 64).map(|i| (i / 64) as u8).collect();
+        // 161 matrices (the full upload): 81 lo + 80 hi, the boundary
+        // byte-exact; shorter writes stay wholly in lo.
+        let bytes: Vec<u8> = (0..161 * 64).map(|i| (i / 64) as u8).collect();
         let (lo, hi) = super::bone_chunks(&bytes);
-        assert_eq!((lo.len(), hi.len()), (81 * 64, 79 * 64));
-        assert_eq!((lo[80 * 64], hi[0], hi[78 * 64]), (80, 81, 159), "bone 81 starts hi");
+        assert_eq!((lo.len(), hi.len()), (81 * 64, 80 * 64));
+        assert_eq!((lo[80 * 64], hi[0], hi[79 * 64]), (80, 81, 160), "bone 81 starts hi, bone 160 ends it");
         let (lo, hi) = super::bone_chunks(&bytes[..81 * 64]);
         assert_eq!((lo.len(), hi.len()), (81 * 64, 0), "exactly lo-full sends no hi chunk");
         let (lo, hi) = super::bone_chunks(&bytes[..64]);
