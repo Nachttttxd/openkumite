@@ -138,6 +138,7 @@ struct Runtime {
     effect_sheets: HashMap<String, Option<Arc<kumite_render::Texture>>>,
     effect_root: PathBuf,
     game: Match,
+    feet: kumite_game::crossover::FootPlacement,
     bodies: [Body; 2],
     doa_stage: Option<cage::Arena>,
     vf_stage: Option<vf4front::Arena>,
@@ -235,13 +236,14 @@ impl Runtime {
         if phase != CrossPhase::Replay && self.game.phase == CrossPhase::Replay {
             self.replay_start = Some(self.game.frame);
         }
+        self.feet.update(&self.game, self.scene.as_ref().map(|s| &s.ground));
         for (i, (body, f)) in self.bodies.iter_mut().zip(&self.game.fighters).enumerate() {
             match (body, f) {
                 (Body::Doa(b), Fighter::Doa(d, _)) => {
                     let cut = phase != self.game.phase && matches!(self.game.phase, CrossPhase::Ready | CrossPhase::Replay | CrossPhase::Result);
-                    b.step(d, self.game.pose_override[i].as_deref(), cut);
+                    b.step(d, self.feet.pose(&self.game, i), cut);
                 }
-                (Body::Virtua(b), Fighter::Virtua(v)) => b.step(&v.setup, &v.fight, self.game.pose_override[i].as_deref()),
+                (Body::Virtua(b), Fighter::Virtua(v)) => b.step(&v.setup, &v.fight, self.feet.pose(&self.game, i)),
                 _ => {}
             }
         }
@@ -261,7 +263,7 @@ impl Runtime {
             };
             stage.step(&v.setup, &v.fight, hp, phase);
         } else if let Some(stage) = &mut self.doa_stage {
-            stage.step(&self.game);
+            stage.step(&self.game, &self.feet);
         } else if let Some(scene) = &mut self.scene {
             scene.frame += 1;
             let positions = self.game.views.each_ref().map(|v| v.position);
@@ -523,7 +525,11 @@ impl Runtime {
         let mid = (pair[0] + pair[1]) * 0.5;
         let distance = pair[0].distance(pair[1]);
         let target = mid + Vec3::Y * 0.9;
-        let mut cam = Camera::new(target + Vec3::Y * 0.65 + game.screen_right.cross(Vec3::Y) * (4.2 + (distance - 1.6).max(0.0) * 0.85).min(12.0), target, 40f32.to_radians());
+        let mut cam = if let Some(shot) = game.fight_camera {
+            Camera::new(shot.eye, shot.target, shot.fov)
+        } else {
+            Camera::new(target + Vec3::Y * 0.65 + game.screen_right.cross(Vec3::Y) * (4.2 + (distance - 1.6).max(0.0) * 0.85).min(12.0), target, 40f32.to_radians())
+        };
         if let Some(scene) = scene.as_deref_mut() {
             stage_view(&mut cam, scene, pair, false);
             // The mixed controller can circle into views outside T4's native camera
@@ -612,9 +618,9 @@ impl Runtime {
         let pitch = self.vfx.shake_pitch() as f32 * std::f32::consts::TAU / 4096.0;
         cam.target = cam.eye + glam::Quat::from_axis_angle(game.screen_right, pitch) * (cam.target - cam.eye);
         cam.hit_light = self.vfx.hit_light().map(|(c, k, p)| (c.map(|v| v * k), p));
-        if celebrating.is_none() && game.action_camera.is_none() && game.result_camera.is_none() {
+        if celebrating.is_none() && game.result_camera.is_none() {
             let points = std::array::from_fn(|i| {
-                let mut joints = game.presentation_joints(i);
+                let mut joints = self.feet.joints(game, i);
                 // Allow for hair, horns and ears above the head joint.
                 joints[1].y += 0.12;
                 let top = match &self.bodies[i] {
@@ -623,14 +629,19 @@ impl Runtime {
                 };
                 (joints, top)
             });
-            framing::frame_bodies(&mut cam, r.aspect(), pair, points);
+            if game.action_camera.is_some() {
+                let floor = game.ground_height(mid, 0);
+                framing::frame_action(&mut cam, r.aspect(), points.map(|p| p.0), floor);
+            } else {
+                framing::frame_bodies(&mut cam, r.aspect(), pair, points);
+            }
         }
         let mut models = vec![];
         for (i, (body, f)) in self.bodies.iter().zip(&game.fighters).enumerate() {
             if celebrating.is_some_and(|seat| seat != i) && !game.result_paired() {
                 continue;
             }
-            let paired = game.pose_override[i].as_deref();
+            let paired = self.feet.pose(game, i);
             match (body, f) {
                 (Body::Doa(b), Fighter::Doa(d, _)) => models.extend(b.draw(r, d, paired, cam.light.as_ref())),
                 (Body::Psx(b), Fighter::Psx(f)) => models.extend(b.draw(r, f, paired)),
@@ -651,8 +662,6 @@ impl Runtime {
                     if let Some(world) = paired {
                         pose = world.to_vec();
                         place = glam::Mat4::IDENTITY;
-                    } else if let (Fighter::Tekken(_, t), Some(scene)) = (f, scene.as_ref().filter(|s| !s.ground.is_empty())) {
-                        place = tekken::feet::plant(&t.bodies[0], &mut pose, place, scene.ground.as_chunks::<3>().0, t.shown_floor(0));
                     }
                     let skin = character.skin_matrices(&pose, place);
                     r.update_bones(model, &skin);
@@ -750,6 +759,7 @@ impl Runtime {
         let mut report = serde_json::json!({
             "rules":"crossover-v1",
             "games":g.fighters.each_ref().map(|f|f.title().part().kind()),
+            "psx_scene_scale":g.fighters.each_ref().map(|f|matches!(f, Fighter::Psx(_)).then_some(kumite_game::crossover::psx::SCENE_SCALE)),
             "t4_body_scale":g.fighters.iter().find_map(|f|if let Fighter::Tekken4(t)=f{Some(t.crossover_scale())}else{None}),
             "cpu_decisions":decisions,"fighters":self.names,"stage":self.stage_name,
             "frame":g.frame,"phase":format!("{:?}",g.phase),"health":g.views.each_ref().map(|v|v.health),

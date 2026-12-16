@@ -1,6 +1,14 @@
 //! Arena constraints are evaluated in world metres, independently of player order.
 use super::*;
 impl Match {
+    pub fn ground_height(&self, p: Vec3, seat: usize) -> f32 {
+        if let Some(g) = &self.state.doa2_ground {
+            return g.height(p.x, p.z);
+        }
+        let y = self.state.spawn[seat].y;
+        self.state.floor.as_ref().map_or(y, |f| f.under(p * 1000., y * 1000.) / 1000.)
+    }
+
     pub fn cage_position(&self, p: Vec3) -> Vec3 {
         let Some(cage) = &self.state.doa2_cage else { return p };
         let [x, z] = cage.confine(p.x, p.z);
@@ -60,11 +68,7 @@ impl Match {
             }
             let old = self.fighters[k].position();
             self.shift(k, now[k] - old);
-            let floor = if let Some(ground) = &self.state.doa2_ground {
-                ground.height(now[k].x, now[k].z)
-            } else {
-                self.state.floor.as_ref().map_or(self.state.spawn[k].y, |f| f.under(now[k] * 1000.0, self.state.spawn[k].y * 1000.0) / 1000.0)
-            };
+            let floor = self.ground_height(now[k], k);
             self.fighters[k].floor(floor, self.state.doa2_ground.is_some());
         }
     }

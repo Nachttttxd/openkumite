@@ -538,6 +538,13 @@ impl Machine {
         }
     }
 
+    /// Vertical angle of the current PS2 field, including its pixel aspect.
+    pub(crate) fn field_fov(&self) -> f32 {
+        let height = f32::from(self.ram.r16(SCREEN_SIZE + 2));
+        let focal = self.ram.rf32(PROJECTION) * self.ram.rf32(PROJECTION + 8);
+        2.0 * (height * 0.5 / focal).atan()
+    }
+
     /// The projection matrix from its parameters (0x11e1b8; `fov` the field of view when ≥ 0): the screen distance
     /// from the field of view, then the view-screen matrix (0x1d7b48).
     pub fn projection(&mut self, fov: i32) {

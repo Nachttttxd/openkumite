@@ -6,7 +6,7 @@ use glam::Mat4;
 use kumite_game::{
     bloody_roar::{
         assets::Assets,
-        fight::{fight_data, version},
+        fight::{br1::pose::BASE_NODES, fight_data, version},
         formats::{br1_anm, gltf_model::ModelData},
     },
     crossover::psx::Guest,
@@ -15,9 +15,46 @@ use std::cell::RefCell;
 
 struct Imported {
     rigs: [Rig; 2],
+    anchors: [Vec<Option<usize>>; 2],
     chains: RefCell<[Chains; 2]>,
     chr: u8,
 }
+
+// BR1's alternate hands, hair and tails are attached to the first 19
+// skeleton nodes. Preserve the native visibility and secondary motion by
+// applying the change in the attachment's frame to each extra skin matrix.
+fn attachment_anchors(m: &ModelData) -> Vec<Option<usize>> {
+    m.joints
+        .iter()
+        .skip(BASE_NODES)
+        .map(|&j| {
+            let mut node = j;
+            for _ in 0..m.joints.len() {
+                node = m.nodes.get(node)?.parent?;
+                if let Some(i) = m.joints.iter().take(BASE_NODES).position(|&k| k == node) {
+                    return Some(i);
+                }
+            }
+            None
+        })
+        .collect()
+}
+
+fn place_imported(skin: &mut [Mat4], pose: &[Mat4], inverse_bind: &[Mat4], anchors: &[Option<usize>]) {
+    let (base, attachments) = skin.split_at_mut(BASE_NODES.min(skin.len()));
+    for (m, anchor) in attachments.iter_mut().zip(anchors) {
+        let Some(i) = *anchor else { continue };
+        if let (Some(old), Some(new), Some(bind)) = (base.get(i), pose.get(i), inverse_bind.get(i))
+            && old.determinant().abs() > 1e-8
+        {
+            *m = *new * *bind * old.inverse() * *m;
+        }
+    }
+    for ((m, p), bind) in base.iter_mut().zip(pose).zip(inverse_bind) {
+        *m = *p * *bind;
+    }
+}
+
 pub(super) struct Body {
     forms: [Vec<SkinnedModel>; 2],
     imported: Option<Imported>,
@@ -80,7 +117,7 @@ impl Body {
         let forms = [upload(r, &models[0])?, upload(r, &models[1])?];
         let imported = data.br1_res(0).map(|res| {
             let chr = br1_anm::CHARACTERS.iter().position(|c| *c == res.code).unwrap_or(0) as u8;
-            Imported { rigs: models.each_ref().map(Rig::new), chains: RefCell::new([0, 1].map(|k| Chains::new(res, k, chr))), chr }
+            Imported { rigs: models.each_ref().map(Rig::new), anchors: models.each_ref().map(attachment_anchors), chains: RefCell::new([0, 1].map(|k| Chains::new(res, k, chr))), chr }
         });
         Ok((Self { forms, imported }, Guest::new(game, data)?, f["name"].as_str().unwrap_or(code).to_uppercase()))
     }
@@ -117,14 +154,20 @@ impl Body {
             if h[1] != 0 {
                 hidden |= 1 << 16;
             }
-            g.world_pose().iter().zip(&m.inverse_bind).map(|(p, b)| *p * *b).collect()
+            let own;
+            let pose = if let Some(pose) = paired.filter(|p| p.len() == m.inverse_bind.len()) {
+                pose
+            } else {
+                own = g.world_pose();
+                &own
+            };
+            pose.iter().zip(&m.inverse_bind).map(|(p, b)| *p * *b).collect()
         };
-        for (i, bone) in bones.iter_mut().enumerate() {
-            if let Some(p) = paired.and_then(|p| p.get(i)) {
-                *bone = *p * m.inverse_bind[i];
+        if let Some(imported) = &self.imported {
+            if let Some(pose) = paired {
+                place_imported(&mut bones, pose, &m.inverse_bind, &imported.anchors[form]);
             }
-        }
-        if self.imported.is_none() {
+        } else {
             for (slot, wrist) in [13, 16].into_iter().enumerate() {
                 let pose = bones.get(wrist).copied().unwrap_or(Mat4::ZERO);
                 bones.push(if face.hand_hide[form][slot + 2] != 0 { Mat4::ZERO } else { pose });
@@ -142,4 +185,19 @@ impl Body {
             })
             .collect()
     }
+}
+
+#[test]
+fn imported_attachments_keep_their_offset_from_the_animated_parent() {
+    use glam::Vec3;
+    let mut skin = vec![Mat4::IDENTITY; BASE_NODES + 1];
+    let mut pose = skin.clone();
+    let mut bind = skin.clone();
+    let wrist = 13;
+    bind[wrist] = Mat4::from_translation(Vec3::NEG_X);
+    skin[wrist] = Mat4::from_translation(2. * Vec3::Y) * bind[wrist];
+    skin[BASE_NODES] = Mat4::from_translation(2. * Vec3::Y + Vec3::X);
+    pose[wrist] = Mat4::from_rotation_z(std::f32::consts::FRAC_PI_2);
+    place_imported(&mut skin, &pose, &bind, &[Some(wrist)]);
+    assert!(skin[BASE_NODES].w_axis.truncate().abs_diff_eq(Vec3::Y, 1e-5));
 }

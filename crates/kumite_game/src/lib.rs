@@ -4,6 +4,7 @@ pub mod crossover;
 pub mod dead_or_alive {
     pub mod doa2;
 }
+mod ik;
 #[allow(dead_code)] // sync Dec16: wiring into tekken::shown_pose deferred, force-close first
 mod pose_cache;
 pub use pose_cache::pose_cache_stats;

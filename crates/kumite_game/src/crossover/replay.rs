@@ -60,9 +60,11 @@ pub(super) struct ReplayFrame {
     seats: [Presentation; 2],
     positions: [Vec3; 2],
     axis: Vec3,
+    air_and_down: [(bool, bool); 2],
     fences: Option<[bool; 24]>,
     pose_override: [Option<Vec<glam::Mat4>>; 2],
     camera: Option<ActionCamera>,
+    fight_camera: Option<ActionCamera>,
 }
 impl Match {
     pub const REPLAY_CAPACITY: usize = 300;
@@ -83,9 +85,11 @@ impl Match {
             seats: self.fighters.each_ref().map(Presentation::capture),
             positions: self.state.views.each_ref().map(|v| v.position),
             axis: self.state.screen_right,
+            air_and_down: self.state.views.each_ref().map(|v| (v.air, v.down)),
             fences: self.fences(),
             pose_override: self.state.pose_override.clone(),
             camera: self.state.action_camera,
+            fight_camera: self.state.fight_camera,
         }));
     }
     pub(super) fn display_frame(&mut self, index: usize) {
@@ -95,10 +99,12 @@ impl Match {
         for i in 0..2 {
             let position = if half { a.positions[i].midpoint(b.positions[i]) } else { a.positions[i] };
             self.state.views[i].position = position;
+            (self.state.views[i].air, self.state.views[i].down) = a.air_and_down[i];
             a.seats[i].show(&mut self.fighters[i], half.then_some(&b.seats[i]), position);
         }
         self.state.pose_override.clone_from(&a.pose_override);
         self.state.action_camera = a.camera;
+        self.state.fight_camera = a.fight_camera;
         self.state.screen_right = a.axis;
     }
     pub(super) fn finish_replay(&mut self) {

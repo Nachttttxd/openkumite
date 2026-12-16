@@ -60,6 +60,19 @@ impl Runtime {
 }
 
 impl Fighter {
+    /// Op 19 writes the view in the same centimetre space as the two models.
+    /// Invert it before placing it in the current arena, including any wall push.
+    pub(in crate::crossover) fn paired_camera(&self) -> Option<crate::crossover::ActionCamera> {
+        use crate::bloody_roar::fight::br3::scene3d::VIEW;
+        let rt = self.runtime.as_ref()?;
+        let r = &rt.vm.ram;
+        let origin = point(r, rt.slots[0] + 0x180).with_y(0.);
+        let f = self.state.forward;
+        let basis = Mat4::from_cols(f.extend(0.), Vec3::Y.extend(0.), f.cross(Vec3::Y).extend(0.), self.state.position.extend(1.));
+        let world = basis * Mat4::from_translation(-origin) * matrix(r, VIEW).inverse();
+        crate::crossover::ActionCamera::from_world(world, rt.vm.field_fov(), self.state.position)
+    }
+
     pub(in crate::crossover) fn driving(&self) -> bool {
         self.state.live.as_ref().and_then(|s| s.drive.as_ref()).is_some_and(|d| !d.finished)
     }

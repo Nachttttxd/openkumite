@@ -49,6 +49,7 @@ impl Match {
         self.state.phase_frame = 0;
         self.state.timeout_loser_frames = 0;
         self.state.result_camera = None;
+        self.state.fight_camera = None;
         self.state.action_camera = None;
         self.state.loser_camera = None;
         self.refresh();

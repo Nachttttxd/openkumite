@@ -6,7 +6,7 @@
 //! not traced from Tekken 4's solver; upgrade: its code once found in the ELF.
 
 use super::Body;
-use glam::{Mat3, Mat4, Quat, Vec3};
+use glam::{Mat4, Quat, Vec3};
 use kumite_assets::Character;
 use std::sync::{Arc, OnceLock, Weak};
 
@@ -78,9 +78,16 @@ impl GroundIndex {
     }
 }
 
+#[derive(Clone, Copy)]
 pub(crate) struct Surface<'a> {
     faces: &'a [Face],
     grid: Option<&'a Grid>,
+}
+
+impl Surface<'_> {
+    pub(crate) fn under(&self, p: Vec3, ceiling: f32) -> Option<(f32, Vec3)> {
+        kumite_assets::ground_face(self.grid.map_or(self.faces, |g| g.faces(p)), p.x, p.z, ceiling)
+    }
 }
 
 impl<'a> From<&'a [Face]> for Surface<'a> {
@@ -185,35 +192,9 @@ pub(crate) fn plant_cached(
         if lift.abs() < 1e-4 && w == 0.0 {
             continue;
         }
-        solve_leg(ch, twins, pose, [thigh, shin, foot], inv, lift, tilt);
+        crate::ik::solve_leg(pose, [thigh, shin, foot], inv, lift, tilt, Vec3::ZERO, |pose, n, at, q| turn_about(ch, twins, pose, n, at, q));
     }
     place
-}
-
-fn solve_leg(ch: &Character, twins: &[(usize, usize)], pose: &mut [Mat4], [thigh, shin, foot]: [usize; 3], inv: Mat4, lift: f32, tilt: Quat) {
-    let was = turn_of(pose[foot]);
-    let (h, k, a) = (pose[thigh].w_axis.truncate(), pose[shin].w_axis.truncate(), pose[foot].w_axis.truncate());
-    let target = a + inv.transform_vector3(Vec3::Y * lift);
-    let (ta, tb) = ((k - h).length(), (a - k).length());
-    let reach = (target - h).length().clamp((ta - tb).abs() + 1e-4, ta + tb - 1e-4);
-    // (the knee bent to the reach, the way that leaves the ankle nearer it; then the thigh turned at it)
-    let axis = (k - h).cross(a - h).normalize_or_zero();
-    if axis != Vec3::ZERO {
-        let angle = |x: Vec3, y: Vec3| x.normalize_or_zero().dot(y.normalize_or_zero()).clamp(-1.0, 1.0).acos();
-        let want = ((ta * ta + tb * tb - reach * reach) / (2.0 * ta * tb)).clamp(-1.0, 1.0).acos();
-        let turn = want - angle(h - k, a - k);
-        let miss = |q: &Quat| ((k + *q * (a - k) - h).length() - reach).abs();
-        let bend = [turn, -turn].map(|t| Quat::from_axis_angle(axis, t)).into_iter().min_by(|p, q| miss(p).total_cmp(&miss(q)));
-        if let Some(q) = bend {
-            turn_about(ch, twins, pose, shin, k, q);
-        }
-    }
-    let a = pose[foot].w_axis.truncate();
-    turn_about(ch, twins, pose, thigh, h, Quat::from_rotation_arc((a - h).normalize_or_zero(), (target - h).normalize_or_zero()));
-    // (the foot as the motion turned it, then tilted)
-    let (up, n) = (inv.transform_vector3(Vec3::Y).normalize_or_zero(), inv.transform_vector3(tilt * Vec3::Y).normalize_or_zero());
-    let back = was * turn_of(pose[foot]).inverse();
-    turn_about(ch, twins, pose, foot, pose[foot].w_axis.truncate(), Quat::from_rotation_arc(up, n) * back);
 }
 
 /// A foot's sole: its skin's lowest vertices in the bind pose (within 1.5 cm), in the foot's own space: each kept on
@@ -224,11 +205,6 @@ fn sole(ch: &kumite_assets::Character, foot: usize) -> Vec<Vec3> {
     let skin: Vec<Vec3> = (ch.vertices.iter()).filter(|v| v.joints.iter().zip(v.weights).any(|(&k, w)| k as usize == j && w > 0.5)).map(|v| Vec3::from(v.pos)).collect();
     let low = skin.iter().map(|p| p.y).fold(f32::MAX, f32::min) + 0.015;
     skin.into_iter().filter(|p| p.y <= low).map(|p| ibm.transform_point3(p)).collect()
-}
-
-/// A matrix's turn (its scale left out).
-fn turn_of(m: Mat4) -> Quat {
-    Quat::from_mat3(&Mat3::from_cols(m.x_axis.truncate().normalize_or_zero(), m.y_axis.truncate().normalize_or_zero(), m.z_axis.truncate().normalize_or_zero())).normalize()
 }
 
 /// Turns node `n`, what hangs from it and its twist copies by `q` about `at` (model space).
@@ -397,7 +373,7 @@ pub(crate) fn clear_skin(body: &Body, pose: &mut [Mat4], place: Mat4, surface: S
             let height = place.transform_point3(pose[foot].w_axis.truncate()).y - floor;
             let weight = ((0.55 - height) / 0.15).clamp(0., 1.);
             if weight > 0. {
-                solve_leg(ch, &body.twins, pose, [thigh, shin, foot], inv, -weight * lift, Quat::IDENTITY);
+                crate::ik::solve_leg(pose, [thigh, shin, foot], inv, -weight * lift, Quat::IDENTITY, Vec3::ZERO, |pose, n, at, q| turn_about(ch, &body.twins, pose, n, at, q));
             }
         }
     }

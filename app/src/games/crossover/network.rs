@@ -144,8 +144,10 @@ fn fingerprint(root: &Path, lineup: &Lineup, game: &Match) -> Result<u64> {
     );
     // A size mismatch also changes attack volumes, displacement and throw contacts.
     for f in &game.fighters {
-        if let Fighter::Tekken4(t) = f {
-            key.push_str(&format!("|t4-scale={}", t.crossover_scale().to_bits()));
+        match f {
+            Fighter::Tekken4(t) => key.push_str(&format!("|t4-scale={}", t.crossover_scale().to_bits())),
+            Fighter::Psx(_) => key.push_str(&format!("|psx-scale={}", kumite_game::crossover::psx::SCENE_SCALE.to_bits())),
+            _ => {}
         }
     }
     for part in lineup.packs() {

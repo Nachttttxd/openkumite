@@ -227,9 +227,9 @@ impl Runtime {
         let z = m.ram.rf32(me + 0x188);
         m.guest_position(other, x + distance * 100., z);
         let r = &mut m.ram;
-        // This proxy cannot accept a paired animation. Until the guest
-        // supplies both authored roles, keep its throw check on the miss path.
-        r.w32(other + 0x2a8, 1);
+        // Let the native command, range and facing tests resolve standing
+        // throws. The other role uses the same partner rig as a Beast Drive.
+        r.w32(other + 0x2a8, u32::from(v.health <= 0 || v.invulnerable || v.air || v.down || v.crouch));
         let hit = v.attack.as_ref().or_else(|| v.windup.as_ref().map(|w| &w.0));
         let flags = if v.down {
             0x8000

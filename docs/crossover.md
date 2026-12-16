@@ -109,8 +109,9 @@ Use `b` in `--p1` or `--p2` scripts for Beast. BR3 also accepts `b` for its `p+k
 The gauge at each player's lower corner marks the transformation threshold at halfway.
 The controllers run their own input, CPU, forms, animation and hit spheres. The match
 handles displacement, collisions, health, ring-outs and replay. Incoming strikes
-map into native hit reactions. PS1-initiated paired throws, dedicated PS1 arenas
-and the original PS1 sound banks are outside this mode.
+map into native hit reactions. Use punch and kick together (`p+k`) at close range for
+a standing throw. Dedicated PS1 arenas and the original PS1 sound banks are
+outside this mode.
 
 ## Bakuryu against Yoshimitsu
 
@@ -212,8 +213,8 @@ crossover commands.
 Each fighter reads the opponent’s last completed frame, advances its own controller and
 publishes a pose, stance, attack and body volumes. The shared match resolves walls, both
 sides of a trade, health and round results. It confirms both attacks before applying either
-reaction. DOA2 can use the striking limb to choose a hold. Tekken and DOA2 can throw a
-BR3 opponent, who follows the paired animation on their own skeleton.
+reaction. DOA2 can use the striking limb to choose a hold. For a standing throw
+in BR3, use guard and punch together (`g+p`) at close range.
 
 BR3 supplies live joint matrices, strike and hurt spheres, hit windows, damage, stun,
 cancels, guard reactions and Beast state. The crossover runs at 60 Hz. The US BR3 program
@@ -229,8 +230,9 @@ costume’s extra joints follow the arms and legs through the spin, landing and 
 If a hit ends the round, the replay waits for the landing. The first
 confirmed strike still uses the normal contact rules, so a miss cannot start the pair.
 
-Cross-fight keeps its own camera and effects. For BR3-initiated throws, the original
-cinematic effects and full voice scripting, use the main Bloody Roar 3 game.
+BR3 supplies the camera for its throws and linked Beast Drives. Cross-fight
+keeps its own effects. The original cinematic effects and full voice scripting
+remain in the main Bloody Roar 3 game.
 
 ### Checking the disc timing
 
@@ -449,8 +451,8 @@ foreign fighter stands. Crossover decisions for DOA2 rules with no counterpart:
 - A hold that catches a foreign blow, and a throw (FREE+P) that reaches the foreign fighter, play
   DOA2's paired action against the stand-in; its pose is retargeted onto the foreign fighter, the
   damage is the stand-in's.
-- The fighter stands on a flat floor at the arena's height: no DOA2 danger zones, falls or tiers;
-  the selected arena sets the boundaries for both seats. VF4's Arena (ARE) has four enabled
+- The selected arena provides the floor and boundaries for both seats.
+  DOA2 danger zones, falls and tiers are outside this mode. VF4's Arena (ARE) has four enabled
   walls 10 m tall at 5.0 m (as Aquarium's glass): no ring-outs there, in VF4 itself as here. Open
   stages such as NOH ring out either fighter. VF4 judges ring-outs in the fight only; after it, a
   foreign fighter whose root walks off the ring floor (a winner in the K.O.) falls to the floor
@@ -460,7 +462,7 @@ foreign fighter stands. Crossover decisions for DOA2 rules with no counterpart:
   K.O. runs: 0x2D51E0 ends its round, scene 2 (0x2C7A8C) takes the loser down and lets only the winner act, and her
   reaction ends in the K.O. fall. The match owns the K.O.'s length, replay and win, so DOA2's K.O. scene is held
   there. A time-up loser has no DOA2 motion and keeps standing.
-- Throw and hold cameras stay the match's; DOA2's entrance plays its own motion with a front camera
+- DOA2 directs its own throws and holds. Its entrance plays its own motion with a front camera
   that follows the way her hips turn. Her win is DOA2's own: 0x2C7648 turns her to the point her win
   pose's view faces (0x21EBE0; without its push off the walls, as the match keeps her place) and the
   camera's mode 11 (0x224F40) plays that view record's distance, height and field of view (without its
@@ -558,6 +560,12 @@ demo is not a test of complete move-list accuracy.
 
 ## Fighter size
 
+For every new fighter, costume or scale change, check the original public
+profile and the converted standing skeleton. Update the [height table and
+source links](fighter-heights.md) and run the full picker check below. Keep
+other editions and missing figures explicit. The profile helps spot unit
+and identity errors. Gameplay keeps the original rig.
+
 The adapters share metres. TTT simulation positions are divided by 1000;
 VF4 converted models, rig and motion channels already use metres. T4 needs
 an additional standing-skeleton calibration when crossing into this space.
@@ -601,19 +609,35 @@ volumes, native command timing and paired throws. The capture report records
 Tekken 4's EXTRA FIGHTERS (TTT fighters in T4's own fights) go the other way:
 the TTT fighter is drawn and hit at `kumite_game::tekken::t4::TTT_SCALE`, 1.0293, about
 its feet. That is the median, over the 14 fighters both packs have, of T4's
-head-to-ankle span over TTT's (0.984 .. 1.073 by fighter); TTT's
-models stand at their profile heights, so every TTT fighter keeps its own size
-relative to the others. The owned-pack test `ttt_scale_is_the_packs_median`
+head-to-ankle span over TTT's (0.984 .. 1.073 by fighter). The common multiplier
+preserves the relative sizes of the TTT fighters. The owned-pack test `ttt_scale_is_the_packs_median`
 checks the constant.
 
-The PlayStation Bloody Roar renderer and paired animations use the same
-BR1 conversion, 256/300, for both bone lengths and mesh offsets. The partner's
-hip stays at the original world position. BR2 uses the scene scale directly.
+The standalone PS1 Bloody Roar renderer uses 300 native units per scene unit.
+Cross-fight uses 256 native units per metre for both games. One conversion
+of 300/256 at the arena boundary preserves each fighter's proportions in
+human and Beast form. BR1 meshes already use 1/256 and the native renderer
+applies 256/300, so their net mesh scale is 1. BR2 meshes use 1/300 and their
+net scale is 300/256. Only local lengths scale. The arena origin, floor and
+the other fighter's world-space hip anchor stay fixed.
+
+This calibration comes from the converted standing skeletons. A BR2 pelvis
+at 243 or 271 native units sits at 0.949 or 1.059 m, within 2 mm of the same
+fighter in BR3. This holds for ten of the eleven shared human rigs. Stun's
+268-unit pelvis is about 13 mm lower than in BR3 and keeps that difference.
+The same conversion covers displacement, contact spheres, grab range, paired
+poses and throw cameras. Peers compare the scale before starting a match.
+Capture reports list `psx_scene_scale` for each seat.
+
+To compare the standing hip joints in all three converted packs, run
+`OPENKUMITE_ASSETS=ROOT cargo test --release -p kumite_game --lib ps1_standing_hips -- --ignored`.
+
 Tag poses identify knees and elbows by the joints carrying the feet and hands
 when a costume reverses the usual twist nodes, as on Jin's model 702.
 
 The [DOA2 manual](https://db.hfsplay.fr/files/2020/01/09/Dead_or_Alive_2_Limited_Edition_Jap_jKaVij0.pdf#page=29)
-lists Ayane at 157 cm. On the US Hardcore disc all eight costumes have a
+lists Ayane at 157 cm and [Kasumi at 158 cm](https://db.hfsplay.fr/files/2020/01/09/Dead_or_Alive_2_Limited_Edition_Jap_jKaVij0.pdf#page=19).
+On the US Hardcore disc all eight Ayane costumes have a
 1.2768 m head-joint to ankle span, shared with Kasumi. The converter copies
 the coordinates of all 23 bone offsets per skeleton from the executable
 (table at 0x52ED40). Costumes, footwear and posture change the silhouette.
@@ -623,7 +647,7 @@ Run the full picker through the live loader with all eight converted packs
 and a graphics device using the following command.
 
 ```
-OPENKUMITE_ASSETS=ROOT cargo test --release -p openkumite --lib crossover_roster_stature -- --ignored
+OPENKUMITE_ASSETS=ROOT cargo test --release -p openkumite --lib crossover_roster_stature -- --ignored --nocapture
 ```
 
 DOA2 needs no calibration. Its unit is the metre. Against the profile heights of the
@@ -633,7 +657,8 @@ DOA2 needs no calibration. Its unit is the metre. Against the profile heights of
 painted on the head) measure 0.940 to 1.065 of them, 1.007 on average: DOA2 draws its cast
 closer in height than the profiles (Bass 1.838, Kasumi 1.651), not in another unit. Kasumi's
 head joint stands 1.387 m over her soles, the crossover's T4 Jin's (TTT-calibrated, above)
-1.553 m: 1.120 against the profiles' 180 / 157.5 = 1.143. Their full meshes, Jin's hair
+1.553 m. Their ratio is 1.120. The Tag and Japanese DOA2 profiles give
+180 / 158 = 1.139. The US manual rounds Kasumi to 5′2″ (157.48 cm). Their full meshes, Jin's hair
 spikes included, are 1.816 m and 1.651 m. In the fight Jin looks taller still because
 Kasumi's DOA2 stance is deep (bent knees) and his T4 stance is upright; both are their
 games' own motions. `t4_jin_and_doa2_kasumi_stand_at_their_profile_ratio` checks these
@@ -709,28 +734,55 @@ Evolution CTRL back-facing tests read F+0x1d0 (confirmed in SLUS-20616
 supported. Mapping the Evolution field lets forward taps select the converted
 `VFX_TA_DTURN` instead of repeatedly dashing with the fighter facing away.
 
-The shared fight camera tracks the displayed pelvis, head, hands and feet of
-both players. It leaves room above a partner lifted by a DOA2 hold even when
-both roots stay on the floor. Aerial attacks and KO replays use the same
-framing. The intro, victory pose and authored action cameras retain their
-own shots.
+### Throws, cameras and foot placement
 
-Paired actions now drive the source game's camera: T4's event director,
-TTT's throw director, and VF4's pelvis tracking or authored throw curves.
+All eight games can start and receive standing throws. Once a throw connects,
+one controller advances both roles on its own clock and supplies the damage
+events. The other fighter follows the partner's motion on their own skeleton.
+The adapter matches the hip sockets and limb directions while preserving bone
+lengths. Release returns control to the other fighter's game for recovery.
+Ground throws, crouching grabs and reversal chains are outside this coverage.
+
+Between paired actions, VF4 Evolution's two-fighter camera follows separation
+and hip height with its normal tracking delay. The renderer checks the displayed
+head, pelvis, hands and feet of both fighters. It can move the camera back or
+adjust the framing to keep a lifted partner in view and the lens above the floor.
+
+The attacker's game directs the shot during a paired action. Tekken 3 and Tag
+use the Tekken throw camera, T4 uses its event director and VF4 uses pelvis
+tracking or a throw curve. DOA2 supplies the throw or hold camera including roll.
+BR1 and BR2 use the PS1 fight camera from the shared BR2 runtime. BR3 supplies
+its view and field of view during throws and linked Beast Drives.
 VF4 requires converter pack format 11 for authored cuts. Camera poses are
 saved with replay frames, and the view eases back over 12 frames after
 release along an orbit that preserves camera distance. Crossing fighters
 exchange screen sides without forcing the normal camera through a half-turn.
 Native T4 camera coordinates already include the foreign arena floor; it must
 not be added twice. TTT camera samples use a local floor and translate the
-finished shot once, so ground anchors and body samples stay consistent. Owned-pack tests cover all three source
-directors and a raised VF4 arena. The VF4 camera sampler is also compared
+finished shot once, so ground anchors and body samples stay consistent. The VF4 camera sampler is also compared
 against live PS2 eye, target, FOV and roll values from Goh's rear throw.
 
 T4 reinitializes its dormant fight-camera state on the current paired actors
 when a crossover grab links. This prevents a throw after a long walk from
 starting at the previous throw's location. A regression compares every shot
 before and after translating both fighters five metres across the arena.
+
+Foot placement uses the selected arena's ground under each ankle. The shared
+two-bone IK solver adjusts the pelvis, knee bend and foot tilt while keeping
+the animated ankle clearance. Tekken 3 and Tag retain their mesh-specific sole
+probes on terrain meshes. Raised feet fade out of the correction. Airborne and
+downed fighters and retargeted partner poses keep their authored motion.
+This pass affects rendering only. Hit detection, damage and rollback use the
+original simulation poses.
+
+With a GPU and all eight converted packs under `OPENKUMITE_ASSETS`, run the
+following checks. One fighter from each game throws and receives in each of
+the 28 game pairings. The ramp test checks ankle displacement and the match
+checksum for those eight fighters.
+
+```sh
+cargo test --release -p openkumite --lib -- all_games_throw_and_receive_in_both_seats all_guest_legs_follow_a_ramp --ignored --test-threads=1
+```
 
 After the entrances, READY advances both fighters' native preparation poses
 instead of freezing them. T4 uses the converted round-call control time

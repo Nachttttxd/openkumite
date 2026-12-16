@@ -396,6 +396,7 @@ impl Runtime {
             effect_texture,
             eye: Vec3::new(0.0, 1.5, 4.5),
             effect_frames: 0,
+            feet: Default::default(),
             grapple_camera_frames: [0; 2],
             preparation_frames: 0,
             sound_count: 0,
@@ -405,43 +406,7 @@ impl Runtime {
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
-#[test]
-#[ignore = "needs all converted packs in OPENKUMITE_ASSETS and a GPU"]
-fn crossover_roster_stature() -> Result<()> {
-    let root = PathBuf::from(std::env::var_os("OPENKUMITE_ASSETS").context("OPENKUMITE_ASSETS")?);
-    let renderer = Renderer::headless(320, 180)?;
-    let loader = Loader { root: &root, renderer: &renderer, vf_stage: None, floor: None, floor_y: 0., br3: false, cage: false, audio: false };
-    let menu = super::menu(&root);
-    assert_eq!(menu.games.len(), Title::ALL.len());
-    for game in &menu.games {
-        let dummy = if game.game == Title::Ttt { "vf4:AKI" } else { "ttt:paul" };
-        let mut partner = Some(loader.player(&Choice::parse(dummy)?, false)?.0);
-        let mut bout: Option<Match> = None;
-        for entry in &game.fighters {
-            for id in &entry.choices {
-                let (fighter, _body, _) = loader.player(&Choice::parse(id)?, false).with_context(|| id.clone())?;
-                if let Fighter::Tekken4(t) = &fighter
-                    && t.lists[0].character == 6
-                {
-                    assert!((t.crossover_scale() - 0.946059).abs() < 0.0001, "{id}");
-                }
-                let m = match &mut bout {
-                    Some(m) => {
-                        m.replace(0, fighter);
-                        m
-                    }
-                    None => bout.insert(Match::new([fighter, partner.take().context("missing opponent")?], None, false)),
-                };
-                let [hip, head, right, left, ..] = m.presentation_joints(0);
-                // A head/ankle span in a live stance can be short (Gon, deep
-                // crouches). Check the scale and skeleton, not a profile height.
-                let span = head.y - (right.y + left.y) * 0.5;
-                assert!((0.4..2.5).contains(&span) && hip.y > left.y.min(right.y) && head.y > hip.y, "{id}: {span} m");
-            }
-        }
-    }
-    Ok(())
-}
+mod stature;
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 #[test]
@@ -480,5 +445,129 @@ fn yoshimitsu_skin_follows_both_bakuryu_drives_and_replay() -> Result<()> {
     }
     assert!(drives.contains(&399) && drives.contains(&391), "observed motions {drives:?}");
     assert!(replay_frames > 0);
+    Ok(())
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[test]
+#[ignore = "needs all eight converted packs in OPENKUMITE_ASSETS and a GPU"]
+fn all_games_throw_and_receive_in_both_seats() -> Result<()> {
+    let root = PathBuf::from(std::env::var_os("OPENKUMITE_ASSETS").context("OPENKUMITE_ASSETS")?);
+    let renderer = Renderer::headless(320, 180)?;
+    let roster = [("t3:paul", 5), ("ttt:jin", 5), ("t4:hwoarang", 10), ("vf4:JDK", 3), ("doa2:kasumi", 3), ("br1:fox", 6), ("br2:yugo", 6), ("br3:jenny", 3)];
+    let mut errors = vec![];
+    for (n, &(a, pa)) in roster.iter().enumerate() {
+        for &(b, pb) in &roster[n + 1..] {
+            let loader = Loader { root: &root, renderer: &renderer, vf_stage: None, floor: None, floor_y: 0., br3: b.starts_with("br3"), cage: false, audio: false };
+            let load = |id| -> Result<_> { Ok(loader.player(&Choice::parse(id)?, false)?.0) };
+            let mut m = Match::new([load(a)?, load(b)?], None, false);
+            m.spawn = [Vec3::new(-0.39, 0., 0.), Vec3::new(0.39, 0., 0.)];
+            for attacker in 0..2 {
+                let target = 1 - attacker;
+                m.reset_round();
+                m.phase = CrossPhase::Fight;
+                m.throws = [0; 2];
+                let mut first = None;
+                let (mut frames, mut eyes, mut movement, mut turn) = (0, 0, 0f32, 0f32);
+                let mut correction = None;
+                for t in 0..440 {
+                    let mut pads = [Pad::default(); 2];
+                    if (6..9).contains(&t) {
+                        pads[attacker].buttons = [pa, pb][attacker];
+                    }
+                    m.step_pads(pads);
+                    if m.grappling() == Some(attacker) {
+                        frames += 1;
+                        let pose = m.pose_override[target].as_deref().context("missing partner skin")?;
+                        ensure!(!pose.is_empty() && pose.iter().all(|p| p.is_finite()), "{a}/{b} corrupted pose");
+                        let joints = m.presentation_joints(target);
+                        if let Some(cam) = m.action_camera {
+                            ensure!(cam.eye.is_finite() && cam.target.is_finite() && cam.eye.y > 0., "{a}/{b} camera");
+                            let (p, eye) = *first.get_or_insert((joints, cam.eye));
+                            movement = movement.max(joints[1].distance(p[1])).max(joints[2].distance(p[2]));
+                            turn = turn.max(cam.eye.distance(eye));
+                            eyes += 1;
+                        }
+                        if frames == 15 {
+                            correction = Some(m.checkpoint());
+                        }
+                        if frames == 18
+                            && let Some(s) = correction.take()
+                        {
+                            let expected = (m.action_camera, m.presentation_joints(target), m.views[target].health);
+                            m.rewind(&s);
+                            for _ in 0..3 {
+                                m.step_pads([Pad::default(); 2]);
+                            }
+                            assert_eq!((m.action_camera, m.presentation_joints(target), m.views[target].health), expected, "rollback {a}/{b}");
+                        }
+                    }
+                }
+                let ok = m.throws[attacker] == 1
+                    && m.views[target].health < 10000
+                    && frames > 15
+                    && eyes == frames
+                    && movement > 0.1
+                    && turn > 0.01
+                    && m.grappling().is_none()
+                    && m.action_camera.is_none()
+                    && m.pose_override[target].is_none();
+                if !ok {
+                    errors.push(format!(
+                        "{a}/{b} attacker {attacker} grabs {:?} health {} frames {frames} eyes {eyes} movement {movement} camera {turn} grip {:?}",
+                        m.throws,
+                        m.views[target].health,
+                        m.grappling()
+                    ));
+                }
+            }
+        }
+    }
+    ensure!(errors.is_empty(), "{}", errors.join("\n"));
+    Ok(())
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[test]
+#[ignore = "needs all eight converted packs in OPENKUMITE_ASSETS and a GPU"]
+fn all_guest_legs_follow_a_ramp_without_changing_contacts() -> Result<()> {
+    let root = PathBuf::from(std::env::var_os("OPENKUMITE_ASSETS").context("OPENKUMITE_ASSETS")?);
+    let renderer = Renderer::headless(320, 180)?;
+    let loader = Loader { root: &root, renderer: &renderer, vf_stage: None, floor: None, floor_y: 0., br3: false, cage: false, audio: false };
+    let load = |id| -> Result<_> { Ok(loader.player(&Choice::parse(id)?, false)?.0) };
+    let ramp = Arc::new(vec![Vec3::new(-4., -0.4, -4.), Vec3::new(4., 0.4, -4.), Vec3::new(0., 0., 4.)]);
+    for (a, b) in [("t3:paul", "ttt:jin"), ("t4:hwoarang", "vf4:JDK"), ("doa2:kasumi", "br3:jenny"), ("br1:fox", "br2:yugo")] {
+        let mut game = Match::new([load(a)?, load(b)?], None, false);
+        if a == "t3:paul" {
+            game.spawn = [Vec3::X * 1.26, Vec3::X * 2.74];
+            game.reset_round();
+            game.step_pads([Pad::default(); 2]);
+            ensure!(game.views[0].forward.x > 0.9 && game.views[1].forward.x < -0.9, "off-centre round start facing");
+            game.spawn = [Vec3::NEG_X * 0.8, Vec3::X * 0.8];
+            game.reset_round();
+        }
+        game.phase = CrossPhase::Fight;
+        for _ in 0..20 {
+            game.step_pads([Pad::default(); 2]);
+        }
+        let mut feet = kumite_game::crossover::FootPlacement::default();
+        let before = game.checksum(0);
+        feet.update(&game, Some(&ramp));
+        for (i, name) in [a, b].into_iter().enumerate() {
+            let old = game.presentation_joints(i);
+            let corrected = feet.joints(&game, i);
+            ensure!(corrected.iter().all(|p| p.is_finite()), "{name} invalid ramp pose");
+            let mut checked = 0;
+            for j in [2, 3] {
+                if old[j].y <= 0.25 && old[j].y <= old[2].y.min(old[3].y) + 0.025 {
+                    let delta = corrected[j] - old[j];
+                    ensure!((delta.y - 0.1 * old[j].x).abs() < 0.035, "{name} did not plant {j} {:?} -> {:?}", old[j], corrected[j]);
+                    checked += 1;
+                }
+            }
+            ensure!(checked > 0, "{name} no grounded feet at {:?}", &old[2..4]);
+        }
+        assert_eq!(game.checksum(0), before);
+    }
     Ok(())
 }

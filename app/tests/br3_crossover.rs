@@ -141,15 +141,27 @@ fn storm_rigs_follow_the_deck_and_splash_on_contact() -> Result<()> {
     for key in ["spin", "rings", "splashes"] {
         assert!(wade["doa2_stage"][key].as_u64().is_some_and(|n| n > 0), "{key}");
     }
-    let grab = capture("deck", "br3:yugo", &["--stage", "doa2:stage38", "--no-intros", "--size", "640x360", "--positions", "8.62,0,9.46,0", "--frames", "215", "--p1", "n*3,1+3*3,n*220"])?;
-    assert_eq!(grab["stage"], "DOA2 Stage 38");
-    assert_eq!(grab["throws"][0], 1);
-    assert!(grab["walls"][0].as_u64().is_some_and(|n| n > 0));
-    for i in 0..2 {
-        assert!(grab["positions"][i][1].as_f64().is_some_and(|y| (3.38..3.42).contains(&y)));
+    // With both actors facing one another at READY, the partner reaches
+    // the recessed panel first. Half a metre along the deck it is the
+    // thrower who reaches the rail. Each root has its own deck height.
+    let data = PathBuf::from(std::env::var("OPENKUMITE_ASSETS")?).join("packs/doa2/assets/stage_data");
+    let stages: Value = serde_json::from_slice(&fs::read(data.join("index.json"))?)?;
+    let ground = kumite_game::dead_or_alive::doa2::ground::Ground::new(&stages["stage38"]["ground"][0], &fs::read(data.join("s38_dat.bin"))?).expect("stage 38 floor");
+    let rig = ground.rig(0.45).expect("stage 38 walls");
+    for (positions, contact) in [("8.62,0,9.46,0", 1), ("8.62,-0.5,9.46,-0.5", 0)] {
+        let grab = capture("deck", "br3:yugo", &["--stage", "doa2:stage38", "--no-intros", "--size", "640x360", "--positions", positions, "--frames", "215", "--p1", "n*3,1+3*3,n*220"])?;
+        assert_eq!(grab["stage"], "DOA2 Stage 38");
+        assert_eq!(grab["throws"][0], 1);
+        assert!(grab["walls"][contact].as_u64().is_some_and(|n| n > 0), "{positions} walls {}", grab["walls"]);
+        for i in 0..2 {
+            let [x, y, z]: [f32; 3] = serde_json::from_value(grab["positions"][i].clone())?;
+            let [u, v] = rig.confine(x, z);
+            assert!((u - x).abs() < 0.001 && (v - z).abs() < 0.001, "P{i} outside the rig at {x},{z}");
+            assert!((y - ground.height(x, z)).abs() < 0.001, "P{i} off the deck at {x},{y},{z}");
+        }
+        assert_eq!(grab["doa2_stage"]["rings"], 0);
+        assert_eq!(grab["doa2_stage"]["splashes"], 0);
     }
-    assert_eq!(grab["doa2_stage"]["rings"], 0);
-    assert_eq!(grab["doa2_stage"]["splashes"], 0);
     Ok(())
 }
 

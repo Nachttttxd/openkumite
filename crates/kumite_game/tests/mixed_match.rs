@@ -1879,9 +1879,9 @@ fn t4_jin_and_doa2_kasumi_stand_at_their_profile_ratio() {
     let jin = measure(&t4.characters[0], "bone_003", t4.crossover_scale() / 1000.0);
     let kas = measure(&kasumi, "head", 1.0);
     eprintln!("Jin head joint {:.3} m, top {:.3} m; Kasumi head joint {:.3} m, top {:.3} m", jin.0, jin.1, kas.0, kas.1);
-    // the manuals: Jin 180 cm (TTT), Kasumi 5'2" (DOA2): 1.143; the head joints, free of hair and stance, keep it
-    // within DOA2's own spread of its models about their profiles (0.94..1.065)
-    assert!((jin.0 / kas.0 / (1.8 / 1.575) - 1.0).abs() < 0.03, "{}", jin.0 / kas.0);
+    // Tag lists Jin at 180 cm. DOA2 Hardcore shows Kasumi at 158 cm, rounded to 5'2" in the US Dreamcast
+    // manual. Compare the standing head joints with the metric profiles linked in docs/fighter-heights.md.
+    assert!((jin.0 / kas.0 / (1.80 / 1.58) - 1.0).abs() < 0.03, "{}", jin.0 / kas.0);
     assert!((1.80..1.87).contains(&jin.1) && (1.60..1.68).contains(&kas.1));
 }
 

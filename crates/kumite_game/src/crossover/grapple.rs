@@ -48,7 +48,7 @@ impl Fighter {
             Self::Tekken4(t) => t.crossover_release(v.position, v.forward, v.health, v.down),
             Self::Virtua(g) => g.fight.crossover_release(&g.setup, v.position, v.forward, v.health, v.down),
             Self::Doa(d, _) => d.release(v.position, v.forward, v.health, v.down),
-            Self::Psx(b) => b.partner(v),
+            Self::Psx(b) => b.release(v),
             Self::BloodyRoar(b) => b.release(v),
         }
     }
@@ -84,6 +84,7 @@ impl Fighter {
             Self::Tekken4(t) => Rig::character(&t.characters[role], Some(t.crossover_scale())),
             Self::Virtua(v) => Rig::vf4(&v.setup.fighters[role].joints),
             Self::Doa(_, ch) => Rig::doa2(ch),
+            Self::Psx(b) if role == 1 => Rig::psx(&b.data.fighters[1].models[0], Title::Br2),
             Self::Psx(b) => Rig::psx(b.model(), b.title),
             Self::BloodyRoar(b) if role == 1 => return b.drive_rig(),
             Self::BloodyRoar(b) => b.rig(),
@@ -95,7 +96,7 @@ impl Fighter {
             Self::Tekken4(t) => t.crossover_pose(role),
             Self::Virtua(v) => return v.setup.pose(role, &v.fight.f[role]),
             Self::Doa(d, ch) => return doa2_pose(d, role, Some(ch)),
-            Self::Psx(b) => return b.world_pose(),
+            Self::Psx(b) => return b.role_pose(role),
             Self::BloodyRoar(b) if role == 1 => return b.drive_pose(),
             Self::BloodyRoar(b) => return b.world_pose(),
         };
@@ -190,7 +191,7 @@ impl Match {
                         }
                     }
                     Fighter::BloodyRoar(b) => b.state.position += push,
-                    Fighter::Psx(_) => {}
+                    Fighter::Psx(b) => b.place.position += push,
                 }
                 self.shift(1 - attacker, push);
                 self.refresh();
@@ -217,7 +218,7 @@ impl Match {
                     }
                 }
                 Fighter::BloodyRoar(b) => b.state.position.y = height,
-                Fighter::Psx(_) => {}
+                Fighter::Psx(b) => b.place.position.y = height,
             }
             self.refresh();
         }
@@ -236,12 +237,22 @@ impl Match {
         self.state.pair.as_ref().map(|p| p.attacker)
     }
 
-    // A confirmed BR3 strike can enter a paired action several ticks later.
-    // Claim the partner before the normal separation and second contact pass.
-    pub(super) fn begin_drive(&mut self) -> bool {
-        let Some((i, b)) = self.beast().filter(|(_, b)| b.driving()) else { return false };
-        self.begin_pair(i, format!("br3_drive_{}", b.motion()), true);
-        true
+    // The Bloody Roar scripts resolve the command and start both roles
+    // in the same tick. Claim them before separation or a second contact pass.
+    pub(super) fn step_controllers(&mut self, pads: [Pad; 2]) -> bool {
+        let first = (self.state.frame & 1) as usize;
+        for i in [first, 1 - first] {
+            let fighter = &mut self.fighters[i];
+            fighter.advance(pads[i], &self.state.views[1 - i], self.state.screen_right, self.state.phase);
+            let name = match fighter {
+                Fighter::Psx(b) if b.sim.guest_holds() => b.motion(),
+                Fighter::BloodyRoar(b) if b.driving() => format!("br3_drive_{}", b.motion()),
+                _ => continue,
+            };
+            self.begin_pair(i, name, true);
+            return true;
+        }
+        false
     }
 
     pub(super) fn try_grab(&mut self) {
@@ -285,6 +296,8 @@ impl Match {
         }
     }
     fn begin_pair(&mut self, i: usize, name: String, connected: bool) {
+        self.state.pose_fade = None;
+        self.state.pose_override = [None, None];
         let rigs = self.fighters[i].rig(1).zip(self.fighters[1 - i].rig(0));
         if connected {
             self.state.throws[i] += 1;
@@ -315,7 +328,7 @@ impl Match {
                 Some(v) => v,
                 None => return,
             },
-            Fighter::Psx(_) => return,
+            Fighter::Psx(b) => b.partner_view(),
         };
         // The paired controller is the only hit pass while these roles are bound.
         for v in &mut self.state.views {
@@ -364,7 +377,11 @@ impl Match {
                 b.step(actions(pads[i]), &self.state.views[1 - i], self.state.screen_right, self.state.phase);
                 (true, !b.driving())
             }
-            Fighter::Psx(_) => return,
+            Fighter::Psx(b) => {
+                b.escape(if native { guest.buttons & 3 != 0 } else { guest.buttons & 6 == 6 });
+                b.step(pads[i], &self.state.views[1 - i], self.state.screen_right, self.state.phase);
+                (true, !b.sim.guest_holds())
+            }
         };
         if connected && !pair.connected {
             self.state.throws[pair.attacker] += 1;
@@ -384,7 +401,7 @@ impl Match {
                 Fighter::Tekken4(_) => amount * kumite_sim::t4::HEALTH / 10000,
                 Fighter::Tekken(_, g) => (i64::from(amount) * i64::from(g.fight.fighters[0].max_health) / 10000 / i64::from(kumite_sim::ONE)) as i32,
                 Fighter::BloodyRoar(_) => amount / br3::HP_SCALE,
-                Fighter::Psx(_) => 0,
+                Fighter::Psx(b) => amount * i32::from(b.sim.fighters[1].o_b0) / 10000,
             };
             self.state.hit_count[attacker] += 1;
             self.state.hits.push(Contact {
@@ -414,12 +431,12 @@ impl Match {
             });
             self.impact_sounds();
         }
-        self.grapple_pose();
         let Some(pair) = &mut self.state.pair else { return };
         pair.health = victim.health;
         let finish = (pair.connected && recovered) || (!pair.connected && pair.frames > 20);
         if finish {
             log::info!("crossover grapple recovered P{} after {} frames", attacker + 1, pair.frames);
+            self.grapple_pose();
             self.release_grapple();
         }
     }
@@ -435,11 +452,7 @@ impl Match {
                 let attacker = &self.fighters[pair.attacker];
                 let victim = 1 - pair.attacker;
                 let pose = attacker.pose(1);
-                self.state.pose_override[victim] = Some(if matches!(attacker, Fighter::BloodyRoar(_)) && matches!(self.fighters[victim], Fighter::Tekken(Title::Ttt, _)) {
-                    target.map_drive(source, &pose)
-                } else {
-                    target.map(source, &pose)
-                });
+                self.state.pose_override[victim] = Some(if matches!(attacker, Fighter::BloodyRoar(_) | Fighter::Psx(_)) { target.map_drive(source, &pose) } else { target.map_limbs(source, &pose) });
             }
         } else if let Some(mut fade) = self.state.pose_fade.take() {
             fade.frame += 1;

@@ -54,6 +54,13 @@ impl Fighter {
         g.bodies[1] = g.bodies[0].clone();
         Ok(Self::Tekken(title, Box::new(g)))
     }
+    pub(super) fn form_index(&self) -> usize {
+        match self {
+            Self::BloodyRoar(b) => usize::from(b.shown_beast()),
+            Self::Psx(b) => b.form(),
+            _ => 0,
+        }
+    }
     pub fn title(&self) -> Title {
         match self {
             Self::Tekken(id, _) => *id,
@@ -79,6 +86,11 @@ impl Fighter {
                 f.yaw = yaw;
                 f.root_yaw = yaw;
                 f.floor = spawn.y * tekken::UNITS;
+                // The round-start alias aims at the opponent before the
+                // first controller step, including at off-centre spawns.
+                f.opponent.root = other * tekken::UNITS;
+                f.opponent.position = f.opponent.root;
+                f.opponent.yaw = (-dir.x).atan2(-dir.z);
             }
             Self::Tekken4(t) => t.crossover_reset(spawn, (yaw * 65536. / std::f32::consts::TAU) as i32 as u16),
             Self::Virtua(v) => {

@@ -155,21 +155,40 @@ fn br3_joint(b: &super::br3::Bone) -> Option<Joint> {
     })
 }
 
+impl Joint {
+    fn distal(self) -> Option<Self> {
+        use Joint::*;
+        Some(match self {
+            ArmL => ElbowL,
+            ElbowL => HandL,
+            ArmR => ElbowR,
+            ElbowR => HandR,
+            ThighL => KneeL,
+            KneeL => FootL,
+            ThighR => KneeR,
+            KneeR => FootR,
+            _ => return None,
+        })
+    }
+}
+
 impl super::Match {
     /// Camera and water track the pelvis, head, feet and hands. Read the displayed
     /// skeleton so lifted partners, form changes and replay use the same pose.
     pub fn presentation_joints(&self, seat: usize) -> [Vec3; 6] {
+        self.pose_joints(seat, self.pose_override[seat].as_deref())
+    }
+    pub(super) fn pose_joints(&self, seat: usize, shown: Option<&[Mat4]>) -> [Vec3; 6] {
         use Joint::*;
         let own;
-        let pose = if let Some(paired) = &self.pose_override[seat] {
+        let pose = if let Some(paired) = shown {
             paired
         } else {
             own = self.own_world_pose(seat);
             &own
         };
-        use super::Fighter;
         let player = &self.fighters[seat];
-        let form = usize::from(matches!(player,Fighter::BloodyRoar(b) if b.shown_beast()));
+        let form = player.form_index();
         let slots = self.presentation_slots[seat][form].get_or_init(|| {
             let rig = player.rig(0);
             [Hips, Head, FootR, FootL, HandR, HandL].map(|joint| rig.as_ref().and_then(|r| r.slot(joint)))
@@ -252,10 +271,9 @@ impl Rig {
             Some(ElbowR),
             Some(HandR),
         ];
-        // BR1 imports are authored at 1/256. The regular PS1 pose converts
-        // to 1/300, and the paired pose must do so for both bone lengths
-        // and skinned vertex offsets, leaving the world-space hip anchor alone.
-        let units = if title == super::Title::Br1 { crate::bloody_roar::fight::br1::pose::MODEL_SCALE } else { 1. };
+        // Only the bind offsets and local vertices need conversion. The
+        // thrower's world-space hip anchor is already in arena metres.
+        let units = super::psx::model_scale(title);
         let bind = m
             .inverse_bind
             .iter()
@@ -294,6 +312,21 @@ impl Rig {
             torso_driver: spine,
         }
     }
+    /// Joint indices of both legs and their attached costume parts. Some
+    /// exports list separate skin roots, so include the named chain itself.
+    pub(super) fn legs(&self) -> Option<[[usize; 3]; 2]> {
+        use Joint::*;
+        Some([[self.slot(ThighL)?, self.slot(KneeL)?, self.slot(FootL)?], [self.slot(ThighR)?, self.slot(KneeR)?, self.slot(FootR)?]])
+    }
+
+    pub(super) fn descendants(&self, roots: &[usize]) -> Vec<usize> {
+        let mut follow = vec![false; self.parent.len()];
+        for &i in &self.order {
+            follow[i] = roots.contains(&i) || self.parent[i].is_some_and(|p| follow[p]);
+        }
+        (0..follow.len()).filter(|&i| follow[i]).collect()
+    }
+
     fn slot(&self, j: Joint) -> Option<usize> {
         self.slots.get_or_init(|| {
             let mut result = [None; Joint::ToeR as usize + 1];
@@ -320,7 +353,7 @@ impl Rig {
     /// BR3 pivots between the legs, while Tag's pelvis is at the waist.
     /// Keep the grip at the authored hip sockets as the partner turns over.
     pub(super) fn map_drive(&self, source: &Self, pose: &[Mat4]) -> Vec<Mat4> {
-        let mut world = self.map(source, pose);
+        let mut world = self.map_limbs(source, pose);
         if let (Some(from), Some(to)) = (source.thigh_center(pose), self.thigh_center(&world)) {
             let shift = (from - to).extend(0.);
             for joint in &mut world {
@@ -331,6 +364,14 @@ impl Rig {
     }
 
     pub fn map(&self, source: &Self, pose: &[Mat4]) -> Vec<Mat4> {
+        self.retarget(source, pose, false)
+    }
+
+    pub(super) fn map_limbs(&self, source: &Self, pose: &[Mat4]) -> Vec<Mat4> {
+        self.retarget(source, pose, true)
+    }
+
+    fn retarget(&self, source: &Self, pose: &[Mat4], limbs: bool) -> Vec<Mat4> {
         let Some(hip) = source.slot(Joint::Hips).filter(|i| *i < pose.len()) else { return Vec::new() };
         let Some(target_hip) = self.slot(Joint::Hips) else { return Vec::new() };
         let align = source.basis() * self.basis().inverse();
@@ -348,6 +389,21 @@ impl Rig {
             let joint = if self.torso_driver == Some(i) { Some(Joint::Chest) } else { self.kind[i] };
             if let Some(k) = joint.and_then(|j| source.slot(j)).filter(|k| *k < pose.len()) {
                 rot = rotation(pose[k]) * rotation(source.bind[k]).inverse() * align * rotation(self.bind[i]);
+                // Rest poses differ (arms down in BR2, extended in VF4).
+                // Keep the original twist, then swing the receiving bone
+                // towards the authored endpoint without stretching it.
+                if limbs
+                    && let Some(end) = joint.and_then(Joint::distal)
+                    && let Some(tip) = self.slot(end)
+                    && let Some(src) = source.slot(end).and_then(|n| pose.get(n))
+                {
+                    let rest = self.bind[tip].w_axis.truncate() - self.bind[i].w_axis.truncate();
+                    let directed = rot * rotation(self.bind[i]).inverse() * rest;
+                    let authored = src.w_axis.truncate() - pose[k].w_axis.truncate();
+                    if let (Some(a), Some(b)) = (directed.try_normalize(), authored.try_normalize()) {
+                        rot = Quat::from_rotation_arc(a, b) * rot;
+                    }
+                }
             }
             if i == target_hip {
                 at = anchor;
@@ -356,6 +412,35 @@ impl Rig {
         }
         // The model's inverse binds and vertices remain in their own units.
         world.into_iter().map(|m| m * Mat4::from_scale(Vec3::splat(self.units))).collect()
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[test]
+#[ignore = "uses the three converted Bloody Roar packs in OPENKUMITE_ASSETS"]
+fn ps1_standing_hips_share_the_arena_metre_with_br3() {
+    use super::Title;
+    use crate::bloody_roar::formats::{br3_model::Br3Model, gltf_model::ModelData};
+    let packs = std::path::PathBuf::from(std::env::var_os("OPENKUMITE_ASSETS").unwrap()).join("packs");
+    let hip = |file: &str, title| {
+        let model = ModelData::from_glb(&std::fs::read(packs.join(file)).unwrap()).unwrap();
+        let rig = Rig::psx(&model, title);
+        rig.bind[rig.slot(Joint::Hips).unwrap()].w_axis.y
+    };
+    for (code, raw) in [("FOX", 271.), ("GRE", 243.), ("MIT", 271.), ("URI", 271.)] {
+        let y = hip(&format!("br1/models/{code}_human.glb"), Title::Br1);
+        assert!((y - raw / 256.).abs() < 1e-5, "{code} hip {y}");
+    }
+    for code in ["ALI", "BAK", "BUS", "GAD", "JEN", "LON", "MAR", "RON", "STU", "ULI", "YUG"] {
+        let y = hip(&format!("br2/characters/{code}_1P_human.glb"), Title::Br2);
+        let file = packs.join(format!("br3/models/CHR/{code}/0000.glb"));
+        let model = Br3Model::from_glb(&std::fs::read(file).unwrap()).unwrap();
+        let skin = &model.skins[0];
+        let index = skin.joints.iter().position(|&i| model.nodes[i].name.ends_with("_slot1")).unwrap();
+        let reference = skin.inverse_bind[index].inverse().w_axis.y;
+        // Stun's PS1 pelvis is three units lower than the other large rigs.
+        let tolerance = if code == "STU" { 0.014 } else { 0.002 };
+        assert!((y - reference).abs() < tolerance, "{code} BR2 {y}, BR3 {reference}");
     }
 }
 
@@ -374,7 +459,7 @@ fn paired_ps1_rigs_keep_their_native_scale_about_the_hips() {
     let source = Rig::psx(&model, Title::Br2);
     let origin = Vec3::new(3., 5., -4.);
     let pose = [Mat4::from_rotation_translation(Quat::from_rotation_z(0.7), origin); 7];
-    for (title, scale) in [(Title::Br1, 256. / 300.), (Title::Br2, 1.)] {
+    for (title, scale) in [(Title::Br1, 1.), (Title::Br2, 300. / 256.)] {
         let mapped = Rig::psx(&model, title).map(&source, &pose);
         assert!(mapped[4].w_axis.truncate().abs_diff_eq(origin, 0.00001));
         let leg = mapped[5].w_axis.distance(mapped[6].w_axis);

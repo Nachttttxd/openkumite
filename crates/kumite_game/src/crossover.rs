@@ -17,6 +17,8 @@ use std::{path::Path, sync::Arc};
 
 pub mod br3;
 mod camera;
+mod terrain;
+pub use terrain::FootPlacement;
 pub mod psx;
 pub use camera::ActionCamera;
 mod grapple;
@@ -122,6 +124,8 @@ pub struct RoundState {
     loser_data: Option<Arc<kumite_sim::camera::CameraData>>,
     loser_camera: Option<kumite_sim::camera::EndCam>,
     pub result_camera: Option<kumite_sim::camera::View>,
+    director: Option<vf4::camera::Camera>,
+    pub fight_camera: Option<ActionCamera>,
     pub action_camera: Option<ActionCamera>,
     pub air_frames: [u64; 2],
     pub down_frames: [u64; 2],
@@ -199,6 +203,8 @@ impl Match {
                 loser_camera: None,
                 loser_data: None,
                 result_camera: None,
+                director: None,
+                fight_camera: None,
                 action_camera: None,
                 air_frames: [0; 2],
                 down_frames: [0; 2],
@@ -216,6 +222,8 @@ impl Match {
         self.state.timeout_loser_frames = 0;
         self.state.loser_camera = None;
         self.state.result_camera = None;
+        self.state.director = None;
+        self.state.fight_camera = None;
         self.state.action_camera = None;
         self.state.after_replay = None;
 
@@ -283,6 +291,7 @@ impl Match {
         }
         if self.state.phase == Phase::Ready {
             self.step_preparation();
+            self.step_fight_camera();
             return;
         }
         if self.state.phase == Phase::Over {
@@ -308,10 +317,7 @@ impl Match {
             self.step_grapple(pads);
             true
         } else {
-            for (i, f) in self.fighters.iter_mut().enumerate() {
-                f.advance(pads[i], &self.state.views[1 - i], self.state.screen_right, self.state.phase);
-            }
-            self.begin_drive()
+            self.step_controllers(pads)
         };
         // A VF4 stage may resample the poses several times while resolving
         // walls. Keep the last completed frame for the relative sweep.
@@ -326,8 +332,8 @@ impl Match {
         let axis = if axis.dot(self.state.screen_right) < 0.0 { -axis } else { axis };
         // The two roots can coincide during a linked attack. Tiny differences
         // between them are not camera directions.
-        let drive = self.beast().is_some_and(|(_, b)| b.driving());
-        if !drive {
+        let linked = self.state.pair.is_some();
+        if !linked {
             self.state.screen_right = self.state.screen_right.lerp(axis, 0.06).normalize_or(axis);
         }
         self.refresh();
@@ -404,12 +410,13 @@ impl Match {
             }
         }
         self.grapple_pose();
+        self.step_fight_camera();
         self.step_grapple_camera();
         self.record();
         // Tekken 3: 90 live KO frames, a half-speed replay, then the winner pose.
         // A knockout can land early in a Beast Drive. Finish both roles
         // before starting the replay and choosing the victory form.
-        if self.state.phase == Phase::Ko && self.state.phase_frame >= 90 && !drive {
+        if self.state.phase == Phase::Ko && self.state.phase_frame >= 90 && !linked {
             if self.state.clock == 0 || self.state.replay.len() < 2 {
                 self.begin_result();
             } else {

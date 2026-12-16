@@ -104,7 +104,7 @@ impl Arena {
 
     // Run on simulation ticks even if no frame is captured. The DOA2 task
     // has its own RNG and cannot change the crossover's CPU decisions.
-    pub(super) fn step(&mut self, game: &Match) {
+    pub(super) fn step(&mut self, game: &Match, feet: &kumite_game::crossover::FootPlacement) {
         use super::CrossPhase;
         if game.phase == CrossPhase::Over {
             return;
@@ -143,7 +143,7 @@ impl Arena {
             let cut = cut || side.b53 == 0 || f.e4e1 != f.x081d;
             side.b53 = u8::from(visible);
             if visible {
-                for (slot, joint) in [2, 1, 3, 9, 5, 11].into_iter().zip(game.presentation_joints(p)) {
+                for (slot, joint) in [2, 1, 3, 9, 5, 11].into_iter().zip(feet.joints(game, p)) {
                     let current = joint.extend(1.).to_array();
                     let sample = &mut side.sk.joints_was[slot];
                     *sample = [current, if cut { current } else { sample[0] }];

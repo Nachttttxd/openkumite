@@ -19,7 +19,7 @@ pub type M = [[i32; 3]; 3];
 
 pub const IDENTITY: M = [[0x1000, 0, 0], [0, 0x1000, 0], [0, 0, 0x1000]];
 
-/// BR1 stores 256 game units per model unit. The shared PS1 scene uses 300 units per metre.
+/// BR1 stores 256 game units per model unit. The standalone PS1 renderer uses 300 per scene unit.
 pub const MODEL_SCALE: f32 = 256.0 / 300.0;
 
 /// A node's world (4.12 matrix, game units) → glTF space of the renderer, the model in 1/256 units.

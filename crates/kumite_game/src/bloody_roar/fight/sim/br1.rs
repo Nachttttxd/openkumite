@@ -264,7 +264,7 @@ impl Match {
     /// finds the other unthrowable), each fighter's decision and script, the moves, the skeletons, the effect
     /// commands, the hits across the engines (`hits_mixed`), the main game's push-apart with both fighters' spheres,
     /// each fighter's walls, the stage, the angles.
-    pub(super) fn br1_mixed_steps(&mut self, data: &Loaded, freeze: bool, guest: bool) {
+    pub(super) fn br1_mixed_steps(&mut self, data: &Loaded, freeze: bool, guest: bool, throws: bool) {
         let rings = self.br1_rings(data);
         let k = if self.is_br1(0) { 0 } else { 1 };
         let Some(res) = data.br1_res(k) else { return };
@@ -305,7 +305,7 @@ impl Match {
                 self.cross_start_br2(data, k);
             }
         }
-        if !guest && self.br1.as_ref().is_some_and(|b| b.throw.is_none()) {
+        if throws && self.br1.as_ref().is_some_and(|b| b.throw.is_none()) {
             let b = self.br1.as_deref_mut().expect("the imported side");
             // what the main game's resolution wrote on the face (its whiff's flip)
             bridge::absorb(&mut b.fs[k], &self.fighters[k]);

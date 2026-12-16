@@ -1,6 +1,47 @@
 //! Fit the shared Cross-fight camera to the displayed poses, including KO replays.
 use super::{Camera, Vec3};
 
+/// Fit the displayed bodies to the four sides of the shot, preserving
+/// the original lens, angle and roll when possible. The roots can be
+/// far outside the frame in a throw. Solve for the smallest pullback
+/// that admits a horizontal and vertical translation in the view plane.
+pub(super) fn frame_action(cam: &mut Camera, aspect: f32, bodies: [[Vec3; 6]; 2], floor: f32) {
+    let view = cam.view();
+    let tan = (cam.fov_y * 0.5).tan();
+    let side = 0.94 * aspect;
+    let (up, down) = (0.60, 0.87);
+    let (mut left, mut right, mut top, mut bottom) = (f32::NEG_INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY);
+    for p in bodies.into_iter().flatten() {
+        let v = view.transform_point3(p);
+        left = left.max(-v.x + 0.12 + side * tan * v.z);
+        right = right.max(v.x + 0.12 + side * tan * v.z);
+        top = top.max(v.y + 0.15 + up * tan * v.z);
+        bottom = bottom.max(-v.y + 0.11 + down * tan * v.z);
+    }
+    let extra = ((left + right) / (2. * side)).max((top + bottom) / (up + down)).max(0.);
+    let x = (right - side * extra).max(0.) - (left - side * extra).max(0.);
+    let y = (top - up * extra).max(0.) - (bottom - down * extra).max(0.);
+    let offset = view.row(0).truncate() * x + view.row(1).truncate() * y + view.row(2).truncate() * (extra / tan);
+    cam.eye += offset;
+    cam.target += offset;
+    // A low-angle shot may now be under a raised platform. Keep the
+    // pivot at the actors' depth, then recheck the lens after lifting.
+    if cam.eye.y < floor + 0.35 {
+        let focus = bodies[0][0].midpoint(bodies[1][0]);
+        let axis = -view.row(2).truncate();
+        cam.target = cam.eye + axis * (focus - cam.eye).dot(axis).max(1.);
+        cam.eye.y = floor + 0.35;
+        let view = cam.view();
+        let mut half = tan;
+        for p in bodies.into_iter().flatten() {
+            let v = view.transform_point3(p);
+            let limit = ((v.x.abs() + 0.12) / side).max((v.y + 0.15) / up).max((-v.y + 0.11) / down);
+            half = half.max(limit / (-v.z).max(0.1));
+        }
+        cam.fov_y = 2. * half.atan();
+    }
+}
+
 /// A spinning attacker can circle a stationary root. Fit the entire path
 /// of the hips plus room for the limbs so each turn keeps a steady zoom.
 /// Pull back along the view axis without changing the camera pitch.
@@ -73,6 +114,21 @@ fn fit_vertical(cam: &mut Camera, points: impl Iterator<Item = Vec3>, upper: f32
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn low_angle_throw_cannot_dolly_below_a_raised_stage() {
+        for aspect in [4. / 3., 16. / 9.] {
+            let floor = 1.07;
+            let mut cam = Camera::new(Vec3::new(0., floor + 0.2, 2.), Vec3::new(0., floor + 1.13, 0.), 0.6);
+            let feet = Vec3::Y * floor;
+            let high = feet + Vec3::Y * 3.3;
+            frame_action(&mut cam, aspect, [[feet; 6], [high; 6]], floor);
+            assert!(cam.eye.y >= floor + 0.2);
+            let vp = cam.projection(aspect) * cam.view();
+            assert!(vp.project_point3(high).y < 0.60);
+            assert!(vp.project_point3(feet).y > -0.88);
+        }
+    }
 
     #[test]
     fn fast_orbit_fits_both_edges_without_zooming_on_each_turn() {
