@@ -2920,6 +2920,7 @@ dependencies = [
  "postcard",
  "serde",
  "serde_json",
+ "web-time",
 ]
 
 [[package]]
@@ -2968,6 +2969,7 @@ dependencies = [
  "image",
  "kumite_assets",
  "log",
+ "naga",
  "png",
  "pollster",
  "serde_json",

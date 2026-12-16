@@ -580,7 +580,7 @@ impl Bout {
         let mut models: Vec<&(bool, SkinnedModel, Vec<u32>)> = self.bodies.iter().enumerate().filter(|(p, _)| on(p)).flat_map(|(_, b)| b).collect();
         models.sort_by_key(|m| m.0);
         let models: Vec<&SkinnedModel> = models.into_iter().map(|m| &m.1).collect();
-        r.render_with(&camera, &[], &statics, &models, None, &[], overlay)?;
+        r.render_simple(&camera, &[], &statics, &models, None, &[], overlay)?;
         Ok(())
     }
 
@@ -956,7 +956,7 @@ mod window {
                             data = crate::gamedata::web::open_asked();
                         }
                     });
-                    let done = r.render_with(&Camera::new(Vec3::ZERO, Vec3::Z, 1.0), &[], &[], &[], None, &[], Some(&mut frame)).map(|_| ());
+                    let done = r.render_simple(&Camera::new(Vec3::ZERO, Vec3::Z, 1.0), &[], &[], &[], None, &[], Some(&mut frame)).map(|_| ());
                     drop(frame);
                     self.game_data |= data;
                     done

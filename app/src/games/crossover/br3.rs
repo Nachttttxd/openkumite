@@ -213,6 +213,11 @@ impl Body {
 
     pub fn draw(&self, r: &Renderer, f: &Fighter, paired: Option<&[Mat4]>) -> Vec<&SkinnedModel> {
         let bones = f.skin(paired);
-        self.forms[usize::from(f.shown_beast())].iter().inspect(|m| r.update_bones(m, &bones)).collect()
+        self.forms[usize::from(f.shown_beast())]
+            .iter()
+            .inspect(|m| {
+                r.update_bones(m, &bones);
+            })
+            .collect()
     }
 }

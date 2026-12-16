@@ -48,3 +48,23 @@ perf/round1-3 and main untouched. No Android build dispatched.
 - Upstream restructure means perf hooks may have no direct home; each both-changed file needs manual review.
 - Local ledger144-164 work is not in perf/round1-3; port from snapshot after ledger143 base merge, separately.
 - Adreno glitch (#418) unresolved; storage/static/full-upload candidates failed. Do not port ledger164 storage bones as a fix.
+
+## Merge done 2026-12-16 (user approved local processing)
+- perf/round1-3 (ledger143) merged into upstream main 25a50fd on this branch.
+  Priority per user: force-close first, character glitch set aside.
+- Particle: vs_particle/vs_particle_slim slimmer than upstream PR #619 —
+  clip/uv/color/world/normal/env only, no env_uv()/fog_of()/cut_near().
+- Downloads diagnostic logging (filelog + LOG menu) and android.yml
+  (workflow_dispatch, signing secrets, cert pin) restored.
+- Bone split 81+80 and dpdx/dpdy floor-shadow removal kept (already in
+  ledger141/142); no new glitch work. Ledger144-164 local snapshot NOT
+  ported yet (batch_trim/texture_mips/loose cull/OKM1/sentinel deferred).
+- pose_cache module present but wiring into tekken shown_pose deferred.
+- Gate: cargo check workspace all-targets OK; clippy -D warnings OK
+  (after clippy --fix collapsible_if); kumite_render lib tests 277 pass
+  (shader parse/validate fixed: ttt_light_nw normal, alpha_test threshold).
+  Full workspace tests not run to completion locally (compile time);
+  wasm check result recorded in the merge report.
+- Next: user-approved Android build from this branch, Adreno cold launch
+  (logo -> menu?) + Downloads log if it force-closes. That isolates
+  whether slim particle fixes upstream-base startup.

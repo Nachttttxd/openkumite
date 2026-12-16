@@ -19,7 +19,7 @@ fn fence_alpha_blends_after_fighters_and_respects_depth() {
         // affect the centre pixel. The original attenuation is (1, 0, 0.1).
         let verts = corners.map(|[x, y]| StaticVertex { pos: [x, y, -depth], uv: [0.0; 2], color: [1.0; 4], cell: [0.0; 4], normal: [0.0, 0.0, 0.0, if fade { 48.0 } else { 16.0 }] });
         let fence = r.static_mesh(&verts, &indices, r.texture(1, 1, &[255; 4])).blended(if fade { 14 } else { 0 });
-        r.render_with(&cam, &[], &[&fence], &[&fighter], None, &[], None).unwrap();
+        r.render_simple(&cam, &[], &[&fence], &[&fighter], None, &[], None).unwrap();
         let img = r.capture().unwrap();
         let green = i32::from(img.rgba[(32 * 64 + 32) * 4 + 1]);
         assert!((green - expected_green).abs() <= 2, "depth {depth}, fade {fade}: green {green}, expected {expected_green}");

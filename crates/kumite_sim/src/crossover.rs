@@ -249,7 +249,7 @@ impl Fight {
             return None;
         }
         let mut segments = f.attack_segments(&self.data);
-        segments.extend(f.pair_segments(&self.data, &body.bones));
+        f.pair_segments_into(&self.data, &body.bones, &mut segments);
         (!segments.is_empty()).then(|| Grab { name: m.anim.clone(), volumes: segments.into_iter().map(|(from, to)| Sweep { from: from / 1000.0, to: to / 1000.0, radius: 0.0 }).collect() })
     }
 
@@ -360,7 +360,7 @@ impl Fight {
         let f = &self.fighters[side];
         let m = f.current_move(gd).clone();
         let mut segments = f.attack_segments(gd);
-        segments.extend(f.pair_segments(gd, &body.bones));
+        f.pair_segments_into(gd, &body.bones, &mut segments);
         let p = f.posture(gd);
         let crouched = usize::from(f.opponent.posture & posture::CROUCHING != 0);
         let reaction = |slot| gd.reactions.entries.get(m.reaction.index).and_then(|e| e.victims.get(slot)).and_then(|a| f.resolve(*a)).and_then(|c| f.moves(gd, c.bank).moves.get(c.index));

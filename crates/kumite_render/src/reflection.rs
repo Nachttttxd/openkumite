@@ -12,7 +12,7 @@ pub(super) struct Target {
 }
 
 impl Renderer {
-    pub(super) fn reflect(&mut self, cam: &Camera, globals: &Globals, statics: &[&StaticMesh], models: &[&SkinnedModel]) {
+    pub(super) fn reflect(&mut self, cam: &Camera, globals: &Globals, statics: MeshList<StaticMesh>, models: &[&SkinnedModel]) {
         let floor = cam.reflection.filter(|f| f.is_finite());
         let old = self.reflection.take();
         self.reflection = floor.and_then(|y| self.capture_planar(cam, globals, statics, models, Capture { plane: Vec4::new(0.0, 1.0, 0.0, -y), mirror: true, limit: 1024.0 }, old));
@@ -39,7 +39,7 @@ impl Renderer {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn capture_planar(&self, cam: &Camera, globals: &Globals, statics: &[&StaticMesh], models: &[&SkinnedModel], capture: Capture, mut saved: Option<Target>) -> Option<Target> {
+    fn capture_planar(&self, cam: &Camera, globals: &Globals, statics: MeshList<StaticMesh>, models: &[&SkinnedModel], capture: Capture, mut saved: Option<Target>) -> Option<Target> {
         let scale = (capture.limit / self.config.width.max(self.config.height) as f32).min(1.0);
         let width = (self.config.width as f32 * scale).round().max(1.0) as u32;
         let height = (self.config.height as f32 * scale).round().max(1.0) as u32;

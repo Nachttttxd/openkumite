@@ -736,7 +736,7 @@ impl Runtime {
             let scene = scene.as_ref().context("crossover stage missing")?;
             (scene.sky.iter().collect::<Vec<_>>(), scene.statics.iter().collect::<Vec<_>>())
         };
-        r.render_with(&cam, &sky, &statics, &models, Some(&particles), &[], Some(&mut ui))?;
+        r.render_simple(&cam, &sky, &statics, &models, Some(&particles), &[], Some(&mut ui))?;
         Ok(())
     }
 

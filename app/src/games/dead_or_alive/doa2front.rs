@@ -865,7 +865,7 @@ pub fn shot(root: &Path, args: &[String], out: &Path) -> Result<()> {
     let mut models: Vec<&(bool, SkinnedModel, Vec<u32>)> = bodies.iter().flatten().collect();
     models.sort_by_key(|m| m.0);
     let models: Vec<&SkinnedModel> = models.into_iter().map(|m| &m.1).collect();
-    r.render_with(&cam, &[], &statics, &models, None, &[], None)?;
+    r.render_simple(&cam, &[], &statics, &models, None, &[], None)?;
     crate::write_png(out, &r.capture()?)
 }
 

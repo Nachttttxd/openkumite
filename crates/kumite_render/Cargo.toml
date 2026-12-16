@@ -21,6 +21,7 @@ pollster.workspace = true
 [dev-dependencies]
 png.workspace = true
 serde_json.workspace = true
+naga.workspace = true
 
 [lints]
 workspace = true

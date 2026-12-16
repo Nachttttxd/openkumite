@@ -32,7 +32,7 @@ fn vf4_fighters_receive_all_three_infinite_lights() {
         pulse: None,
         more: Some([(Vec3::new(0.0, 0.3, 0.0), Vec3::Z), (Vec3::new(0.0, 0.0, 0.4), Vec3::Z)]),
     });
-    r.render_with(&camera, &[], &[], &[&fighter], None, &[], None).unwrap();
+    r.render_simple(&camera, &[], &[], &[&fighter], None, &[], None).unwrap();
     let image = r.capture().unwrap();
     let pixel = &image.rgba[(32 * 64 + 32) * 4..][..3];
     for (&actual, expected) in pixel.iter().zip([51, 77, 102]) {
@@ -62,7 +62,7 @@ fn vf4_hemisphere_mapping_follows_skinned_normals() {
         let fighter = r.skinned(&vertices, &[0, 1, 2, 0, 2, 3], 6, [6, 6], tex);
         let transform = Mat4::from_translation(Vec3::new(0.0, 0.0, -2.0)) * Mat4::from_rotation_y(if turn { std::f32::consts::PI } else { 0.0 }) * Mat4::from_scale(Vec3::splat(2.0));
         r.update_bones(&fighter, &[transform]);
-        r.render_with(&camera, &[], &[], &[&fighter], None, &[], None).unwrap();
+        r.render_simple(&camera, &[], &[], &[&fighter], None, &[], None).unwrap();
         let image = r.capture().unwrap();
         let pixel = &image.rgba[(32 * 64 + 32) * 4..][..3];
         for (&actual, expected) in pixel.iter().zip(expected) {
@@ -99,7 +99,7 @@ fn vf4_dynamic_lights_are_per_model_and_can_be_cleared() {
         if clear {
             r.set_model_light(&models[0], None);
         }
-        r.render_with(&camera, &[], &[], &[&models[0], &models[1]], None, &[], None).unwrap();
+        r.render_simple(&camera, &[], &[], &[&models[0], &models[1]], None, &[], None).unwrap();
         let image = r.capture().unwrap();
         for (x, expected) in [(15, if clear { [64, 64, 64] } else { [255, 0, 0] }), (49, [0, 0, 255])] {
             let pixel = &image.rgba[(32 * 64 + x) * 4..][..3];
@@ -139,14 +139,14 @@ fn vf4_search_light_moves_its_fighters_shadow() {
     };
     for sign in [-1.0, 1.0] {
         r.set_model_shadow(&model, Some(Vec3::new(sign, 1.0, 0.0)));
-        r.render_with(&cam, &[], &[&floor], &[&model], None, &[], None).unwrap();
+        r.render_simple(&cam, &[], &[&floor], &[&model], None, &[], None).unwrap();
         let image = r.capture().unwrap();
         let shaded = image.rgba[pixel(-sign)];
         let lit = image.rgba[pixel(sign)];
         assert!(i32::from(lit) - i32::from(shaded) > 30, "source {sign}: lit {lit}, shadow {shaded}");
     }
     r.set_model_shadow(&model, None);
-    r.render_with(&cam, &[], &[&floor], &[&model], None, &[], None).unwrap();
+    r.render_simple(&cam, &[], &[&floor], &[&model], None, &[], None).unwrap();
     let image = r.capture().unwrap();
     assert!(image.rgba[pixel(-1.0)].abs_diff(image.rgba[pixel(1.0)]) <= 1);
 }
@@ -174,7 +174,7 @@ fn planar_reflection_is_masked_and_follows_pose() {
     let mut counts = Vec::new();
     for x in [-0.7, 0.7] {
         r.update_bones(&actor, &[Mat4::from_translation(Vec3::X * x)]);
-        r.render_with(&cam, &[], &[&mask], &[&actor], None, &[], None).unwrap();
+        r.render_simple(&cam, &[], &[&mask], &[&actor], None, &[], None).unwrap();
         let capture = r.capture().unwrap();
         let reds = capture.rgba.as_chunks::<4>().0.iter().enumerate().filter(|(i, c)| i / 128 > 72 && c[0] > 180 && c[1] < 40 && c[2] < 40).count();
         counts.push(reds);
@@ -195,10 +195,10 @@ fn vertical_mirror_clips_the_far_side_and_tracks_objects() {
     // Behind the eye: visible only in the mirror. Behind the mirror: clipped.
     let near = r.static_mesh(&quad(4.0, [1.0, 0.0, 0.0, 1.0]), &[0, 1, 2, 0, 2, 3], r.texture(1, 1, &[255; 4]));
     let far = r.static_mesh(&quad(-2.0, [0.0, 0.0, 1.0, 1.0]), &[0, 1, 2, 0, 2, 3], r.texture(1, 1, &[255; 4]));
-    r.render_with(&cam, &[], &[&far, &near, &mirror], &[], None, &[], None).unwrap();
+    r.render_simple(&cam, &[], &[&far, &near, &mirror], &[], None, &[], None).unwrap();
     let image = r.capture().unwrap();
     assert_eq!(&image.rgba[(64 * 128 + 64) * 4..][..3], &[255, 0, 0]);
-    r.render_with(&cam, &[], &[&far, &mirror], &[], None, &[], None).unwrap();
+    r.render_simple(&cam, &[], &[&far, &mirror], &[], None, &[], None).unwrap();
     let image = r.capture().unwrap();
     assert_eq!(&image.rgba[(64 * 128 + 64) * 4..][..3], &[0, 0, 255]);
 }
@@ -225,7 +225,7 @@ fn water_refraction_moves_submerged_detail_but_keeps_foreground_depth() {
     let mut pictures = Vec::new();
     for n in [Vec3::Y, Vec3::new(0.6, 1.0, 0.0).normalize()] {
         let water = r.static_mesh(&quad(0.0, n, [1.0; 4]), &[0, 1, 2, 0, 2, 3], r.texture(1, 1, &[255; 4])).blended(17);
-        r.render_with(&cam, &[], &[&floor, &water], &[], None, &[], None).unwrap();
+        r.render_simple(&cam, &[], &[&floor, &water], &[], None, &[], None).unwrap();
         pictures.push(r.capture().unwrap().rgba);
     }
     let changes = pictures[0].as_chunks::<4>().0.iter().zip(pictures[1].as_chunks::<4>().0).filter(|(a, b)| a[0].abs_diff(b[0]) > 32).count();
@@ -233,7 +233,7 @@ fn water_refraction_moves_submerged_detail_but_keeps_foreground_depth() {
     let foreground = [[-0.3, 0.4], [0.3, 0.4], [0.3, 1.2], [-0.3, 1.2]].map(|[x, y]| StaticVertex { pos: [x, y, 0.0], uv: [0.0; 2], color: [0.0, 1.0, 0.0, 1.0], cell: [0.0; 4], normal: [0.0; 4] });
     let foreground = r.static_mesh(&foreground, &[0, 1, 2, 0, 2, 3], r.texture(1, 1, &[255; 4]));
     let water = r.static_mesh(&quad(0.0, Vec3::Y, [1.0; 4]), &[0, 1, 2, 0, 2, 3], r.texture(1, 1, &[255; 4])).blended(17);
-    r.render_with(&cam, &[], &[&floor, &water, &foreground], &[], None, &[], None).unwrap();
+    r.render_simple(&cam, &[], &[&floor, &water, &foreground], &[], None, &[], None).unwrap();
     let image = r.capture().unwrap();
     assert!(image.rgba.as_chunks::<4>().0.iter().filter(|c| c[1] > 200 && c[0] < 10 && c[2] < 10).count() > 50);
 }
@@ -249,7 +249,7 @@ fn authored_texture_axes_repeat_and_clamp_independently() {
         let vertices = [[-1.0, -1.0], [1.0, -1.0], [1.0, 1.0], [-1.0, 1.0]].map(|[x, y]| StaticVertex { pos: [x, y, -2.0], uv: [1.25, 1.25], color: [1.0; 4], cell: [0.0; 4], normal: [0.0; 4] });
         let tex = r.texture_addressed(2, 2, &[255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255], repeat);
         let mesh = r.static_mesh(&vertices, &[0, 1, 2, 0, 2, 3], tex);
-        r.render_with(&cam, &[], &[&mesh], &[], None, &[], None).unwrap();
+        r.render_simple(&cam, &[], &[&mesh], &[], None, &[], None).unwrap();
         let image = r.capture().unwrap();
         assert_eq!(&image.rgba[(16 * 32 + 16) * 4..][..3], &expected, "wrap {repeat:?}");
     }
@@ -278,7 +278,7 @@ fn two_material_cloth_draws_only_the_facing_side() {
         r.update_bones(&back, &[pose]);
         for reverse in [false, true] {
             let models = if reverse { [&back, &front] } else { [&front, &back] };
-            r.render_with(&camera, &[], &[], &models, None, &[], None).unwrap();
+            r.render_simple(&camera, &[], &[], &models, None, &[], None).unwrap();
             let image = r.capture().unwrap();
             let pixel = &image.rgba[(32 * 64 + 32) * 4..][..3];
             for (&value, want) in pixel.iter().zip(expected) {

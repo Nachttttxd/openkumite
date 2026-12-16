@@ -1140,7 +1140,7 @@ impl Scene {
                 overlay(ctx);
             })
         });
-        r.render_with(&self.camera, &[], &stage, &models, None, &[], frame.as_mut().map(|f| f as &mut dyn kumite_render::Overlay))?;
+        r.render_simple(&self.camera, &[], &stage, &models, None, &[], frame.as_mut().map(|f| f as &mut dyn kumite_render::Overlay))?;
         Ok(())
     }
 }
@@ -1285,14 +1285,14 @@ pub fn shot(root: &Path, args: &[String], out: &Path) -> Result<()> {
         }
         let mut egui = crate::debug::EguiLayer::new(r.device(), r.overlay_format(), None);
         let mut frame = egui.run(None, [size.0, size.1], |ctx| menu.draw(ctx));
-        r.render_with(&Camera::new(Vec3::ZERO, Vec3::Z, 1.0), &[], &[], &[], None, &[], Some(&mut frame))?;
+        r.render_simple(&Camera::new(Vec3::ZERO, Vec3::Z, 1.0), &[], &[], &[], None, &[], Some(&mut frame))?;
         return crate::write_png(out, &r.capture()?);
     }
     if args.iter().any(|a| a == "--title") {
         let mut egui = crate::debug::EguiLayer::new(r.device(), r.overlay_format(), None);
         let mut pic = None;
         let mut frame = egui.run(None, [size.0, size.1], |ctx| draw_title(ctx, &mut pic, root));
-        r.render_with(&Camera::new(Vec3::ZERO, Vec3::Z, 1.0), &[], &[], &[], None, &[], Some(&mut frame))?;
+        r.render_simple(&Camera::new(Vec3::ZERO, Vec3::Z, 1.0), &[], &[], &[], None, &[], Some(&mut frame))?;
         return crate::write_png(out, &r.capture()?);
     }
     let mut scene = Scene::load(&r, root, args)?;
@@ -2361,7 +2361,7 @@ mod window {
                             p.rect_filled(screen, 0.0, egui::Color32::from_rgb(10, 14, 24));
                             p.text(screen.center(), egui::Align2::CENTER_CENTER, "Loading fight…", egui::FontId::proportional(screen.height() * 0.04), egui::Color32::WHITE);
                         });
-                        if let Err(e) = r.render_with(&Camera::new(Vec3::ZERO, Vec3::Z, 1.0), &[], &[], &[], None, &[], Some(&mut frame)) {
+                        if let Err(e) = r.render_simple(&Camera::new(Vec3::ZERO, Vec3::Z, 1.0), &[], &[], &[], None, &[], Some(&mut frame)) {
                             log::error!("{e:#}");
                         }
                     }
@@ -2390,7 +2390,7 @@ mod window {
                                 self.game_data |= crate::datascreen::game_data_button(ctx);
                             }
                         });
-                        if let Err(e) = r.render_with(&Camera::new(Vec3::ZERO, Vec3::Z, 1.0), &[], &[], &[], None, &[], Some(&mut frame)) {
+                        if let Err(e) = r.render_simple(&Camera::new(Vec3::ZERO, Vec3::Z, 1.0), &[], &[], &[], None, &[], Some(&mut frame)) {
                             log::error!("{e:#}");
                         }
                     }
@@ -2440,7 +2440,7 @@ mod window {
                                 self.game_data |= crate::datascreen::game_data_button(ctx);
                             }
                         });
-                        if let Err(e) = r.render_with(&Camera::new(Vec3::ZERO, Vec3::Z, 1.0), &[], &[], &[], None, &[], Some(&mut frame)) {
+                        if let Err(e) = r.render_simple(&Camera::new(Vec3::ZERO, Vec3::Z, 1.0), &[], &[], &[], None, &[], Some(&mut frame)) {
                             log::error!("{e:#}");
                         }
                     }

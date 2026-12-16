@@ -33,7 +33,7 @@ pub mod vfx;
 pub mod weather;
 
 use kumite_sim::camera::{CameraData, EndCam, FightCamera, Sample, Shot, Subject, View};
-use kumite_sim::{Animations, BodyVolumes, Fight, GameData, Sphere, Turns};
+use kumite_sim::{Animations, BodyVolumes, Fight, Sphere, Turns};
 use std::collections::VecDeque;
 
 /// Converted glTF space is metres; the simulation works in game units (≈ mm).
@@ -1028,18 +1028,32 @@ pub struct BallSetup {
 
 impl Game {
     pub fn load(assets: &Assets, models: [usize; 2]) -> Result<Self> {
+        Self::load_with(assets, models, [None, None])
+    }
+
+    /// Load a fight reusing fighters parsed on a worker (perf round 24):
+    /// a `Some(actor)` entry is used as-is, `None` loads synchronously.
+    pub fn load_with(assets: &Assets, models: [usize; 2], preloaded: [Option<Actor>; 2]) -> Result<Self> {
         let gd = assets.root.join("gamedata");
         let rules: serde_json::Value = kumite_sim::data::load(&gd.join("rules.json"))?;
         let index: MovesetIndex = kumite_sim::data::load(&gd.join("movesets/index.json"))?;
-        let data = Arc::new(GameData::load(&gd)?);
+        let data = crate::cached_game_data(&gd)?;
         let mut movesets = Vec::new();
         let mut bodies = Vec::new();
-        for record in models {
-            let (body, moveset) = load_body(assets, record, &rules, &index, data.common.moves.len())?;
-            movesets.push(moveset);
-            bodies.push(body);
+        for (record, pre) in models.into_iter().zip(preloaded) {
+            match pre {
+                Some(actor) => {
+                    movesets.push(actor.moveset);
+                    bodies.push(actor.body);
+                }
+                None => {
+                    let (body, moveset) = load_body(assets, record, &rules, &index, data.common.moves.len())?;
+                    movesets.push(moveset);
+                    bodies.push(Arc::new(body));
+                }
+            }
         }
-        let [b0, b1]: [Body; 2] = bodies.try_into().map_err(|_| anyhow::anyhow!("two fighters"))?;
+        let [b0, b1]: [Arc<Body>; 2] = bodies.try_into().map_err(|_| anyhow::anyhow!("two fighters"))?;
         let camera = gd.join("camera.json");
         let camera_data = Arc::new(if kumite_fs::exists(&camera) { CameraData::load(&camera)? } else { CameraData::provisional()? });
         let roster: serde_json::Value = kumite_sim::data::load(&gd.join("roster.json")).unwrap_or_default();
@@ -1049,7 +1063,7 @@ impl Game {
         let rounds = if kumite_fs::exists(&rounds) { Some(bout::RoundRules::load(&rounds)?) } else { None };
         let mut game = Self {
             fight: Fight::new(data.clone(), movesets[0].clone(), movesets[1].clone()),
-            bodies: [Arc::new(b0), Arc::new(b1)],
+            bodies: [b0, b1],
             camera: FightCamera::new(camera_data, false, 0, true),
             camera_mode: CameraMode::Fight,
             t4_rise: 0,

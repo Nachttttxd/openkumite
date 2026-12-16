@@ -135,6 +135,11 @@ impl Body {
                 *bone = Mat4::ZERO;
             }
         }
-        self.forms[form].iter().inspect(|m| r.update_bones(m, &bones)).collect()
+        self.forms[form]
+            .iter()
+            .inspect(|m| {
+                r.update_bones(m, &bones);
+            })
+            .collect()
     }
 }

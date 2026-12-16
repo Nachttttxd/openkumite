@@ -1588,7 +1588,7 @@ mod presentation_tests {
             textures.extend([white, additive]);
         });
         let camera = kumite_render::Camera::new(glam::Vec3::ZERO, glam::Vec3::Z, 1.0);
-        renderer.render_with(&camera, &[], &[], &[], None, &[], Some(&mut frame))?;
+        renderer.render_simple(&camera, &[], &[], &[], None, &[], Some(&mut frame))?;
         let image = renderer.capture()?;
         let evidence = Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/vf4-run/blend-regression.png");
         std::fs::create_dir_all(evidence.parent().unwrap())?;
@@ -1605,7 +1605,7 @@ mod presentation_tests {
                 ctx.layer_painter(egui::LayerId::background()).rect_filled(ctx.content_rect(), 0.0, Color32::from_gray(128));
                 front.main_rings(ctx);
             });
-            renderer.render_with(&camera, &[], &[], &[], None, &[], Some(&mut frame))?;
+            renderer.render_simple(&camera, &[], &[], &[], None, &[], Some(&mut frame))?;
             let rings = renderer.capture()?;
             crate::write_png(&evidence.with_file_name("menu-rings-regression.png"), &rings)?;
             assert!(rings.rgba.as_chunks::<4>().0.iter().all(|p| p[0] >= 127 && p[1] >= 127 && p[2] >= 127), "masked rings must preserve the background");
@@ -1616,7 +1616,7 @@ mod presentation_tests {
                 ctx.layer_painter(egui::LayerId::background()).rect_filled(ctx.content_rect(), 0.0, Color32::from_gray(128));
                 front.main_pika(ctx);
             });
-            renderer.render_with(&camera, &[], &[], &[], None, &[], Some(&mut frame))?;
+            renderer.render_simple(&camera, &[], &[], &[], None, &[], Some(&mut frame))?;
             let spark = renderer.capture()?;
             crate::write_png(&evidence.with_file_name("menu-spark-regression.png"), &spark)?;
             assert!(spark.rgba.as_chunks::<4>().0.iter().all(|p| p[0] >= 127 && p[1] >= 127 && p[2] >= 127), "additive spark must never draw a black rectangle");
@@ -1641,7 +1641,7 @@ mod presentation_tests {
                         front.draw(ctx);
                     }
                 });
-                renderer.render_with(&camera, &[], &[], &[], None, &[], Some(&mut frame))?;
+                renderer.render_simple(&camera, &[], &[], &[], None, &[], Some(&mut frame))?;
                 crate::write_png(&evidence.with_file_name(format!("menu-layers-{stage}.png")), &renderer.capture()?)?;
             }
         }
