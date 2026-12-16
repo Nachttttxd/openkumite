@@ -861,9 +861,6 @@ impl Renderer {
             let attempt = || -> Result<Option<Self>> {
                 let surface = instance.create_surface(target.clone())?;
                 let adapter = pollster::block_on(Self::adapter(&instance, Some(&surface)))?;
-                if i == 0 && allowed.contains(Backends::GL) && adreno(&adapter.get_info().name) {
-                    return Ok(None);
-                }
                 pollster::block_on(Self::with_adapter(instance, Some(surface), adapter, width, height)).map(Some)
             };
             match attempt() {
