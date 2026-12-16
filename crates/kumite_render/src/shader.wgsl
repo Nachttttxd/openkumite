@@ -106,7 +106,7 @@ struct VsOut {
 fn vs_skinned(@location(0) pos: vec3<f32>, @location(1) uv: vec2<f32>,
               @location(2) joints: vec4<u32>, @location(3) weights: vec4<f32>, @location(4) normal: vec3<f32>,
               @location(5) look: vec4<f32>) -> VsOut {
-    let p = vec4(pos, 1.0).xyz; // diagnostic: raw position, skinning bypassed
+    let p = pos * (weights.x + weights.y + weights.z + weights.w); // diagnostic: raw position scaled by weight sum (RAW-W)
     var o: VsOut;
     o.clip = g.view_proj * vec4(p, 1.0);
     o.uv = uv;
@@ -135,7 +135,7 @@ fn vs_skinned(@location(0) pos: vec3<f32>, @location(1) uv: vec2<f32>,
 fn vs_skinned_light_fast(@location(0) pos: vec3<f32>, @location(1) uv: vec2<f32>,
               @location(2) joints: vec4<u32>, @location(3) weights: vec4<f32>, @location(4) normal: vec3<f32>,
               @location(5) look: vec4<f32>) -> VsOut {
-    let p = vec4(pos, 1.0).xyz; // diagnostic: raw position, skinning bypassed
+    let p = pos * (weights.x + weights.y + weights.z + weights.w); // diagnostic: raw position scaled by weight sum (RAW-W)
     var o: VsOut;
     o.clip = g.view_proj * vec4(p, 1.0);
     o.uv = uv;
@@ -165,7 +165,7 @@ struct VsOutSlim {
     @location(2) env: vec4<f32>,
 };
 fn skinned_slim(pos: vec3<f32>, uv: vec2<f32>, joints: vec4<u32>, weights: vec4<f32>, normal: vec3<f32>, look: vec4<f32>, light: bool) -> VsOutSlim {
-    let p = vec4(pos, 1.0).xyz; // diagnostic: raw position, skinning bypassed
+    let p = pos * (weights.x + weights.y + weights.z + weights.w); // diagnostic: raw position scaled by weight sum (RAW-W)
     let n = normal;
     var o: VsOutSlim;
     o.clip = g.view_proj * vec4(p, 1.0);
@@ -186,7 +186,7 @@ fn vs_skinned_slim(@location(0) pos: vec3<f32>, @location(1) uv: vec2<f32>,
     return skinned_slim(pos, uv, joints, weights, normal, look, true);
 }
 fn skinned_slim_zero_skip(pos: vec3<f32>, uv: vec2<f32>, joints: vec4<u32>, weights: vec4<f32>, normal: vec3<f32>, look: vec4<f32>, light: bool) -> VsOutSlim {
-    let p = vec4(pos, 1.0).xyz; // diagnostic: raw position, skinning bypassed
+    let p = pos * (weights.x + weights.y + weights.z + weights.w); // diagnostic: raw position scaled by weight sum (RAW-W)
     let n = normal;
     var o: VsOutSlim;
     o.clip = g.view_proj * vec4(p, 1.0);
@@ -269,7 +269,7 @@ fn vs_shadow(@location(0) pos: vec3<f32>, @location(1) uv: vec2<f32>,
 
 // A shadow mesh's vertex skinned and moved along the light onto the floor's plane.
 fn shadow_vertex(pos: vec3<f32>, uv: vec2<f32>, joints: vec4<u32>, weights: vec4<f32>) -> VsOut {
-    var p = vec4(pos, 1.0).xyz; // diagnostic: raw position, skinning bypassed
+    var p = pos * (weights.x + weights.y + weights.z + weights.w); // diagnostic: raw position scaled by weight sum (RAW-W)
     let h = p.y - g.shadow.z;
     p = vec3(p.x - h * g.shadow.x, g.shadow.z + 0.003, p.z - h * g.shadow.y);
     var o: VsOut;
