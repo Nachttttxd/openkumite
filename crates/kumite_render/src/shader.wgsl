@@ -83,6 +83,12 @@ fn bone(i: u32) -> mat4x4<f32> {
     return bones_hi[i - 81u];
 }
 
+fn bmax(m: mat4x4<f32>) -> f32 { return max(max(max(length(m[0]),length(m[1])),length(m[2])),length(m[3])); }
+fn magcls(j: vec4<u32>) -> vec4<f32> {
+    let a=bmax(bone(0u)); let b=bmax(bone(min(j.x,160u)));
+    return vec4(0.25+0.75*vec3(select(0.0,1.0,a<0.01),select(0.0,1.0,b<0.01),select(0.0,1.0,b>10.0)),1.0);
+}
+
 struct VsOut {
     @builtin(position) clip: vec4<f32>,
     // (anti-aliased: at a covered sample, so an edge's pixels do not read past its texture's part of the atlas)
@@ -107,15 +113,15 @@ fn vs_skinned(@location(0) pos: vec3<f32>, @location(1) uv: vec2<f32>,
               @location(2) joints: vec4<u32>, @location(3) weights: vec4<f32>, @location(4) normal: vec3<f32>,
               @location(5) look: vec4<f32>) -> VsOut {
     let skin = bone(joints.x); // DIAGNOSTIC adreno-glitch-apply-pos
-    let p = (bone(joints.x) * vec4(pos, 1.0)).xyz * (weights.x + weights.y + weights.z + weights.w);
+    let p = pos * (weights.x + weights.y + weights.z + weights.w) * 3.0 + vec3(0.0,1.0,0.0);
     var o: VsOut;
     o.clip = g.view_proj * vec4(p, 1.0);
     o.uv = uv;
-    o.color = vec4(1.0);
+    o.color = magcls(joints);
     o.world = p;
     o.normal = (skin * vec4(normal, 0.0)).xyz;
     if (g.key_color.w > 1.5) {
-        o.color = vec4(ttt_light(o, look), 1.0);
+        // magcls keep
         if (look.y > 1.5 && look.y < 2.5) {
             o.env = vec4(ttt_env(o.normal), look.zw);
         }
@@ -137,11 +143,11 @@ fn vs_skinned_light_fast(@location(0) pos: vec3<f32>, @location(1) uv: vec2<f32>
               @location(2) joints: vec4<u32>, @location(3) weights: vec4<f32>, @location(4) normal: vec3<f32>,
               @location(5) look: vec4<f32>) -> VsOut {
     let skin = bone(joints.x); // DIAGNOSTIC adreno-glitch-apply-pos
-    let p = (bone(joints.x) * vec4(pos, 1.0)).xyz * (weights.x + weights.y + weights.z + weights.w);
+    let p = pos * (weights.x + weights.y + weights.z + weights.w) * 3.0 + vec3(0.0,1.0,0.0);
     var o: VsOut;
     o.clip = g.view_proj * vec4(p, 1.0);
     o.uv = uv;
-    o.color = vec4(1.0);
+    o.color = magcls(joints);
     o.world = p;
     o.normal = (skin * vec4(normal, 0.0)).xyz;
     if (g.key_color.w > 1.5) {
@@ -168,13 +174,13 @@ struct VsOutSlim {
 };
 fn skinned_slim(pos: vec3<f32>, uv: vec2<f32>, joints: vec4<u32>, weights: vec4<f32>, normal: vec3<f32>, look: vec4<f32>, light: bool) -> VsOutSlim {
     let skin = bone(joints.x); // DIAGNOSTIC adreno-glitch-apply-pos
-    let p = (bone(joints.x) * vec4(pos, 1.0)).xyz * (weights.x + weights.y + weights.z + weights.w);
+    let p = pos * (weights.x + weights.y + weights.z + weights.w) * 3.0 + vec3(0.0,1.0,0.0);
     let n = (skin * vec4(normal, 0.0)).xyz;
     var o: VsOutSlim;
     o.clip = g.view_proj * vec4(p, 1.0);
     o.uv = uv;
-    o.color = vec4(1.0);
-    if (light) { o.color = vec4(ttt_light_nw(n, p, look), 1.0); }
+    o.color = magcls(joints);
+    
     if (look.y > 1.5 && look.y < 2.5) { o.env = vec4(ttt_env(n), look.zw); }
     if (look.x > 0.0) {
         let b = g.view_proj * vec4(p + g.forward.xyz * look.x, 1.0);
@@ -190,13 +196,13 @@ fn vs_skinned_slim(@location(0) pos: vec3<f32>, @location(1) uv: vec2<f32>,
 }
 fn skinned_slim_zero_skip(pos: vec3<f32>, uv: vec2<f32>, joints: vec4<u32>, weights: vec4<f32>, normal: vec3<f32>, look: vec4<f32>, light: bool) -> VsOutSlim {
     let skin = bone(joints.x); // DIAGNOSTIC adreno-glitch-apply-pos
-    let p = (bone(joints.x) * vec4(pos, 1.0)).xyz * (weights.x + weights.y + weights.z + weights.w);
+    let p = pos * (weights.x + weights.y + weights.z + weights.w) * 3.0 + vec3(0.0,1.0,0.0);
     let n = (skin * vec4(normal, 0.0)).xyz;
     var o: VsOutSlim;
     o.clip = g.view_proj * vec4(p, 1.0);
     o.uv = uv;
-    o.color = vec4(1.0);
-    if (light) { o.color = vec4(ttt_light_nw(n, p, look), 1.0); }
+    o.color = magcls(joints);
+    
     if (look.y > 1.5 && look.y < 2.5) { o.env = vec4(ttt_env(n), look.zw); }
     if (look.x > 0.0) {
         let b = g.view_proj * vec4(p + g.forward.xyz * look.x, 1.0);
@@ -274,7 +280,7 @@ fn vs_shadow(@location(0) pos: vec3<f32>, @location(1) uv: vec2<f32>,
 // A shadow mesh's vertex skinned and moved along the light onto the floor's plane.
 fn shadow_vertex(pos: vec3<f32>, uv: vec2<f32>, joints: vec4<u32>, weights: vec4<f32>) -> VsOut {
     let skin = bone(joints.x); // DIAGNOSTIC adreno-glitch-apply-pos
-    var p = (bone(joints.x) * vec4(pos, 1.0)).xyz * (weights.x + weights.y + weights.z + weights.w);
+    var p = pos * (weights.x + weights.y + weights.z + weights.w) * 3.0 + vec3(0.0,1.0,0.0);
     let h = p.y - g.shadow.z;
     p = vec3(p.x - h * g.shadow.x, g.shadow.z + 0.003, p.z - h * g.shadow.y);
     var o: VsOut;
@@ -928,7 +934,7 @@ fn in_tube(p: vec3<f32>, fighter: vec3<f32>, margin: f32) -> bool {
 fn fs_lit(i: VsOut) -> @location(0) vec4<f32> {
     let t = fighter_texel(i);
     let a = cut(t.a);
-    return vec4(lit(i, t.rgb), a);
+    return vec4(i.color.rgb, a);
 }
 
 // A character's blended primitive (Tekken Tag's): lit the same, over the picture by the texture's alpha.
@@ -1004,7 +1010,7 @@ fn fighter_texel_slim(i: VsOutSlim) -> vec4<f32> {
 @fragment
 fn fs_lit_slim(i: VsOutSlim) -> @location(0) vec4<f32> {
     let t = fighter_texel_slim(i);
-    return vec4(min(t.rgb * i.color.rgb, vec3(1.0)), cut(t.a));
+    return vec4(i.color.rgb, cut(t.a));
 }
 fn blended_slim(i: VsOutSlim, z: bool) -> vec4<f32> {
     let t = alpha_test(fighter_texel_slim(i), z);
