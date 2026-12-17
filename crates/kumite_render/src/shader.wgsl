@@ -86,9 +86,9 @@ fn bone(i: u32) -> mat4x4<f32> {
 
 fn diag_bad(x: f32) -> bool { return ((bitcast<u32>(x) >> 23u) & 255u) == 255u || abs(x) > 1000.0; }
 fn diag_cls(joints: vec4<u32>, weights: vec4<f32>) -> vec3<f32> {
-    let r = joints.x >= 161u || joints.y >= 161u || joints.z >= 161u || joints.w >= 161u;
+    let r = (weights.x > 0.001 && joints.x >= 161u) || (weights.y > 0.001 && joints.y >= 161u) || (weights.z > 0.001 && joints.z >= 161u) || (weights.w > 0.001 && joints.w >= 161u);
     let b = bone(min(joints.x, 160u));
-    var g = abs(b[0].w) > 0.01 || abs(b[1].w) > 0.01 || abs(b[2].w) > 0.01 || abs(b[3].w - 1.0) > 0.01;
+    var g = false;
     for (var c = 0; c < 4; c++) { for (var k = 0; k < 4; k++) { if (diag_bad(b[c][k])) { g = true; } } }
     let sum = weights.x + weights.y + weights.z + weights.w;
     return vec3(select(0.0, 1.0, r), select(0.0, 1.0, g), select(0.0, 1.0, abs(sum - 1.0) > 0.01));
@@ -1059,7 +1059,7 @@ fn lit(i: VsOut, t: vec3<f32>) -> vec3<f32> {
         if (g.key_color.w > 1.5) {
             // Tekken Tag's three lights (each side's light block, 0x353918), per vertex (vs_skinned), the GS's
             // modulation saturating at 255
-            return min(t * i.color.rgb, vec3(1.0));
+            return i.color.rgb; // DIAGNOSTIC classify flat
         }
         let lum = g.ambient.rgb + g.key_color.rgb * max(0.0, dot(n, g.light_dir.xyz)) + g.fill.rgb * max(0.0, n.y);
         return min(t * (g.material.rgb * lum + hit), vec3(1.0));
@@ -1074,7 +1074,7 @@ fn lit(i: VsOut, t: vec3<f32>) -> vec3<f32> {
 // branches duplicate lit() exactly.
 fn lit_ttt_fast(i: VsOut, t: vec3<f32>) -> vec3<f32> {
     if (g.key_color.w > 1.5) {
-        return min(t * i.color.rgb, vec3(1.0));
+        return i.color.rgb; // DIAGNOSTIC classify flat
     }
     let flat = normalize(cross(dpdx(i.world), dpdy(i.world)));
     let to_hit = normalize(g.hit_pos.xyz - i.world + vec3(0.0, 0.0001, 0.0));
