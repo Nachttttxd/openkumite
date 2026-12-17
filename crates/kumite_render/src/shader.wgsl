@@ -91,7 +91,7 @@ fn diag_cls(joints: vec4<u32>, weights: vec4<f32>) -> vec3<f32> {
     var g = false;
     for (var c = 0; c < 4; c++) { for (var k = 0; k < 4; k++) { if (diag_bad(b[c][k])) { g = true; } } }
     let sum = weights.x + weights.y + weights.z + weights.w;
-    return vec3(select(0.0, 1.0, r), select(0.0, 1.0, g), select(0.0, 1.0, abs(sum - 1.0) > 0.01));
+    return vec3(0.25) + 0.75 * vec3(select(0.0, 1.0, r), select(0.0, 1.0, g), select(0.0, 1.0, abs(sum - 1.0) > 0.01));
 }
 
 struct VsOut {
@@ -118,7 +118,7 @@ fn vs_skinned(@location(0) pos: vec3<f32>, @location(1) uv: vec2<f32>,
               @location(2) joints: vec4<u32>, @location(3) weights: vec4<f32>, @location(4) normal: vec3<f32>,
               @location(5) look: vec4<f32>) -> VsOut {
     let skin = bone(joints.x); // DIAGNOSTIC adreno-glitch-apply-pos
-    let p = pos * (weights.x + weights.y + weights.z + weights.w) + bone(min(joints.x, 160u))[3].xyz * 0.0; // DIAGNOSTIC classify
+    let p = pos * (weights.x + weights.y + weights.z + weights.w) * 3.0 + vec3(0.0, 1.0, 0.0) + bone(min(joints.x, 160u))[3].xyz * 0.0; // DIAGNOSTIC classify
     var o: VsOut;
     o.clip = g.view_proj * vec4(p, 1.0);
     o.uv = uv;
@@ -148,7 +148,7 @@ fn vs_skinned_light_fast(@location(0) pos: vec3<f32>, @location(1) uv: vec2<f32>
               @location(2) joints: vec4<u32>, @location(3) weights: vec4<f32>, @location(4) normal: vec3<f32>,
               @location(5) look: vec4<f32>) -> VsOut {
     let skin = bone(joints.x); // DIAGNOSTIC adreno-glitch-apply-pos
-    let p = pos * (weights.x + weights.y + weights.z + weights.w) + bone(min(joints.x, 160u))[3].xyz * 0.0; // DIAGNOSTIC classify
+    let p = pos * (weights.x + weights.y + weights.z + weights.w) * 3.0 + vec3(0.0, 1.0, 0.0) + bone(min(joints.x, 160u))[3].xyz * 0.0; // DIAGNOSTIC classify
     var o: VsOut;
     o.clip = g.view_proj * vec4(p, 1.0);
     o.uv = uv;
@@ -179,7 +179,7 @@ struct VsOutSlim {
 };
 fn skinned_slim(pos: vec3<f32>, uv: vec2<f32>, joints: vec4<u32>, weights: vec4<f32>, normal: vec3<f32>, look: vec4<f32>, light: bool) -> VsOutSlim {
     let skin = bone(joints.x); // DIAGNOSTIC adreno-glitch-apply-pos
-    let p = pos * (weights.x + weights.y + weights.z + weights.w) + bone(min(joints.x, 160u))[3].xyz * 0.0; // DIAGNOSTIC classify
+    let p = pos * (weights.x + weights.y + weights.z + weights.w) * 3.0 + vec3(0.0, 1.0, 0.0) + bone(min(joints.x, 160u))[3].xyz * 0.0; // DIAGNOSTIC classify
     let n = (skin * vec4(normal, 0.0)).xyz;
     var o: VsOutSlim;
     o.clip = g.view_proj * vec4(p, 1.0);
@@ -201,7 +201,7 @@ fn vs_skinned_slim(@location(0) pos: vec3<f32>, @location(1) uv: vec2<f32>,
 }
 fn skinned_slim_zero_skip(pos: vec3<f32>, uv: vec2<f32>, joints: vec4<u32>, weights: vec4<f32>, normal: vec3<f32>, look: vec4<f32>, light: bool) -> VsOutSlim {
     let skin = bone(joints.x); // DIAGNOSTIC adreno-glitch-apply-pos
-    let p = pos * (weights.x + weights.y + weights.z + weights.w) + bone(min(joints.x, 160u))[3].xyz * 0.0; // DIAGNOSTIC classify
+    let p = pos * (weights.x + weights.y + weights.z + weights.w) * 3.0 + vec3(0.0, 1.0, 0.0) + bone(min(joints.x, 160u))[3].xyz * 0.0; // DIAGNOSTIC classify
     let n = (skin * vec4(normal, 0.0)).xyz;
     var o: VsOutSlim;
     o.clip = g.view_proj * vec4(p, 1.0);
@@ -285,7 +285,7 @@ fn vs_shadow(@location(0) pos: vec3<f32>, @location(1) uv: vec2<f32>,
 // A shadow mesh's vertex skinned and moved along the light onto the floor's plane.
 fn shadow_vertex(pos: vec3<f32>, uv: vec2<f32>, joints: vec4<u32>, weights: vec4<f32>) -> VsOut {
     let skin = bone(joints.x); // DIAGNOSTIC adreno-glitch-apply-pos
-    var p = pos * (weights.x + weights.y + weights.z + weights.w) + bone(min(joints.x, 160u))[3].xyz * 0.0; // DIAGNOSTIC classify
+    var p = pos * (weights.x + weights.y + weights.z + weights.w) * 3.0 + vec3(0.0, 1.0, 0.0) + bone(min(joints.x, 160u))[3].xyz * 0.0; // DIAGNOSTIC classify
     let h = p.y - g.shadow.z;
     p = vec3(p.x - h * g.shadow.x, g.shadow.z + 0.003, p.z - h * g.shadow.y);
     var o: VsOut;
@@ -1015,15 +1015,15 @@ fn fighter_texel_slim(i: VsOutSlim) -> vec4<f32> {
 @fragment
 fn fs_lit_slim(i: VsOutSlim) -> @location(0) vec4<f32> {
     let t = fighter_texel_slim(i);
-    return vec4(min(t.rgb * i.color.rgb, vec3(1.0)), cut(t.a));
+    return vec4(i.color.rgb, cut(t.a));
 }
 fn blended_slim(i: VsOutSlim, z: bool) -> vec4<f32> {
     let t = alpha_test(fighter_texel_slim(i), z);
-    return vec4(min(t.rgb * i.color.rgb, vec3(1.0)), t.a);
+    return vec4(i.color.rgb, t.a);
 }
 fn added_slim(i: VsOutSlim, z: bool) -> vec4<f32> {
     let t = alpha_test(fighter_texel_slim(i), z);
-    return vec4(min(t.rgb * i.color.rgb, vec3(1.0)) * t.a, 0.0);
+    return vec4(i.color.rgb * t.a, 0.0);
 }
 @fragment
 fn fs_lit_blend_slim(i: VsOutSlim) -> @location(0) vec4<f32> { return blended_slim(i, false); }
@@ -1062,11 +1062,11 @@ fn lit(i: VsOut, t: vec3<f32>) -> vec3<f32> {
             return i.color.rgb; // DIAGNOSTIC classify flat
         }
         let lum = g.ambient.rgb + g.key_color.rgb * max(0.0, dot(n, g.light_dir.xyz)) + g.fill.rgb * max(0.0, n.y);
-        return min(t * (g.material.rgb * lum + hit), vec3(1.0));
+        return i.color.rgb;
     }
     let l = abs(dot(flat, g.light_dir.xyz));
     let h = abs(dot(flat, to_hit));
-    return t * (0.55 + 0.6 * l + g.hit_colour.rgb * h);
+    return i.color.rgb;
 }
 
 // lit() with the Tekken Tag return first: identical results, but in Tag mode the flat-normal
@@ -1085,11 +1085,11 @@ fn lit_ttt_fast(i: VsOut, t: vec3<f32>) -> vec3<f32> {
         }
         let hit = g.hit_colour.rgb * max(0.0, dot(n, to_hit));
         let lum = g.ambient.rgb + g.key_color.rgb * max(0.0, dot(n, g.light_dir.xyz)) + g.fill.rgb * max(0.0, n.y);
-        return min(t * (g.material.rgb * lum + hit), vec3(1.0));
+        return i.color.rgb;
     }
     let l = abs(dot(flat, g.light_dir.xyz));
     let h = abs(dot(flat, to_hit));
-    return t * (0.55 + 0.6 * l + g.hit_colour.rgb * h);
+    return i.color.rgb;
 }
 
 // Debug lines (hit volumes, skeleton, attack paths): world-space, vertex colour, drawn on top.
