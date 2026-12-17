@@ -83,10 +83,12 @@ fn bone(i: u32) -> mat4x4<f32> {
     return bones_hi[i - 81u];
 }
 
-fn bmax(m: mat4x4<f32>) -> f32 { return max(max(max(length(m[0]),length(m[1])),length(m[2])),length(m[3])); }
 fn magcls(j: vec4<u32>) -> vec4<f32> {
-    let a=bmax(bone(0u)); let b=bmax(bone(min(j.x,160u)));
-    return vec4(0.25+0.75*vec3(select(0.0,1.0,a<0.01),select(0.0,1.0,b<0.01),select(0.0,1.0,b>10.0)),1.0);
+    let jj=min(j.x,160u); let m=bone(jj); let m0=bone(0u);
+    let r=abs(m[3].x-f32(jj))>0.01;
+    let g=abs(m0[3].x)>0.01;
+    let b=abs(m[0].x-1.0)>0.01 || abs(m[1].y-1.0)>0.01 || abs(m[2].z-1.0)>0.01 || abs(m[3].w-1.0)>0.01;
+    return vec4(0.25+0.75*vec3(select(0.0,1.0,r),select(0.0,1.0,g),select(0.0,1.0,b)),1.0);
 }
 
 struct VsOut {

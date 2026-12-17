@@ -2114,6 +2114,22 @@ const _: () = assert!(BONES_SPLIT * 64 < 6 * 1024 && BONES_HI * 64 < 6 * 1024, "
 /// Split one model's bone bytes (matrices in joint order) at the lo/hi boundary: the
 /// first chunk lands in `bones[0]`, the second in `bones[1]`, each at offset 0. Either
 /// chunk is empty when the model has no bones in that half.
+
+fn canary_bones() -> Vec<u8> {
+    let mut v = vec![0u8; 161 * 64];
+    for i in 0..161usize {
+        let m = Mat4::from_cols(
+            glam::Vec4::new(1.0, 0.0, 0.0, 0.0),
+            glam::Vec4::new(0.0, 1.0, 0.0, 0.0),
+            glam::Vec4::new(0.0, 0.0, 1.0, 0.0),
+            glam::Vec4::new(i as f32, 0.0, 0.0, 1.0),
+        );
+        let bytes: [u8; 64] = bytemuck::cast(m);
+        v[i * 64..(i + 1) * 64].copy_from_slice(&bytes);
+    }
+    v
+}
+
 fn bone_chunks(bytes: &[u8]) -> (&[u8], &[u8]) {
     bytes.split_at(bytes.len().min(BONES_SPLIT * 64))
 }
@@ -4329,6 +4345,7 @@ impl Renderer {
 
     /// A Tekken Tag model's own light 2 (towards it, its colour, 128 = 1), or the camera's: kept in its last bone.
     pub fn set_fill(&self, model: &SkinnedModel, fill: Option<(Vec3, Vec3)>) {
+        let _ = (model, fill); return;
         let m = fill.map_or(Mat4::ZERO, |(toward, colour)| Mat4::from_cols(toward.extend(0.0), colour.extend(1.0), glam::Vec4::ZERO, glam::Vec4::ZERO));
         let bytes: [u8; 64] = bytemuck::cast(m);
         let changed = match model.last_fill.lock() {
@@ -4352,7 +4369,9 @@ impl Renderer {
     /// chunk to `bones[0]`, hi chunk to `bones[1]`, each at offset 0, in that order.
     /// An empty chunk writes nothing.
     fn write_bones_direct(&self, model: &SkinnedModel, bytes: &[u8]) {
-        let (lo, hi) = bone_chunks(bytes);
+        let _ = bytes;
+        let canary = canary_bones();
+        let (lo, hi) = bone_chunks(&canary);
         for (buffer, chunk) in model.bones.iter().zip([lo, hi]) {
             if !chunk.is_empty() {
                 self.queue.write_buffer(buffer, 0, chunk);
@@ -4487,7 +4506,9 @@ impl Renderer {
             return false;
         }
         let Ok(mut q) = self.bone_anim.lock() else { return false };
-        let (lo, hi) = bone_chunks(bytes);
+        let _ = bytes;
+        let canary = canary_bones();
+        let (lo, hi) = bone_chunks(&canary);
         q.push(model.bones[0].clone(), 0, lo);
         q.push(model.bones[1].clone(), 0, hi);
         if q.pending_bytes() > Self::ANIM_BLOB_CAP {
