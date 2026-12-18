@@ -66,6 +66,7 @@ inherits = "dist"
 [patch.crates-io]
 matchbox_socket = { path = "vendor/matchbox_socket" }
 winit = { path = "vendor/winit" }
+wgpu-hal = { path = "vendor/wgpu-hal" }
 
 # ggrs reckons the ping from a peer's quality reply with plain arithmetic: a lying one overflows, a panic where
 # overflow is checked (release builds wrap, harmlessly)
