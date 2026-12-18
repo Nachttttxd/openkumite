@@ -24,7 +24,7 @@ cp "$target/aarch64-linux-android/release/libopenkumite.so" "$tmp/apk/lib/arm64-
 curl -sL -o "$tmp/panvk.zip" https://github.com/JimVulkan/mali-panvk/releases/download/v1.7.0/mali-panvk-27.0.0-devel-r11.zip
 echo "fb2ddaa2456988e458fc39ece5ede507729c22f138477f481e185d38596b8dc3  $tmp/panvk.zip" | sha256sum -c -
 unzip -o -q "$tmp/panvk.zip" libvulkan_panfrost.so -d "$tmp/apk/lib/arm64-v8a/"
-"$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android26-clang" -shared -fPIC -O2 -Wl,-soname,libpanvkshim.so -o "$tmp/apk/lib/arm64-v8a/libpanvkshim.so" packaging/android/panvk_shim.c -L"$tmp/apk/lib/arm64-v8a" -l:libvulkan_panfrost.so
+"$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android26-clang" -shared -fPIC -O2 -Wl,-soname,libpanvkshim.so -Wl,-rpath,\$$ORIGIN -o "$tmp/apk/lib/arm64-v8a/libpanvkshim.so" packaging/android/panvk_shim.c -L"$tmp/apk/lib/arm64-v8a" -l:libvulkan_panfrost.so
 "$tools/aapt2" compile --dir "$tmp/res" -o "$tmp/res.zip"
 "$tools/aapt2" link -o "$tmp/base.apk" --manifest packaging/android/AndroidManifest.xml -I "$platform" -R "$tmp/res.zip"
 javac -nowarn --release 17 -classpath "$platform" -d "$tmp/classes" packaging/android/OpenKumiteActivity.java

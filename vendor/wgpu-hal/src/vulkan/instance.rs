@@ -580,7 +580,22 @@ impl super::Instance {
             #[cfg(target_env = "ohos")]
             let loaded = ash::Entry::load_from("libvulkan.so");
             #[cfg(target_os = "android")]
-            let loaded = ash::Entry::load_from("libpanvkshim.so").or_else(|_| ash::Entry::load());
+            let loaded = {
+                // PanVK test: load the bundled shim by absolute path (dlopen by bare
+                // name does not search the app native lib dir reliably).
+                let shim = std::fs::read_to_string("/proc/self/maps").ok().and_then(|maps| {
+                    maps.lines().find_map(|l| {
+                        let path = l.split_whitespace().last()?;
+                        if path.ends_with("/libopenkumite.so") {
+                            Some(format!("{}/libpanvkshim.so", &path[..path.len() - "/libopenkumite.so".len()]))
+                        } else { None }
+                    })
+                });
+                match shim {
+                    Some(p) => ash::Entry::load_from(p.as_str()).or_else(|_| ash::Entry::load()),
+                    None => ash::Entry::load(),
+                }
+            };
             #[cfg(not(any(target_env = "ohos", target_os = "android")))]
             let loaded = ash::Entry::load();
             loaded
