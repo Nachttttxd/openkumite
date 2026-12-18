@@ -861,7 +861,7 @@ pub struct SkinnedModel {
     layers: [u32; 2],
     /// The skinning matrices, split lo/hi (ledger 141, `BONES_SPLIT`): two uniform
     /// buffers, group 2 bindings 0 and 2, each under 6 KB for the Adreno 619.
-    bones: [wgpu::Buffer; 2],
+    bone_tex: wgpu::Texture,
     bones_group: wgpu::BindGroup,
     texture: Arc<Texture>,
     /// The shadow mesh (vertices, indices, count), on the same bones.
@@ -2115,20 +2115,6 @@ const _: () = assert!(BONES_SPLIT * 64 < 6 * 1024 && BONES_HI * 64 < 6 * 1024, "
 /// first chunk lands in `bones[0]`, the second in `bones[1]`, each at offset 0. Either
 /// chunk is empty when the model has no bones in that half.
 
-fn canary_bones() -> Vec<u8> {
-    let mut v = vec![0u8; 161 * 64];
-    for i in 0..161usize {
-        let m = Mat4::from_cols(
-            glam::Vec4::new(1.0, 0.0, 0.0, 0.0),
-            glam::Vec4::new(0.0, 1.0, 0.0, 0.0),
-            glam::Vec4::new(0.0, 0.0, 1.0, 0.0),
-            glam::Vec4::new(i as f32, 0.0, 0.0, 1.0),
-        );
-        let bytes: [u8; 64] = bytemuck::cast(m);
-        v[i * 64..(i + 1) * 64].copy_from_slice(&bytes);
-    }
-    v
-}
 
 fn bone_chunks(bytes: &[u8]) -> (&[u8], &[u8]) {
     bytes.split_at(bytes.len().min(BONES_SPLIT * 64))
@@ -2206,13 +2192,13 @@ fn visible_shadow(shadow: Option<Shadow>) -> Option<Shadow> {
 /// uniforms (group 2 bindings 0 and 2, `shader.wgsl`), built once and shared as
 /// `spin_bind_group_layout_entries` is, so the WGSL test can assert the layout matches the
 /// shader's binding table instead of a device finding out.
-fn bones_bind_group_layout_entries() -> [wgpu::BindGroupLayoutEntry; 2] {
-    [0, 2].map(|binding| wgpu::BindGroupLayoutEntry {
-        binding,
+fn bones_bind_group_layout_entries() -> [wgpu::BindGroupLayoutEntry; 1] {
+    [wgpu::BindGroupLayoutEntry {
+        binding: 0,
         visibility: wgpu::ShaderStages::VERTEX,
-        ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
+        ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: false }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false },
         count: None,
-    })
+    }]
 }
 
 /// The group-2 spin layout's entries (round 11): the shader's `spin` uniform (group 2 binding 1,
@@ -4294,18 +4280,21 @@ impl Renderer {
         }
         let vbuf = self.buffer(bytemuck::cast_slice(vertices), wgpu::BufferUsages::VERTEX);
         let ibuf = self.buffer(bytemuck::cast_slice(indices), wgpu::BufferUsages::INDEX);
-        let bones = [("bones lo", BONES_SPLIT), ("bones hi", BONES_HI)].map(|(label, count)| {
-            self.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some(label),
-                size: (count * 64) as u64,
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            })
+        let bone_tex = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("bones tex"),
+            size: wgpu::Extent3d { width: (MAX_BONES * 4) as u32, height: 1, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba32Float,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
         });
+        let bone_view = bone_tex.create_view(&wgpu::TextureViewDescriptor::default());
         let bones_group = self.create_bind_group_counted(&wgpu::BindGroupDescriptor {
             label: Some("bones"),
             layout: &self.bones_layout,
-            entries: &[wgpu::BindGroupEntry { binding: 0, resource: bones[0].as_entire_binding() }, wgpu::BindGroupEntry { binding: 2, resource: bones[1].as_entire_binding() }],
+            entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&bone_view) }],
         });
         let count = indices.len() as u32;
         let blend_from = (blend_from as u32).min(count);
@@ -4316,7 +4305,7 @@ impl Renderer {
             count,
             blend_from,
             layers: [layers[0], layers[1].max(layers[0])],
-            bones,
+            bone_tex,
             bones_group,
             texture,
             shadow: None,
@@ -4345,7 +4334,6 @@ impl Renderer {
 
     /// A Tekken Tag model's own light 2 (towards it, its colour, 128 = 1), or the camera's: kept in its last bone.
     pub fn set_fill(&self, model: &SkinnedModel, fill: Option<(Vec3, Vec3)>) {
-        let _ = (model, fill); return;
         let m = fill.map_or(Mat4::ZERO, |(toward, colour)| Mat4::from_cols(toward.extend(0.0), colour.extend(1.0), glam::Vec4::ZERO, glam::Vec4::ZERO));
         let bytes: [u8; 64] = bytemuck::cast(m);
         let changed = match model.last_fill.lock() {
@@ -4361,22 +4349,17 @@ impl Renderer {
         if changed {
             model.shadow_revision.fetch_add(1, Relaxed);
         }
-        // Bone 160 is the hi half's last entry (index `BONES_HI - 1` there).
-        self.queue.write_buffer(&model.bones[1], ((MAX_BONES - 1 - BONES_SPLIT) * 64) as u64, &bytes);
+        self.queue.write_texture(wgpu::TexelCopyTextureInfo { texture: &model.bone_tex, mip_level: 0, origin: wgpu::Origin3d { x: ((MAX_BONES - 1) * 4) as u32, y: 0, z: 0 }, aspect: wgpu::TextureAspect::All }, &bytes, wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(64), rows_per_image: Some(1) }, wgpu::Extent3d { width: 4, height: 1, depth_or_array_layers: 1 });
     }
 
     /// One model's bone bytes straight to its two buffers (ledger 141's split): lo
     /// chunk to `bones[0]`, hi chunk to `bones[1]`, each at offset 0, in that order.
     /// An empty chunk writes nothing.
     fn write_bones_direct(&self, model: &SkinnedModel, bytes: &[u8]) {
-        let _ = bytes;
-        let canary = canary_bones();
-        let (lo, hi) = bone_chunks(&canary);
-        for (buffer, chunk) in model.bones.iter().zip([lo, hi]) {
-            if !chunk.is_empty() {
-                self.queue.write_buffer(buffer, 0, chunk);
-            }
-        }
+        let mut padded = vec![0u8; (MAX_BONES - 1) * 64];
+        let n = bytes.len().min(padded.len());
+        padded[..n].copy_from_slice(&bytes[..n]);
+        self.queue.write_texture(wgpu::TexelCopyTextureInfo { texture: &model.bone_tex, mip_level: 0, origin: Default::default(), aspect: wgpu::TextureAspect::All }, &padded, wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(((MAX_BONES - 1) * 64) as u32), rows_per_image: Some(1) }, wgpu::Extent3d { width: ((MAX_BONES - 1) * 4) as u32, height: 1, depth_or_array_layers: 1 });
     }
 
     /// Skinning matrices (joint world × inverse bind, including the fighter's placement), index = joint (the last
@@ -4498,27 +4481,8 @@ impl Renderer {
     /// under the one lock so a flush never lands one half without the other.
     /// False: the caller writes it now.
     fn queue_bones(&self, model: &SkinnedModel, bytes: &[u8], background: bool) -> bool {
-        // Round 52 split: principals direct by default (`no_bone_per_mesh`
-        // queues them); background people queued by default
-        // (`background_bone_per_mesh` makes them direct).
-        let per_mesh = if background { self.toggles.background_bone_per_mesh } else { self.toggles.bone_per_mesh };
-        if !Self::ANIM_CONSOLIDATE || self.toggles.anim_per_mesh || per_mesh {
-            return false;
-        }
-        let Ok(mut q) = self.bone_anim.lock() else { return false };
-        let _ = bytes;
-        let canary = canary_bones();
-        let (lo, hi) = bone_chunks(&canary);
-        q.push(model.bones[0].clone(), 0, lo);
-        q.push(model.bones[1].clone(), 0, hi);
-        if q.pending_bytes() > Self::ANIM_BLOB_CAP {
-            // Flush oldest first, or a lost frame's copies would replay in a
-            // later encoder over these newer bytes.
-            let taken = q.take_all();
-            drop(q);
-            self.drain_anim_direct(&taken);
-        }
-        true
+        let _ = (model, bytes, background);
+        false
     }
 
     /// Beside `record_anim_uploads`, before any pass reads a bones buffer:
@@ -8328,28 +8292,6 @@ mod tests {
             "spin is a mat4x4<f32>"
         );
         assert!(module.entry_points.iter().any(|e| e.name == "vs_sky"), "vs_sky exists");
-        // The bones channels (round 11, split ledger 141): group 2 bindings 0 and 2 must be
-        // arrays of 81 and 80 mat4x4<f32> uniforms — 161 in all, the skinned meshes' bone
-        // count, each half under 6 KB for the Adreno 619. A mismatch with the Rust side
-        // would only fail on a device.
-        let mut total = 0;
-        for (binding, want) in [(0, super::BONES_SPLIT), (2, super::BONES_HI)] {
-            let bones = module.global_variables.iter().find_map(|(_, v)| v.binding.as_ref().filter(|b| b.group == 2 && b.binding == binding).map(|_| v.ty));
-            let bones = bones.unwrap_or_else(|| panic!("group 2 binding {binding} (bones) exists"));
-            let naga::TypeInner::Array { base, size, stride: _ } = &module.types[bones].inner else { panic!("bones binding {binding} is an array") };
-            assert!(matches!(size, naga::ArraySize::Constant(c) if c.get() as usize == want), "bones binding {binding} has {want} entries");
-            assert!(want * 64 < 6 * 1024, "bones binding {binding} is under 6 KB");
-            total += want;
-            assert!(
-                matches!(
-                    &module.types[*base].inner,
-                    naga::TypeInner::Matrix { columns: naga::VectorSize::Quad, rows: naga::VectorSize::Quad, scalar: naga::Scalar { kind: naga::ScalarKind::Float, width: 4 } }
-                ),
-                "bones binding {binding} are mat4x4<f32>"
-            );
-        }
-        assert_eq!(total, 161, "the halves hold every bone");
-        assert_eq!(total, super::MAX_BONES, "and match the Rust side");
         // The full binding table (round 11): every global with a binding, so any shader edit
         // that adds, removes or moves a binding fails here until the table — and the Rust
         // layout — is updated with it.
@@ -8372,16 +8314,16 @@ mod tests {
         table.sort();
         assert_eq!(
             table,
-            vec![(0, 0, "uniform struct"), (1, 0, "texture"), (1, 1, "sampler"), (2, 0, "uniform array"), (2, 1, "uniform matrix"), (2, 2, "uniform array")],
+            vec![(0, 0, "uniform struct"), (1, 0, "texture"), (1, 1, "sampler"), (2, 0, "texture"), (2, 1, "uniform matrix")],
             "the shader's binding table"
         );
         // The Rust side's group-2 bones layout (ledger 141): bindings 0 and 2, the same
         // entries the renderer builds.
         let entries = bones_bind_group_layout_entries();
-        assert_eq!(entries.iter().map(|e| e.binding).collect::<Vec<_>>(), vec![0, 2], "bones are bindings 0 and 2");
+        assert_eq!(entries.iter().map(|e| e.binding).collect::<Vec<_>>(), vec![0], "bones are binding 0");
         for entry in &entries {
             assert_eq!(entry.visibility, wgpu::ShaderStages::VERTEX, "bones are vertex-visible");
-            assert!(matches!(entry.ty, wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None }), "bones are uniform buffers");
+            assert!(matches!(entry.ty, wgpu::BindingType::Texture { .. }), "bones are a texture");
             assert!(entry.count.is_none(), "bones have no count");
         }
         // The Rust side's group-2 spin layout (round 11): the same entries the renderer builds,
