@@ -41,6 +41,29 @@ use std::path::{Path, PathBuf};
 pub const MAX_DRIVER_BYTES: u64 = 64 * 1024 * 1024;
 const DIR: &str = "custom-driver";
 const MARKER: &str = "driver_attempt";
+const STAGE: &str = "stage.txt";
+
+/// Synchronous stage marker: overwrite + fsync internal and beside-log
+/// copies at each stage, so the crash stage survives process death.
+pub fn write_stage(stage: &str) {
+    for key in ["OPENKUMITE_DRIVER_STAGE_FILE", "OPENKUMITE_DRIVER_STAGE_FILE2"] {
+        if let Ok(path) = std::env::var(key) {
+            if let Ok(mut f) = std::fs::File::create(&path) {
+                use std::io::Write as _;
+                let _ = writeln!(f, "{stage}");
+                let _ = f.flush();
+                let _ = f.sync_all();
+            }
+        }
+    }
+    log::info!("custom driver stage marker: {stage}");
+}
+
+fn read_stage(internal: &Path) -> String {
+    std::fs::read_to_string(driver_dir(internal).join(STAGE))
+        .or_else(|_| std::env::var("OPENKUMITE_DRIVER_STAGE_FILE2").and_then(std::fs::read_to_string))
+        .unwrap_or_default()
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Vendor {
@@ -351,6 +374,8 @@ pub fn prepare_load(internal: &Path, native_lib_dir: Option<&Path>, device_vendo
         info.crash_disabled = true;
         let _ = save(internal, &info);
         log::error!("custom driver {:?} crashed last start — disabled, booting on system driver", info.name);
+        log::error!("previous custom driver stage marker: {}", read_stage(internal).trim());
+        log::error!("previous session log: openkumite-log-prev.txt beside openkumite-log.txt — send both logs");
         return LoadPlan::System { notice: Some(format!("Custom driver {} crashed last start — disabled. System driver in use.", info.name)) };
     }
     if info.disabled {
@@ -373,6 +398,8 @@ pub fn prepare_load(internal: &Path, native_lib_dir: Option<&Path>, device_vendo
     let native = native_lib_dir.map(|p| p.display().to_string()).unwrap_or_default();
     std::env::set_var("OPENKUMITE_DRIVER_CONF", dir.join("driver.conf"));
     std::env::set_var("OPENKUMITE_DRIVER_MARKER", dir.join(MARKER));
+    std::env::set_var("OPENKUMITE_DRIVER_STAGE_FILE", dir.join(STAGE));
+    write_stage(&format!("prepare: loading {:?} libraryName={:?}", info.name, info.library_name));
     log::info!(
         "custom driver loading: name={:?} vendor={:?} libraryName={:?} driverVersion={:?} deviceVendor={:?} lib={}",
         info.name,

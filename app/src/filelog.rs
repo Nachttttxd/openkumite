@@ -26,6 +26,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 /// The log file's name.
 pub const LOG_FILE: &str = "openkumite-log.txt";
+/// Previous session log, rotated before refresh so a crash session survives recovery launch.
+pub const PREV_LOG_FILE: &str = "openkumite-log-prev.txt";
+/// Synchronous custom-driver stage marker beside the log.
+pub const STAGE_FILE: &str = "openkumite-driver-stage.txt";
 /// The flag file's name (in the save dir): containing `off` turns logging off.
 pub const FLAG_FILE: &str = "kumite_log.txt";
 
@@ -132,6 +136,14 @@ pub fn log_path() -> PathBuf {
     log_dir().join(LOG_FILE)
 }
 
+pub fn prev_log_path() -> PathBuf {
+    log_dir().join(PREV_LOG_FILE)
+}
+
+pub fn stage_path() -> PathBuf {
+    log_dir().join(STAGE_FILE)
+}
+
 /// The flag file's path (in the save dir; a bare name on the web, where it
 /// is never read).
 pub fn flag_path() -> PathBuf {
@@ -158,14 +170,22 @@ pub fn start(log_dir: &Path) {
     #[cfg(not(target_arch = "wasm32"))]
     {
         let _ = LOG_DIR.set(log_dir.to_path_buf());
-        // (fresh log every startup: old sessions only bloat the file and
-        // confuse which run a log belongs to — user request 2026-12-19)
+        // Fresh log every startup, but rotate previous session first: a
+        // crash session's stage lines must survive the vendor recovery
+        // launch (user flagged 2026-12-19). Prev log beside current log.
+        let prev_stage = std::fs::read_to_string(stage_path()).unwrap_or_default();
+        let _ = std::fs::remove_file(prev_log_path());
+        let _ = std::fs::rename(log_path(), prev_log_path());
         let _ = std::fs::remove_file(log_path());
         if flagged_off() {
             return;
         }
         if let Err(e) = enable() {
             log::warn!("the diagnostic log could not be opened at {}: {e}", log_path().display());
+        }
+        log::info!("previous session log: {} (send both logs after a crash)", prev_log_path().display());
+        if !prev_stage.trim().is_empty() {
+            log::info!("previous custom driver stage marker: {}", prev_stage.trim());
         }
     }
     #[cfg(target_arch = "wasm32")]

@@ -52,6 +52,7 @@ fn android_main(android: AndroidApp) {
     }
     let files = android.external_data_path().unwrap_or_default();
     crate::filelog::start(&files);
+    std::env::set_var("OPENKUMITE_DRIVER_STAGE_FILE2", crate::filelog::stage_path());
     // (custom Vulkan driver: decide before any renderer exists; a marker
     // left by a crashed previous launch auto-disables it — custom_driver.rs)
     let internal = android.internal_data_path().unwrap_or_default();

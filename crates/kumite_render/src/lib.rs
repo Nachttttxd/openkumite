@@ -2828,6 +2828,19 @@ fn present_mode_for(vsync: bool, present_no_vsync: bool) -> wgpu::PresentMode {
     }
 }
 
+fn write_driver_stage(stage: &str) {
+    for key in ["OPENKUMITE_DRIVER_STAGE_FILE", "OPENKUMITE_DRIVER_STAGE_FILE2"] {
+        if let Ok(path) = std::env::var(key) {
+            if let Ok(mut f) = std::fs::File::create(&path) {
+                use std::io::Write as _;
+                let _ = writeln!(f, "{stage}");
+                let _ = f.flush();
+                let _ = f.sync_all();
+            }
+        }
+    }
+}
+
 impl Renderer {
     /// Create the renderer for a window (anything wgpu can make a surface from).
     #[cfg(not(target_arch = "wasm32"))]
@@ -2853,6 +2866,7 @@ impl Renderer {
         // (round 21: the heartbeat watchdog — start it first, so even a slow adapter request or
         // pipeline compile shows up as a named phase in logcat. It lives in the renderer.)
         let watchdog = watchdog::start(std::time::Duration::from_secs(2), |m| log::error!("watchdog: {m}"));
+        write_driver_stage("instance: wgpu instance created, requesting adapter");
         let adapter = instance
             .request_adapter(&wgpu::RequestAdapterOptions {
                 power_preference: wgpu::PowerPreference::HighPerformance,
@@ -2863,6 +2877,7 @@ impl Renderer {
             .await
             .context("no GPU adapter")?;
         let info = adapter.get_info();
+        write_driver_stage(&format!("adapter: name={:?} driver={:?} driver_info={:?} backend={:?}", info.name, info.driver, info.driver_info, info.backend));
         log::info!("GPU: {info:?}");
         // (custom driver proof: requested mode vs adapter/driver actually loaded)
         if let Ok(mode) = std::env::var("OPENKUMITE_DRIVER_MODE") {
@@ -5088,6 +5103,7 @@ impl Renderer {
             static CLEARED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
             if !CLEARED.swap(true, std::sync::atomic::Ordering::Relaxed) {
                 if let Ok(marker) = std::env::var("OPENKUMITE_DRIVER_MARKER") {
+                    write_driver_stage("first-frame: OK, clearing crash marker");
                     if std::fs::remove_file(&marker).is_ok() {
                         log::info!("custom driver: first frame OK, crash marker cleared");
                     }

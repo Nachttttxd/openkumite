@@ -199,11 +199,26 @@ unsafe fn load_android_entry() -> Result<ash::Entry, ash::LoadingError> {
         Ok("adrenotools") => match load_adrenotools_entry() {
             Ok(entry) => Ok(entry),
             Err(reason) => {
+                write_stage(&format!("fallback: {reason}"));
                 log::error!("custom driver: FALLBACK to system driver, reason: {reason}");
                 ash::Entry::load()
             }
         },
         _ => ash::Entry::load(),
+    }
+}
+
+#[cfg(target_os = "android")]
+fn write_stage(stage: &str) {
+    for key in ["OPENKUMITE_DRIVER_STAGE_FILE", "OPENKUMITE_DRIVER_STAGE_FILE2"] {
+        if let Ok(path) = std::env::var(key) {
+            if let Ok(mut f) = std::fs::File::create(&path) {
+                use std::io::Write as _;
+                let _ = writeln!(f, "{stage}");
+                let _ = f.flush();
+                let _ = f.sync_all();
+            }
+        }
     }
 }
 
@@ -241,6 +256,7 @@ unsafe fn load_adrenotools_entry() -> Result<ash::Entry, String> {
     let tmp_dir_s = slash(env("OPENKUMITE_DRIVER_TMP_DIR").unwrap_or_default());
     let lib_file = format!("{custom_dir_s}{custom_name_s}");
     log::info!("custom driver stage: hookLibDir={native_dir_s} customDriverDir={custom_dir_s} customDriverName={custom_name_s} tmpLibDir={tmp_dir_s} lib_file={lib_file} exists={}", std::path::Path::new(&lib_file).is_file());
+    write_stage(&format!("exists: lib_file={lib_file} exists={}", std::path::Path::new(&lib_file).is_file()));
     if !std::path::Path::new(&lib_file).is_file() {
         return Err(format!("driver file missing: {lib_file}"));
     }
@@ -253,20 +269,24 @@ unsafe fn load_adrenotools_entry() -> Result<ash::Entry, String> {
     let lib_path = format!("{native_dir_s}libadrenotools.so");
     let lib = libloading::Library::new(&lib_path)
         .map_err(|e| format!("dlopen {lib_path} failed: {e} dlerror={}", dlerror_string()))?;
+    write_stage(&format!("dlopen: libadrenotools OK {lib_path}"));
     log::info!("custom driver stage: libadrenotools dlopen OK {lib_path}");
     let open: libloading::Symbol<OpenLibVulkan> = lib.get(b"adrenotools_open_libvulkan\0")
         .map_err(|e| format!("dlsym adrenotools_open_libvulkan failed: {e} dlerror={}", dlerror_string()))?;
+    write_stage("handle: calling adrenotools_open_libvulkan");
     let handle = open(libc::RTLD_NOW, ADRENOTOOLS_DRIVER_CUSTOM,
         tmp_dir.as_ptr(), native_dir.as_ptr(), custom_dir.as_ptr(),
         custom_name.as_ptr(), core::ptr::null(), core::ptr::null_mut());
     if handle.is_null() {
         return Err(format!("adrenotools_open_libvulkan returned NULL dlerror={}", dlerror_string()));
     }
+    write_stage(&format!("handle: adrenotools_open_libvulkan OK {handle:p}"));
     log::info!("custom driver stage: adrenotools_open_libvulkan handle OK {handle:p}");
     let get_proc = libc::dlsym(handle, c"vkGetInstanceProcAddr".as_ptr());
     if get_proc.is_null() {
         return Err(format!("dlsym vkGetInstanceProcAddr failed dlerror={}", dlerror_string()));
     }
+    write_stage("gipa: vkGetInstanceProcAddr dlsym OK, using custom entry");
     log::info!("custom driver stage: vkGetInstanceProcAddr dlsym OK, using custom entry");
     core::mem::forget(lib);
     let static_fn = ash::StaticFn { get_instance_proc_addr: core::mem::transmute(get_proc) };
