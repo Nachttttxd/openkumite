@@ -7522,12 +7522,6 @@ impl App {
     }
 
     fn draw(&mut self) {
-        // Ledger 154: OKM1 pool P start (draw-prep); renderer
-        // closes it at encoder creation. Armed only, one load off.
-        #[cfg(not(target_arch = "wasm32"))]
-        if kumite_render::diag::okm1_probe_enabled() {
-            kumite_render::diag::record_okm1_prep_start(std::time::Instant::now());
-        }
         kumite_game::probe::draw_begin();
         self.debug.frame_tick();
         self.mirror_arena();
@@ -10185,32 +10179,21 @@ impl App {
                 let from_env = kumite_render::diag::PassToggles::from_env();
                 if from_env != kumite_render::diag::PassToggles::default() {
                     log::info!("kumite toggles from KUMITE_SKIP: {}", from_env.active_names().join(" "));
-                    // Ledger 156: requested source + effective state,
-                    // so an A/B log proves which config ran.
-                    log::info!("requested-toggles: source=KUMITE_SKIP config_valid=true");
-                    log::info!("{}", from_env.effective_line());
                     from_env
                 } else if let Some((path, text)) = read_config_file("kumite_skip.txt") {
                     match kumite_render::diag::PassToggles::parse(&text) {
                         Ok(parsed) => {
                             log::info!("kumite toggles from {}: {}", path.display(), if parsed.active_names().is_empty() { "(none)".to_string() } else { parsed.active_names().join(" ") });
-                            log::info!("requested-toggles: source={} words={:?} config_valid=true", path.display(), text.trim());
-                            log::info!("{}", parsed.effective_line());
                             parsed
                         }
                         Err(e) => {
                             log::warn!("kumite toggles from {}: {e}; nothing skipped", path.display());
-                            // Ledger 156: an invalid explicit config is
-                            // marked invalid in the log, never silently
-                            // indistinguishable from a valid X run.
-                            log::warn!("requested-toggles: source={} words={:?} config_valid=false error={e}", path.display(), text.trim());
                             kumite_render::diag::PassToggles::default()
                         }
                     }
                 } else {
                     let checked: Vec<String> = config_dirs().iter().map(|d| d.join("kumite_skip.txt").display().to_string()).collect();
                     log::info!("kumite toggles: no kumite_skip.txt found (checked {})", checked.join(", "));
-                    log::info!("requested-toggles: source=none config_valid=true");
                     kumite_render::diag::PassToggles::default()
                 }
             };
@@ -10479,11 +10462,6 @@ impl App {
             }
             WindowEvent::RedrawRequested if self.suspended => {}
             WindowEvent::RedrawRequested => {
-                // Ledger 154: OKM1 pool I start (input handling:
-                // resize, gamepad/keys, net poll, step count) —
-                // closed at sim start below; armed only.
-                #[cfg(not(target_arch = "wasm32"))]
-                let okm1_inp_start = kumite_render::diag::okm1_probe_enabled().then(std::time::Instant::now);
                 // the frame at the window's size: a mode change can come without its Resized (leaving an exclusive
                 // full screen, a window made at another size), and the frame would stay stretched at the old one
                 if let (Some(r), Some(w)) = (self.renderer.as_mut(), &self.window) {
@@ -10578,27 +10556,12 @@ impl App {
                     log::info!("{}", kumite_game::probe::baselines());
                 }
                 let step_start = Instant::now();
-                // Ledger 153: OKM1 pool C — bracket the fixed-step
-                // loop (rewind included: it is the step work that
-                // frame) only while okm1_probe + profiler armed it;
-                // disarmed is one relaxed atomic load, no clock read.
-                // The renderer consumes the interval at emit.
-                #[cfg(not(target_arch = "wasm32"))]
-                let okm1_sim_start = kumite_render::diag::okm1_probe_enabled().then(std::time::Instant::now);
-                #[cfg(not(target_arch = "wasm32"))]
-                if let (Some(inp), Some(sim)) = (okm1_inp_start, okm1_sim_start) {
-                    kumite_render::diag::record_okm1_input(inp, sim);
-                }
                 for _ in 0..steps {
                     if self.debug.rewinding {
                         self.rewind();
                     } else {
                         self.step();
                     }
-                }
-                #[cfg(not(target_arch = "wasm32"))]
-                if let Some(start) = okm1_sim_start {
-                    kumite_render::diag::record_okm1_sim(start, std::time::Instant::now());
                 }
                 if profiling {
                     let us = u64::try_from(step_start.elapsed().as_micros()).unwrap_or(u64::MAX);
