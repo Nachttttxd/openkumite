@@ -45,7 +45,8 @@ const STAGE: &str = "stage.txt";
 
 /// Synchronous stage marker: overwrite + fsync internal and beside-log
 /// copies at each stage, so the crash stage survives process death.
-pub fn write_stage(stage: &str) {
+pub fn write_stage_pub(stage: &str) { write_stage(stage); }
+fn write_stage(stage: &str) {
     for key in ["OPENKUMITE_DRIVER_STAGE_FILE", "OPENKUMITE_DRIVER_STAGE_FILE2"] {
         if let Ok(path) = std::env::var(key) {
             if let Ok(mut f) = std::fs::File::create(&path) {

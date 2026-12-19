@@ -57,6 +57,7 @@ fn android_main(android: AndroidApp) {
     // left by a crashed previous launch auto-disables it — custom_driver.rs)
     let internal = android.internal_data_path().unwrap_or_default();
     let native_lib_dir = java_string(&android, jni_str!("nativeLibDir")).map(PathBuf::from);
+    if let Some(n) = &native_lib_dir { std::env::set_var("OPENKUMITE_NATIVE_LIB_DIR", n); }
     let driver_notice = match custom_driver::prepare_load(&internal, native_lib_dir.as_deref(), Vendor::Unknown) {
         LoadPlan::System { notice } => notice,
         LoadPlan::Shim { info } => {
@@ -211,6 +212,40 @@ impl Root {
             }
             Now::Data(d) if d.play && !d.suspended => {
                 d.play = false;
+                if d.driver_dirty {
+                    d.driver_dirty = false;
+                    log::info!("custom driver apply: Play tapped, recreating Vulkan instance/adapter/renderer in-process (no restart)");
+                    custom_driver::write_stage_pub("apply: Play tapped, recreating renderer");
+                    let internal = d.internal.clone();
+                    let native = std::env::var_os("OPENKUMITE_NATIVE_LIB_DIR").map(PathBuf::from);
+                    match custom_driver::prepare_load(&internal, native.as_deref(), Vendor::Unknown) {
+                        LoadPlan::System { notice } => {
+                            for k in ["OPENKUMITE_DRIVER_MODE","OPENKUMITE_DRIVER_CUSTOM_DIR","OPENKUMITE_DRIVER_CUSTOM_NAME","OPENKUMITE_DRIVER_NATIVE_DIR","OPENKUMITE_DRIVER_TMP_DIR"] { std::env::remove_var(k); }
+                            log::info!("custom driver apply: system driver plan notice={notice:?}");
+                        }
+                        LoadPlan::Shim { info } | LoadPlan::AdrenoTools { info } => {
+                            log::info!("custom driver apply: loading {:?} on Play", info.name);
+                        }
+                    }
+                    if let Some(w) = d.window.clone() {
+                        let size = w.inner_size();
+                        d.egui = None;
+                        d.renderer = None;
+                        match Renderer::new(w.clone(), size.width, size.height) {
+                            Ok(r) => {
+                                d.egui = Some(EguiLayer::new(r.device(), r.overlay_format(), Some(&w)));
+                                d.renderer = Some(r);
+                                log::info!("custom driver apply: renderer recreated, entering game menu");
+                                custom_driver::write_stage_pub("apply: renderer recreated OK");
+                            }
+                            Err(e) => {
+                                log::error!("custom driver apply: renderer recreate failed: {e:#}");
+                                d.set_message(format!("Driver apply failed: {e:#}"));
+                                return;
+                            }
+                        }
+                    }
+                }
                 match game(&self.files) {
                     Ok(mut app) => {
                         if let (Some(w), Some(r)) = (d.window.take(), d.renderer.take()) {
@@ -294,6 +329,8 @@ struct Data {
     play: bool,
     /// Internal storage (the custom driver's home; never external).
     internal: PathBuf,
+    /// Driver imported/removed/re-enabled since renderer creation: Play recreates renderer.
+    driver_dirty: bool,
 }
 
 /// The copy as the activity tells it.
@@ -329,6 +366,7 @@ impl Data {
             picking: None,
             play: false,
             internal: std::env::var_os("OPENKUMITE_SAVE_DIR").map(PathBuf::from).unwrap_or_default(),
+            driver_dirty: false,
         }
     }
 
@@ -460,7 +498,7 @@ impl Data {
                     let api = java_int(android, jni_str!("sdkInt")).and_then(|v| u32::try_from(v).ok());
                     let vendor = self.renderer.as_ref().map(|r| Vendor::classify(r.adapter_name())).unwrap_or(Vendor::Unknown);
                     self.jobs.message = Some(match custom_driver::import(&src, &name, &self.internal, api, vendor) {
-                        Ok(info) => format!("Custom driver {} stored. Restart the game to apply it.", info.row_label()),
+                        Ok(info) => { self.driver_dirty = true; format!("Custom driver {} stored. Tap Play to apply it.", info.row_label()) }
                         Err(e) => e,
                     });
                     let _ = std::fs::remove_dir_all(self.internal.join("driver-incoming"));
@@ -505,12 +543,13 @@ impl Data {
                 Some(Command::PickDriver) => Some(PICK_DRIVER),
                 Some(Command::RemoveDriver) => {
                     custom_driver::remove(&self.internal);
-                    self.jobs.message = Some("Custom driver removed. The system driver loads from next launch.".into());
+                    self.driver_dirty = true;
+                    self.jobs.message = Some("Custom driver removed. Tap Play to apply the system driver.".into());
                     None
                 }
                 Some(Command::ReenableDriver) => {
                     self.jobs.message = Some(match custom_driver::reenable(&self.internal) {
-                        Some(info) => format!("Custom driver {} re-enabled. Restart the game to apply it.", info.row_label()),
+                        Some(info) => { self.driver_dirty = true; format!("Custom driver {} re-enabled. Tap Play to apply it.", info.row_label()) }
                         None => "No custom driver is stored.".into(),
                     });
                     None
