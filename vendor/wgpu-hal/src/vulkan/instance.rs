@@ -191,83 +191,83 @@ impl super::InstanceShared {
 }
 
 /// The Vulkan entry on Android, honoring OpenKumite's custom-driver env
-/// (see the call site). Falls back to the system driver on any failure.
+/// (see the call site). Falls back to the system driver on any failure,
+/// logging the exact stage/reason (never silent).
 #[cfg(target_os = "android")]
 unsafe fn load_android_entry() -> Result<ash::Entry, ash::LoadingError> {
     match std::env::var("OPENKUMITE_DRIVER_MODE").as_deref() {
-        Ok("shim") => {
-            if let Ok(shim) = std::env::var("OPENKUMITE_DRIVER_SHIM") {
-                if let Ok(entry) = ash::Entry::load_from(&shim) {
-                    return Ok(entry);
-                }
+        Ok("adrenotools") => match load_adrenotools_entry() {
+            Ok(entry) => Ok(entry),
+            Err(reason) => {
+                log::error!("custom driver: FALLBACK to system driver, reason: {reason}");
+                ash::Entry::load()
             }
-            ash::Entry::load()
-        }
-        Ok("adrenotools") => load_adrenotools_entry().or_else(|_| ash::Entry::load()),
+        },
         _ => ash::Entry::load(),
     }
 }
 
-/// Adreno custom driver through libadrenotools.
-///
-/// HOOK POINT — signature/flags below are from the libadrenotools public
-/// header as documented for emulator integration and MUST be verified
-/// against the exact bundled libadrenotools version before shipping:
-///   void *adrenotools_open_libvulkan(int dlopenMode, int featureFlags,
-///       const char *tmpLibDir, const char *hookLibDir,
-///       const char *customDriverDir, const char *customDriverName,
-///       const char *fileRedirectDir, void *userData);
-///   featureFlags: ADRENOTOOLS_DRIVER_CUSTOM (1 << 0, verified against priv.h @8fae8ce)
-/// It returns a handle to a private copy of the system Vulkan loader in its
-/// own linker namespace, with the custom driver handed to it as HAL;
-/// vkGetInstanceProcAddr is dlsym'd from that handle. Requires the
-/// adrenotools hook libraries extracted in nativeLibraryDir
-/// (extractNativeLibs="true" in the manifest = legacy packaging) and
-/// Android 9+ / arm64. The library and handle are leaked on purpose: the
-/// entry points must stay valid for the process lifetime.
 #[cfg(target_os = "android")]
-unsafe fn load_adrenotools_entry() -> Result<ash::Entry, ()> {
-    use std::ffi::CString;
-    const ADRENOTOOLS_DRIVER_CUSTOM: i32 = 1 << 0; // verified priv.h @8fae8ce (1<<1 is FILE_REDIRECT)
-    type OpenLibVulkan = unsafe extern "C" fn(
-        i32,
-        i32,
-        *const core::ffi::c_char,
-        *const core::ffi::c_char,
-        *const core::ffi::c_char,
-        *const core::ffi::c_char,
-        *const core::ffi::c_char,
-        *mut c_void,
-    ) -> *mut c_void;
-    let env = |k: &str| std::env::var(k).ok().and_then(|v| CString::new(v).ok());
-    let native_dir_raw = std::env::var("OPENKUMITE_DRIVER_NATIVE_DIR").map_err(|_| ())?;
-    // hookLibDir must be nativeLibraryDir; emulators pass it slash-terminated
-    let native_dir = CString::new(if native_dir_raw.ends_with('/') { native_dir_raw } else { format!("{native_dir_raw}/") }).map_err(|_| ())?;
-    let custom_dir = env("OPENKUMITE_DRIVER_CUSTOM_DIR").ok_or(())?;
-    let custom_name = env("OPENKUMITE_DRIVER_CUSTOM_NAME").ok_or(())?;
-    let tmp_dir = env("OPENKUMITE_DRIVER_TMP_DIR").unwrap_or_else(|| CString::new("").unwrap());
-    let _ = std::fs::create_dir_all(tmp_dir.to_string_lossy().as_ref());
-    let lib_path = format!("{}/libadrenotools.so", native_dir.to_string_lossy());
-    let lib = libloading::Library::new(&lib_path).map_err(|_| ())?;
-    let open: libloading::Symbol<OpenLibVulkan> = lib.get(b"adrenotools_open_libvulkan\0").map_err(|_| ())?;
-    let handle = open(
-        libc::RTLD_NOW,
-        ADRENOTOOLS_DRIVER_CUSTOM,
-        tmp_dir.as_ptr(),
-        native_dir.as_ptr(),
-        custom_dir.as_ptr(),
-        custom_name.as_ptr(),
-        core::ptr::null(),
-        core::ptr::null_mut(),
-    );
-    if handle.is_null() {
-        return Err(());
+fn dlerror_string() -> String {
+    unsafe {
+        let e = libc::dlerror();
+        if e.is_null() { "(no dlerror)".into() } else { core::ffi::CStr::from_ptr(e).to_string_lossy().into_owned() }
     }
+}
+
+/// Custom driver (Mali PanVK and Adreno Turnip alike) via libadrenotools.
+/// Verified against libadrenotools source @8fae8ce: driver.cpp does
+/// stat(std::string(customDriverDir) + customDriverName) with NO separator
+/// inserted, so customDriverDir MUST end in '/'; hookLibDir/tmpLibDir are
+/// slash-terminated too (harmless). ADRENOTOOLS_DRIVER_CUSTOM = 1<<0 only
+/// (1<<1 FILE_REDIRECT, 1<<2 GPU_MAPPING_IMPORT stay off). Returns a
+/// private system-loader handle; vkGetInstanceProcAddr is dlsym'd from it
+/// and wgpu uses that Entry, never the system load, on success.
+#[cfg(target_os = "android")]
+unsafe fn load_adrenotools_entry() -> Result<ash::Entry, String> {
+    use std::ffi::CString;
+    const ADRENOTOOLS_DRIVER_CUSTOM: i32 = 1 << 0;
+    type OpenLibVulkan = unsafe extern "C" fn(
+        i32, i32,
+        *const core::ffi::c_char, *const core::ffi::c_char,
+        *const core::ffi::c_char, *const core::ffi::c_char,
+        *const core::ffi::c_char, *mut c_void,
+    ) -> *mut c_void;
+    let slash = |v: String| if v.ends_with('/') { v } else { format!("{v}/") };
+    let env = |k: &str| std::env::var(k).map_err(|_| format!("env {k} missing"));
+    let native_dir_s = slash(env("OPENKUMITE_DRIVER_NATIVE_DIR")?);
+    let custom_dir_s = slash(env("OPENKUMITE_DRIVER_CUSTOM_DIR")?);
+    let custom_name_s = env("OPENKUMITE_DRIVER_CUSTOM_NAME")?;
+    let tmp_dir_s = slash(env("OPENKUMITE_DRIVER_TMP_DIR").unwrap_or_default());
+    let lib_file = format!("{custom_dir_s}{custom_name_s}");
+    log::info!("custom driver stage: hookLibDir={native_dir_s} customDriverDir={custom_dir_s} customDriverName={custom_name_s} tmpLibDir={tmp_dir_s} lib_file={lib_file} exists={}", std::path::Path::new(&lib_file).is_file());
+    if !std::path::Path::new(&lib_file).is_file() {
+        return Err(format!("driver file missing: {lib_file}"));
+    }
+    let _ = std::fs::create_dir_all(&tmp_dir_s);
+    let cstr = |v: &str| CString::new(v).map_err(|_| format!("NUL in path {v}"));
+    let native_dir = cstr(&native_dir_s)?;
+    let custom_dir = cstr(&custom_dir_s)?;
+    let custom_name = cstr(&custom_name_s)?;
+    let tmp_dir = cstr(&tmp_dir_s)?;
+    let lib_path = format!("{native_dir_s}libadrenotools.so");
+    let lib = libloading::Library::new(&lib_path)
+        .map_err(|e| format!("dlopen {lib_path} failed: {e} dlerror={}", dlerror_string()))?;
+    log::info!("custom driver stage: libadrenotools dlopen OK {lib_path}");
+    let open: libloading::Symbol<OpenLibVulkan> = lib.get(b"adrenotools_open_libvulkan\0")
+        .map_err(|e| format!("dlsym adrenotools_open_libvulkan failed: {e} dlerror={}", dlerror_string()))?;
+    let handle = open(libc::RTLD_NOW, ADRENOTOOLS_DRIVER_CUSTOM,
+        tmp_dir.as_ptr(), native_dir.as_ptr(), custom_dir.as_ptr(),
+        custom_name.as_ptr(), core::ptr::null(), core::ptr::null_mut());
+    if handle.is_null() {
+        return Err(format!("adrenotools_open_libvulkan returned NULL dlerror={}", dlerror_string()));
+    }
+    log::info!("custom driver stage: adrenotools_open_libvulkan handle OK {handle:p}");
     let get_proc = libc::dlsym(handle, c"vkGetInstanceProcAddr".as_ptr());
     if get_proc.is_null() {
-        return Err(());
+        return Err(format!("dlsym vkGetInstanceProcAddr failed dlerror={}", dlerror_string()));
     }
-    // Leaked: entry points must outlive the Entry (process lifetime).
+    log::info!("custom driver stage: vkGetInstanceProcAddr dlsym OK, using custom entry");
     core::mem::forget(lib);
     let static_fn = ash::StaticFn { get_instance_proc_addr: core::mem::transmute(get_proc) };
     Ok(ash::Entry::from_static_fn(static_fn))

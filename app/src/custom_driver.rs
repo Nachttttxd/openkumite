@@ -389,9 +389,9 @@ pub fn prepare_load(internal: &Path, native_lib_dir: Option<&Path>, device_vendo
     let _ = native_lib_dir;
     std::env::set_var("OPENKUMITE_DRIVER_MODE", "adrenotools");
     std::env::set_var("OPENKUMITE_DRIVER_NATIVE_DIR", &native);
-    std::env::set_var("OPENKUMITE_DRIVER_CUSTOM_DIR", dir.join("lib"));
+    std::env::set_var("OPENKUMITE_DRIVER_CUSTOM_DIR", format!("{}/", dir.join("lib").display())); // libadrenotools concatenates dir+name, slash required
     std::env::set_var("OPENKUMITE_DRIVER_CUSTOM_NAME", &info.library_name);
-    std::env::set_var("OPENKUMITE_DRIVER_TMP_DIR", internal.join("custom-driver-tmp"));
+    std::env::set_var("OPENKUMITE_DRIVER_TMP_DIR", format!("{}/", internal.join("custom-driver-tmp").display()));
     LoadPlan::AdrenoTools { info }
 }
 
