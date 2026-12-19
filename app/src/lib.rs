@@ -11346,25 +11346,35 @@ fn log_menu(ctx: &egui::Context, open: &mut bool, export_msg: &mut Option<String
             }
             if ui.button("Save to Downloads").clicked() {
                 crate::filelog::flush();
-                *export_msg = Some(match std::fs::read(crate::filelog::log_path()) {
-                    Ok(bytes) => match crate::android::save_to_downloads(crate::filelog::LOG_FILE, &bytes) {
-                        Some(path) => {
-                            // (round 27: a successful save used to write no log line — only a UI
-                            // label — so a tap that succeeded was invisible in the file. Log it,
-                            // so the next device log proves the save happened.)
-                            log::info!("log export: saved to Downloads ({path})");
-                            format!("saved to {path}")
+                // Save current log + previous (crash) log + driver stage marker
+                // together, so one tap exports the full crash evidence.
+                let mut parts: Vec<String> = Vec::new();
+                let files = [
+                    (crate::filelog::LOG_FILE, crate::filelog::log_path(), true),
+                    (crate::filelog::PREV_LOG_FILE, crate::filelog::prev_log_path(), false),
+                    (crate::filelog::STAGE_FILE, crate::filelog::stage_path(), false),
+                ];
+                for (name, path, required) in files {
+                    match std::fs::read(&path) {
+                        Ok(bytes) => match crate::android::save_to_downloads(name, &bytes) {
+                            Some(saved) => {
+                                log::info!("log export: saved to Downloads ({saved})");
+                                parts.push(format!("saved to {saved}"));
+                            }
+                            None => {
+                                log::error!("log export: save to Downloads failed for {name} (see the JNI error above, if any); the file is at {}", path.display());
+                                parts.push(format!("could not save {name} to Downloads \u{2014} it is at {}", path.display()));
+                            }
+                        },
+                        Err(e) if required => {
+                            parts.push(format!("no log file yet ({e}) \u{2014} turn logging on first"));
                         }
-                        None => {
-                            // (round 23: the save's failure used to leave nothing in the log file —
-                            // the JNI error above names the cause, but nothing tied it to this tap.
-                            // Log the tap, so the next failure is diagnosable from the file.)
-                            log::error!("log export: save to Downloads failed (see the JNI error above, if any); the log is at {}", crate::filelog::log_path().display());
-                            format!("could not save to Downloads — the log is at {}", crate::filelog::log_path().display())
+                        Err(_) => {
+                            log::info!("log export: {name} not present, skipped");
                         }
-                    },
-                    Err(e) => format!("no log file yet ({e}) — turn logging on first"),
-                });
+                    }
+                }
+                *export_msg = Some(parts.join("; "));
             }
             if let Some(msg) = export_msg.as_deref() {
                 ui.label(msg);
