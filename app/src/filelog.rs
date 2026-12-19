@@ -158,6 +158,9 @@ pub fn start(log_dir: &Path) {
     #[cfg(not(target_arch = "wasm32"))]
     {
         let _ = LOG_DIR.set(log_dir.to_path_buf());
+        // (fresh log every startup: old sessions only bloat the file and
+        // confuse which run a log belongs to — user request 2026-12-19)
+        let _ = std::fs::remove_file(log_path());
         if flagged_off() {
             return;
         }

@@ -252,6 +252,7 @@ impl Jobs {
             hovering: false,
             message: self.message.clone(),
             can,
+            driver: Default::default(),
         }
     }
 

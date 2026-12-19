@@ -162,7 +162,7 @@ struct Data {
 
 /// What the desktops can do on the Game data screen.
 #[cfg(not(target_arch = "wasm32"))]
-const CAN: Abilities = Abilities { quit: true, folders: false, copy: true, drop: true, import: None };
+const CAN: Abilities = Abilities { quit: true, folders: false, copy: true, drop: true, import: None, custom_driver: false };
 
 impl Data {
     fn new(root: &Path, window: Option<Arc<Window>>, renderer: Option<Renderer>) -> Self {

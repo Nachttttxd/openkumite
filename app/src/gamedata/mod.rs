@@ -88,6 +88,23 @@ pub struct Abilities {
     pub drop: bool,
     /// An extra row, platform's own (Android: a .zip; the browser: a folder kumite_converter wrote).
     pub import: Option<&'static str>,
+    /// A CUSTOM DRIVER row (Android only: a custom Vulkan driver package,
+    /// .zip/.adpkg.zip/.so; hidden on the desktops and in a browser).
+    pub custom_driver: bool,
+}
+
+/// The custom Vulkan driver as the screen shows it (Android; custom_driver.rs).
+#[derive(Clone, Debug, Default)]
+pub struct DriverView {
+    /// A driver is stored (enabled or not).
+    pub present: bool,
+    /// "Name vX" (or the library filename), when present.
+    pub label: String,
+    /// Stored but not loaded next launch (removed-for-next-launch is a full
+    /// delete; this is the crash auto-disable / manual disable state).
+    pub disabled: bool,
+    /// Auto-disabled because the previous launch crashed with it.
+    pub crash_disabled: bool,
 }
 
 /// The game data as the host knows it.
@@ -114,6 +131,8 @@ pub struct Status {
     /// A message for the player (a pick that failed, ...), until the next command.
     pub message: Option<String>,
     pub can: Abilities,
+    /// The custom driver (Android only; default elsewhere).
+    pub driver: DriverView,
 }
 
 /// What the player asked for.
@@ -142,11 +161,19 @@ pub enum Command {
     Copy(String),
     /// Make this game the main one (then start it, when it can).
     MainGame(Part),
+    /// Pick a custom driver package (.zip/.adpkg.zip/.so; Android).
+    PickDriver,
+    /// Delete the stored custom driver (system driver from next launch).
+    RemoveDriver,
+    /// Re-enable a crash-disabled custom driver (applies next launch).
+    ReenableDriver,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Page {
     Home,
+    /// The custom driver's page (Android only).
+    Driver,
     Game(Part),
     /// The removal's question: of the part, or of its optional part (an index of [`optional`]).
     Remove(Part, Option<usize>),
@@ -172,6 +199,10 @@ enum Act {
     DropPending,
     Seen,
     MainGame,
+    Driver,
+    PickDriver,
+    RemoveDriver,
+    ReenableDriver,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -555,6 +586,7 @@ impl Screen {
             let page = match self.page {
                 Page::Game(p) | Page::Remove(p, _) => Some(p),
                 Page::Home => rows.get(self.focus).and_then(|r| if let Act::Part(p) = r.act { Some(p) } else { None }),
+                Page::Driver => None,
             };
             // (a disc image's: not the arcade ROM set's part)
             let first = [Part::T3, Part::T2, Part::Cs].into_iter().find(|p| !status.parts[part_index(*p)].converted).unwrap_or(Part::T3);
@@ -637,6 +669,7 @@ impl Screen {
                 } else if status.job.is_none() && status.copy.is_none() {
                     match self.page {
                         Page::Home => {}
+                        Page::Driver => self.go(Page::Home, Some(Act::Driver), status),
                         Page::Game(p) => self.go(Page::Home, Some(Act::Part(p)), status),
                         Page::Remove(p, _) => self.go(Page::Game(p), None, status),
                     }
@@ -672,6 +705,7 @@ impl Screen {
                 self.go(Page::Game(p), None, status);
             }
             Act::Back => match self.page {
+                Page::Driver => self.go(Page::Home, Some(Act::Driver), status),
                 Page::Remove(p, _) => self.go(Page::Game(p), None, status),
                 Page::Game(p) => self.go(Page::Home, Some(Act::Part(p)), status),
                 Page::Home => {}
@@ -709,6 +743,13 @@ impl Screen {
                 self.commands.push(Command::Skip(p, skip));
             }
             Act::MainGame => self.commands.push(Command::MainGame(if status.main == Part::T3 { Part::Ttt } else { Part::T3 })),
+            Act::Driver => self.go(Page::Driver, None, status),
+            Act::PickDriver => self.commands.push(Command::PickDriver),
+            Act::RemoveDriver => {
+                self.commands.push(Command::RemoveDriver);
+                self.go(Page::Home, Some(Act::Driver), status);
+            }
+            Act::ReenableDriver => self.commands.push(Command::ReenableDriver),
             Act::Seen => {
                 self.log = false;
                 self.commands.push(Command::Seen);
@@ -779,6 +820,17 @@ impl Screen {
                 if let Some(label) = status.can.import {
                     v.push(row(label, !busy && !picking && !status.loading, Act::Import));
                 }
+                if status.can.custom_driver {
+                    let d = &status.driver;
+                    let (text, right) = if d.crash_disabled {
+                        ("CUSTOM DRIVER".to_string(), ("CRASHED — DISABLED".to_string(), RED))
+                    } else if d.present {
+                        ("CUSTOM DRIVER".to_string(), (d.label.to_uppercase(), if d.disabled { ORANGE } else { GREEN }))
+                    } else {
+                        ("CUSTOM DRIVER".to_string(), ("SYSTEM (DEFAULT)".to_string(), GREY))
+                    };
+                    v.push(Row { text, on: !busy && !picking && !status.loading, act: Act::Driver, right: Some(right) });
+                }
                 v.push(row("PLAY", status.playable && !busy, Act::Play));
                 if status.can.quit {
                     v.push(row("QUIT", !busy, Act::Quit));
@@ -812,6 +864,18 @@ impl Screen {
                 v
             }
             Page::Remove(p, k) => vec![row("REMOVE", !busy, Act::Remove(p, k)), row("KEEP IT", true, Act::Back)],
+            Page::Driver => {
+                let d = &status.driver;
+                let mut v = vec![row(if d.present { "CHOOSE ANOTHER DRIVER" } else { "CHOOSE DRIVER (.ZIP/.ADPKG.ZIP/.SO)" }, !busy && !picking, Act::PickDriver)];
+                if d.crash_disabled || d.disabled {
+                    v.push(row("RE-ENABLE DRIVER", !busy, Act::ReenableDriver));
+                }
+                if d.present {
+                    v.push(row("REMOVE DRIVER", !busy, Act::RemoveDriver));
+                }
+                v.push(row("BACK", true, Act::Back));
+                v
+            }
         }
     }
 
@@ -845,6 +909,7 @@ impl Screen {
         } else {
             match self.page {
                 Page::Home => "GAME DATA",
+                Page::Driver => "CUSTOM DRIVER",
                 Page::Game(p) => part_title(p),
                 Page::Remove(..) => "REMOVE?",
             }
@@ -939,6 +1004,16 @@ impl Screen {
                         say(&painter, &mut y, "Looking at the game data…", small, WHITE);
                     } else if status.main == Part::Ttt && status.parts[part_index(Part::Ttt)].converted && !status.playable {
                         say(&painter, &mut y, &format!("{NOT_YET}."), small, ORANGE);
+                    }
+                }
+                Page::Driver => {
+                    let d = &status.driver;
+                    if d.crash_disabled {
+                        say(&painter, &mut y, &format!("{} crashed last start — disabled. The system driver is in use.", d.label), small + 2.0, RED);
+                    } else if d.present {
+                        say(&painter, &mut y, &format!("Stored: {}. It loads when the game next starts; if it crashes, it is disabled automatically and the system driver boots.", d.label), small, WHITE);
+                    } else {
+                        say(&painter, &mut y, "The system Vulkan driver is in use. A custom driver package (.zip, .adpkg.zip or .so — Turnip for Adreno, PanVK for Mali) can be stored here; it applies at next launch and is disabled automatically if it crashes.", small, GREY);
                     }
                 }
                 Page::Game(p) => {

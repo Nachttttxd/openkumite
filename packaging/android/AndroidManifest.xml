@@ -9,6 +9,9 @@
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
     <uses-feature android:name="android.hardware.gamepad" android:required="false" />
+    <!-- extractNativeLibs=true (below) is legacy packaging: native libs (the driver
+         shim, libadrenotools hooks) extract to nativeLibraryDir, which custom-driver
+         loading requires (hookLibDir) -->
     <application android:label="OpenKumite" android:icon="@mipmap/icon"
         android:extractNativeLibs="true" android:isGame="true" android:appCategory="game"
         android:theme="@android:style/Theme.DeviceDefault.NoActionBar.Fullscreen">

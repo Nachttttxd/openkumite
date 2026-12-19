@@ -36,9 +36,17 @@ public class OpenKumiteActivity extends NativeActivity {
     public volatile long importDone, importTotal;
     public volatile String importError;
 
+    /** The custom driver pick, read by android.rs: 0 none, 1 copying, 2 done
+     *  (driverName: the file's display name, copied to files/driver-incoming/),
+     *  3 failed (driverError says why). Internal storage only: a driver must
+     *  be loaded from app-private storage, never external. */
+    public volatile int driverState;
+    public volatile String driverName;
+    public volatile String driverError;
+
     /** What pick() picks: a folder kumite_converter wrote (manifest.json), a .zip, the folder of a disc image (its
      *  files: DISC_FILES), the Half-Life folder (its levels and textures: .bsp, .wad). */
-    public static final int CONVERTED = 0, ZIP = 1, DISC = 2, GAME = 3;
+    public static final int CONVERTED = 0, ZIP = 1, DISC = 2, GAME = 3, DRIVER = 4;
     /** A disc image's files, in every format the converters read (ok_converter_common's disc module). */
     private static final String[] DISC_FILES = {".cue", ".bin", ".iso", ".chd", ".ccd", ".img", ".mds", ".mdf", ".ecm", ".pbp", ".wav",
         ".zip", ".7z", ".tar", ".gz", ".tgz", ".xz", ".txz", ".zst", ".tzst"};
@@ -70,8 +78,17 @@ public class OpenKumiteActivity extends NativeActivity {
     public void pick(final int what) {
         runOnUiThread(() -> {
             picking = what;
-            Intent i = what == ZIP ? new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("application/zip")
-                : new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
+            Intent i;
+            if (what == DRIVER) {
+                // a driver package: .zip/.adpkg.zip (application/zip) or a raw
+                // .so (usually application/octet-stream); android.rs validates
+                i = new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*")
+                    .putExtra(Intent.EXTRA_MIME_TYPES, new String[] {"application/zip", "application/octet-stream"});
+            } else if (what == ZIP) {
+                i = new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("application/zip");
+            } else {
+                i = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
+            }
             try {
                 startActivityForResult(i, PICK);
             } catch (ActivityNotFoundException e) {
@@ -85,12 +102,44 @@ public class OpenKumiteActivity extends NativeActivity {
         importState = 0;
     }
 
+    /** From the game: the driver pick's outcome seen. */
+    public void driverSeen() {
+        driverState = 0;
+    }
+
+    /** This device's Android API level (a driver's minApi is checked against it). */
+    public int sdkInt() {
+        return android.os.Build.VERSION.SDK_INT;
+    }
+
+    /** Where the APK's native libraries were extracted (the driver shim and
+     *  any libadrenotools hook libraries live there). */
+    public String nativeLibDir() {
+        return getApplicationInfo().nativeLibraryDir;
+    }
+
     @Override
     protected void onActivityResult(final int request, int result, Intent data) {
         super.onActivityResult(request, result, data);
-        if (request != PICK || result != RESULT_OK || data == null || data.getData() == null || importState == 1) return;
+        if (request != PICK || result != RESULT_OK || data == null || data.getData() == null || importState == 1 || driverState == 1) return;
         final int what = picking;
         final Uri uri = data.getData();
+        if (what == DRIVER) {
+            driverName = null;
+            driverError = null;
+            driverState = 1;
+            new Thread(() -> {
+                try {
+                    driverName = copyDriver(uri);
+                    driverState = 2;
+                } catch (Exception e) {
+                    String m = e.getMessage();
+                    driverError = m != null && m.startsWith("That ") ? m : "The driver file could not be copied: " + e + ". Try again.";
+                    driverState = 3;
+                }
+            }, "driver-import").start();
+            return;
+        }
         importDone = 0;
         importTotal = 0;
         importError = null;
@@ -107,6 +156,34 @@ public class OpenKumiteActivity extends NativeActivity {
                 fail(m != null && (m.startsWith("That ") || m.startsWith("Not enough")) ? m : "The copy stopped: " + e + ". Try again.");
             }
         }, "import").start();
+    }
+
+    /** The picked driver file copied, as one file, into internal storage
+     *  (files/driver-incoming/<display name>); returns the display name.
+     *  Validation (format, arch, vendor, minApi) is android.rs's job. */
+    private String copyDriver(Uri uri) throws IOException {
+        ContentResolver cr = getContentResolver();
+        String name = null;
+        long size = -1;
+        try (Cursor c = cr.query(uri, new String[] { OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE }, null, null, null)) {
+            if (c != null && c.moveToFirst()) {
+                name = c.getString(0);
+                size = c.getLong(1);
+            }
+        }
+        if (name == null || name.isEmpty()) throw new IOException("That file has no name the game can use.");
+        // a bare filename only: the display name is not a path
+        name = name.replace('/', '_').replace('\\', '_');
+        if (size > 64L * 1024 * 1024) throw new IOException("That file is too big for a driver (limit 64 MB).");
+        File dir = new File(getFilesDir(), "driver-incoming");
+        delete(dir);
+        if (!dir.mkdirs()) throw new IOException("That file could not be copied.");
+        File to = new File(dir, name);
+        try (InputStream in = cr.openInputStream(uri)) {
+            if (in == null) throw new IOException("That file could not be read.");
+            copy(in, to, new byte[1 << 20], false);
+        }
+        return name;
     }
 
     private static boolean isDiscFile(String lower) {

@@ -36,7 +36,7 @@ impl Part {
 
 /// What the browser can do on the Game data screen: copy the log; files dropped on the page; a folder kumite_converter
 /// wrote taken as it is.
-const CAN: Abilities = Abilities { quit: false, folders: false, copy: true, drop: true, import: Some("USE A CONVERTED FOLDER") };
+const CAN: Abilities = Abilities { quit: false, folders: false, copy: true, drop: true, import: Some("USE A CONVERTED FOLDER"), custom_driver: false };
 
 pub struct WebHost {
     last: Value,

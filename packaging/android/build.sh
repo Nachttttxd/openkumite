@@ -20,16 +20,38 @@ trap 'rm -rf "$tmp"' EXIT
 mkdir -p "$tmp/res/mipmap" "$tmp/apk/lib/arm64-v8a" "$target/android"
 cp packaging/web/icon-192.png "$tmp/res/mipmap/icon.png"
 cp "$target/aarch64-linux-android/release/libopenkumite.so" "$tmp/apk/lib/arm64-v8a/"
-# PanVK test: bundle PanVK v1.7.0 + loader shim (wgpu-hal loads libpanvkshim.so on Android)
-curl -sL -o "$tmp/panvk.zip" https://github.com/JimVulkan/mali-panvk/releases/download/v1.7.0/mali-panvk-27.0.0-devel-r11.zip
-echo "fb2ddaa2456988e458fc39ece5ede507729c22f138477f481e185d38596b8dc3  $tmp/panvk.zip" | sha256sum -c -
-unzip -o -q "$tmp/panvk.zip" libvulkan_panfrost.so -d "$tmp/apk/lib/arm64-v8a/"
-"$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android26-clang" -shared -fPIC -O2 -Wl,-soname,libpanvkshim.so -Wl,-rpath,'$ORIGIN' -o "$tmp/apk/lib/arm64-v8a/libpanvkshim.so" packaging/android/panvk_shim.c -L"$tmp/apk/lib/arm64-v8a" -l:libvulkan_panfrost.so
+# custom Vulkan driver (custom_driver.rs): the generalized shim wgpu-hal
+# loads by absolute path on the Mali route; it dlopens the imported ICD named
+# in driver.conf (internal storage), falling back to the system driver
+"$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android26-clang" -shared -fPIC -O2 \
+    -Wl,-soname,libokdrivershim.so -Wl,-rpath,'$ORIGIN' \
+    -o "$tmp/apk/lib/arm64-v8a/libokdrivershim.so" packaging/android/ok_driver_shim.c -ldl
+# libadrenotools (BSD-2-Clause, packaging/android/ADRENOTOOLS_LICENSE.txt):
+# the custom-driver loader for BOTH Turnip (Adreno) and PanVK (Mali) —
+# plain dlopen of an ICD is blocked by Android linker namespaces (proven
+# 2026-12-19). Pinned bylaws/libadrenotools 8fae8ce, built shared so the
+# hook libraries extract beside libopenkumite.so in nativeLibraryDir.
+git clone --quiet https://github.com/bylaws/libadrenotools "$tmp/libadrenotools"
+git -C "$tmp/libadrenotools" checkout --quiet 8fae8ce
+git -C "$tmp/libadrenotools" submodule update --init --recursive --quiet
+cmake -S "$tmp/libadrenotools" -B "$tmp/adrenotools-build" -G Ninja \
+    -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_HOME/build/cmake/android.toolchain.cmake" \
+    -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-28 \
+    -DBUILD_SHARED_LIBS=ON -DCMAKE_BUILD_TYPE=Release >/dev/null
+cmake --build "$tmp/adrenotools-build" -j"$(nproc)" >/dev/null
+for lib in libadrenotools.so libhook_impl.so libmain_hook.so libfile_redirect_hook.so libgsl_alloc_hook.so; do
+    found=$(find "$tmp/adrenotools-build" -name "$lib" | head -1)
+    [ -n "$found" ] || { echo "missing $lib from libadrenotools build"; exit 1; }
+    cp "$found" "$tmp/apk/lib/arm64-v8a/"
+done
+mkdir -p "$tmp/apk/assets/licenses"
+cp packaging/android/ADRENOTOOLS_LICENSE.txt "$tmp/apk/assets/licenses/libadrenotools.txt"
+echo "bundled libadrenotools hook libraries"
 "$tools/aapt2" compile --dir "$tmp/res" -o "$tmp/res.zip"
 "$tools/aapt2" link -o "$tmp/base.apk" --manifest packaging/android/AndroidManifest.xml -I "$platform" -R "$tmp/res.zip"
 javac -nowarn --release 17 -classpath "$platform" -d "$tmp/classes" packaging/android/OpenKumiteActivity.java
 "$tools/d8" --min-api 26 --lib "$platform" --output "$tmp/apk" $(find "$tmp/classes" -name '*.class')
-(cd "$tmp/apk" && zip -q -r ../base.apk lib classes.dex)
+(cd "$tmp/apk" && zip -q -r ../base.apk lib classes.dex assets)
 "$tools/zipalign" -f -p 4 "$tmp/base.apk" "$tmp/aligned.apk"
 # the release key (ANDROID_KEYSTORE, its ANDROID_KEYSTORE_PASSWORD and ANDROID_KEY_ALIAS: a release's APK updates an
 # installed one only when signed by the same key), else the SDK's debug key (made if missing)

@@ -7,9 +7,10 @@
 //! the app's internal folder; the log in logcat (tag `openkumite`) and, when logging is on, in the file
 //! `openkumite-log.txt` in the app's files folder (filelog.rs), which the LOG button's menu can copy to Downloads.
 
+use crate::custom_driver::{self, LoadPlan, Vendor};
 use crate::dataui::Jobs;
 use crate::debug::EguiLayer;
-use crate::gamedata::{Abilities, Command, Screen};
+use crate::gamedata::{Abilities, Command, DriverView, Screen};
 use crate::packs::Part;
 use crate::App;
 use jni::objects::{JObject, JString};
@@ -51,10 +52,28 @@ fn android_main(android: AndroidApp) {
     }
     let files = android.external_data_path().unwrap_or_default();
     crate::filelog::start(&files);
+    // (custom Vulkan driver: decide before any renderer exists; a marker
+    // left by a crashed previous launch auto-disables it — custom_driver.rs)
+    let internal = android.internal_data_path().unwrap_or_default();
+    let native_lib_dir = java_string(&android, jni_str!("nativeLibDir")).map(PathBuf::from);
+    let driver_notice = match custom_driver::prepare_load(&internal, native_lib_dir.as_deref(), Vendor::Unknown) {
+        LoadPlan::System { notice } => notice,
+        LoadPlan::Shim { info } => {
+            log::info!("custom driver via shim: {:?} (log GPU line proves the loaded driver)", info.name);
+            None
+        }
+        LoadPlan::AdrenoTools { info } => {
+            log::info!("custom driver via libadrenotools: {:?} (log GPU line proves the loaded driver)", info.name);
+            None
+        }
+    };
     // (a copy cut off when the process ended: nothing copies it now)
     let _ = std::fs::remove_dir_all(files.join("assets.part"));
     let _ = std::fs::remove_dir_all(files.join("import.part"));
     let mut root = Root { now: Now::Data(Box::new(Data::new(&files, None, None))), android: android.clone(), files };
+    if let Some(notice) = driver_notice {
+        root.data_message(notice);
+    }
     if crate::packs::activate(&root.files.join("assets")).ready() {
         match game(&root.files) {
             Ok(app) => root.now = Now::Game(app),
@@ -272,6 +291,8 @@ struct Data {
     picking: Option<Part>,
     /// Start the game (the data converted, or the player back to it).
     play: bool,
+    /// Internal storage (the custom driver's home; never external).
+    internal: PathBuf,
 }
 
 /// The copy as the activity tells it.
@@ -287,14 +308,27 @@ struct Import {
 const PICK_ZIP: i32 = 1;
 const PICK_DISC: i32 = 2;
 const PICK_GAME: i32 = 3;
+/// A custom driver package (.zip/.adpkg.zip/.so): copied by the activity
+/// into internal storage (driver-incoming/), imported by custom_driver.rs.
+const PICK_DRIVER: i32 = 4;
 
 /// What Android can do on the Game data screen: folders picked (the system's picker), a .zip imported.
-const CAN: Abilities = Abilities { quit: false, folders: true, copy: false, drop: false, import: Some("IMPORT A .ZIP") };
+const CAN: Abilities = Abilities { quit: false, folders: true, copy: false, drop: false, import: Some("IMPORT A .ZIP"), custom_driver: true };
 
 impl Data {
     fn new(files: &Path, window: Option<Arc<Window>>, renderer: Option<Renderer>) -> Self {
         let egui = renderer.as_ref().map(|r| EguiLayer::new(r.device(), r.overlay_format(), window.as_deref()));
-        Self { window, renderer, egui, suspended: false, jobs: Jobs::new(&files.join("assets")), screen: Screen::new(), picking: None, play: false }
+        Self {
+            window,
+            renderer,
+            egui,
+            suspended: false,
+            jobs: Jobs::new(&files.join("assets")),
+            screen: Screen::new(),
+            picking: None,
+            play: false,
+            internal: std::env::var_os("OPENKUMITE_SAVE_DIR").map(PathBuf::from).unwrap_or_default(),
+        }
     }
 
     fn set_message(&mut self, m: String) {
@@ -415,7 +449,32 @@ impl Data {
             }
             _ => {}
         }
+        // (a custom driver package picked: the activity copied it into
+        // internal storage; validate + store it here, plain reason on error)
+        if let Some(d) = driver_pick(android) {
+            match d {
+                DriverPick::Done(name) => {
+                    java(android, |env, a| env.call_method(a, jni_str!("driverSeen"), jni_sig!("()V"), &[]).map(|_| ()));
+                    let src = self.internal.join("driver-incoming").join(&name);
+                    let api = java_int(android, jni_str!("sdkInt")).and_then(|v| u32::try_from(v).ok());
+                    let vendor = self.renderer.as_ref().map(|r| Vendor::classify(r.adapter_name())).unwrap_or(Vendor::Unknown);
+                    self.jobs.message = Some(match custom_driver::import(&src, &name, &self.internal, api, vendor) {
+                        Ok(info) => format!("Custom driver {} stored. Restart the game to apply it.", info.row_label()),
+                        Err(e) => e,
+                    });
+                    let _ = std::fs::remove_dir_all(self.internal.join("driver-incoming"));
+                }
+                DriverPick::Failed(e) => {
+                    java(android, |env, a| env.call_method(a, jni_str!("driverSeen"), jni_sig!("()V"), &[]).map(|_| ()));
+                    self.jobs.message = Some(e);
+                }
+            }
+        }
         let mut status = self.jobs.status(CAN);
+        status.driver = match custom_driver::stored(&self.internal) {
+            Some(info) => DriverView { present: true, label: info.row_label(), disabled: info.disabled, crash_disabled: info.crash_disabled },
+            None => DriverView::default(),
+        };
         status.picking = self.picking;
         status.copy = now.filter(|i| i.state == 1).map(|i| (i.done.max(0) as u64, i.total.max(0) as u64));
         let (Some(egui), Some(r)) = (self.egui.as_mut(), self.renderer.as_mut()) else { return };
@@ -440,6 +499,19 @@ impl Data {
                 }
                 Some(Command::Play) if self.jobs.state.playable() && !self.jobs.busy() => {
                     self.play = true;
+                    None
+                }
+                Some(Command::PickDriver) => Some(PICK_DRIVER),
+                Some(Command::RemoveDriver) => {
+                    custom_driver::remove(&self.internal);
+                    self.jobs.message = Some("Custom driver removed. The system driver loads from next launch.".into());
+                    None
+                }
+                Some(Command::ReenableDriver) => {
+                    self.jobs.message = Some(match custom_driver::reenable(&self.internal) {
+                        Some(info) => format!("Custom driver {} re-enabled. Restart the game to apply it.", info.row_label()),
+                        None => "No custom driver is stored.".into(),
+                    });
                     None
                 }
                 _ => None,
@@ -507,6 +579,50 @@ fn java<T>(android: &AndroidApp, f: impl FnOnce(&mut jni::Env, &JObject) -> jni:
         result
     });
     out.map_err(|e| log::error!("JNI: {e}")).ok()
+}
+
+/// The driver pick as the activity tells it (None: nothing picked / copying).
+enum DriverPick {
+    Done(String),
+    Failed(String),
+}
+
+fn driver_pick(android: &AndroidApp) -> Option<DriverPick> {
+    java(android, |env, a| {
+        let state = env.get_field(a, jni_str!("driverState"), jni_sig!("I"))?.i()?;
+        let text = |env: &mut jni::Env, name| -> jni::errors::Result<Option<String>> {
+            let v = env.get_field(a, name, jni_sig!("Ljava/lang/String;"))?.l()?;
+            if v.is_null() {
+                Ok(None)
+            } else {
+                Ok(Some(env.cast_local::<JString>(v)?.try_to_string(env)?))
+            }
+        };
+        Ok(match state {
+            2 => text(env, jni_str!("driverName"))?.map(DriverPick::Done),
+            3 => Some(DriverPick::Failed(text(env, jni_str!("driverError"))?.unwrap_or_else(|| "The driver file could not be copied.".into()))),
+            _ => None,
+        })
+    })
+    .flatten()
+}
+
+/// A String the activity returns (nativeLibDir), None when it cannot be asked.
+fn java_string(android: &AndroidApp, method: &'static jni::strings::JNIStr) -> Option<String> {
+    java(android, |env, a| {
+        let v = env.call_method(a, method, jni_sig!("()Ljava/lang/String;"), &[])?.l()?;
+        if v.is_null() {
+            Ok(None)
+        } else {
+            Ok(Some(env.cast_local::<JString>(v)?.try_to_string(env)?))
+        }
+    })
+    .flatten()
+}
+
+/// An int the activity returns (sdkInt).
+fn java_int(android: &AndroidApp, method: &'static jni::strings::JNIStr) -> Option<i32> {
+    java(android, |env, a| env.call_method(a, method, jni_sig!("()I"), &[])?.i())
 }
 
 /// Save `bytes` as `name` in the public Downloads folder (round 22, Job 0):
