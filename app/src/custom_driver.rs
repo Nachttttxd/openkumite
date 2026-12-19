@@ -61,7 +61,7 @@ pub fn write_stage(stage: &str) {
 
 fn read_stage(internal: &Path) -> String {
     std::fs::read_to_string(driver_dir(internal).join(STAGE))
-        .or_else(|_| std::env::var("OPENKUMITE_DRIVER_STAGE_FILE2").and_then(std::fs::read_to_string))
+        .or_else(|_| std::env::var("OPENKUMITE_DRIVER_STAGE_FILE2").map_err(std::io::Error::other).and_then(std::fs::read_to_string))
         .unwrap_or_default()
 }
 
