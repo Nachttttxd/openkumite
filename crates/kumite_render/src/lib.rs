@@ -2821,6 +2821,13 @@ impl SpinBinder {
 /// `present_no_vsync` A/B override forcing `AutoNoVsync`. Toggle off
 /// returns exactly the old vsync ternary.
 fn present_mode_for(vsync: bool, present_no_vsync: bool) -> wgpu::PresentMode {
+    // Custom driver (Turnip): AutoVsync/FIFO acquire can stall on WSI fence;
+    // init picks Mailbox/Immediate from surface caps into env, honor it here.
+    match std::env::var("OPENKUMITE_PRESENT_MODE").as_deref() {
+        Ok("mailbox") => return wgpu::PresentMode::Mailbox,
+        Ok("immediate") => return wgpu::PresentMode::Immediate,
+        _ => {}
+    }
     if present_no_vsync || !vsync {
         wgpu::PresentMode::AutoNoVsync
     } else {
@@ -2921,6 +2928,19 @@ impl Renderer {
             Some(surface) => {
                 let mut c = surface.get_default_config(&adapter, width, height).context("surface not supported by the adapter")?;
                 c.present_mode = wgpu::PresentMode::AutoVsync;
+                if std::env::var_os("OPENKUMITE_DRIVER_MODE").is_some() {
+                    let caps = surface.get_capabilities(&adapter);
+                    log::info!("custom driver present: caps modes={:?} formats={:?}", caps.present_modes, caps.formats);
+                    if caps.present_modes.contains(&wgpu::PresentMode::Mailbox) {
+                        c.present_mode = wgpu::PresentMode::Mailbox;
+                        std::env::set_var("OPENKUMITE_PRESENT_MODE", "mailbox");
+                    } else if caps.present_modes.contains(&wgpu::PresentMode::Immediate) {
+                        c.present_mode = wgpu::PresentMode::Immediate;
+                        std::env::set_var("OPENKUMITE_PRESENT_MODE", "immediate");
+                    }
+                    c.desired_maximum_frame_latency = 1;
+                    log::info!("custom driver present: chosen mode={:?} latency={}", c.present_mode, c.desired_maximum_frame_latency);
+                }
                 // allow copying window frames back (screenshots), when the surface supports it
                 if surface.get_capabilities(&adapter).usages.contains(wgpu::TextureUsages::COPY_SRC) {
                     c.usage |= wgpu::TextureUsages::COPY_SRC;
