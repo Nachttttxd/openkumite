@@ -217,9 +217,6 @@ struct WriteCounts {
     texture_rects: AtomicU64,
     mip_rebuilds: AtomicU64,
     mip_levels: AtomicU64,
-    mip_gen_textures: AtomicU64,
-    mip_gen_levels: AtomicU64,
-    mip_gen_bytes: AtomicU64,
     spin_skipped: AtomicU64,
     bone_skipped: AtomicU64,
     bone_queued: AtomicU64,
@@ -243,7 +240,6 @@ struct WriteCounts {
     sub_empty: AtomicU64,
     sub_total_us: AtomicU64,
     sub_max_us: AtomicU64,
-    sub_hist: [AtomicU64; 5],
     fin_finishes: AtomicU64,
     fin_total_us: AtomicU64,
     fin_max_us: AtomicU64,
@@ -290,9 +286,6 @@ impl WriteCounts {
             texture_rects: AtomicU64::new(0),
             mip_rebuilds: AtomicU64::new(0),
             mip_levels: AtomicU64::new(0),
-            mip_gen_textures: AtomicU64::new(0),
-            mip_gen_levels: AtomicU64::new(0),
-            mip_gen_bytes: AtomicU64::new(0),
             spin_skipped: AtomicU64::new(0),
             bone_skipped: AtomicU64::new(0),
             bone_queued: AtomicU64::new(0),
@@ -316,7 +309,6 @@ impl WriteCounts {
             sub_empty: AtomicU64::new(0),
             sub_total_us: AtomicU64::new(0),
             sub_max_us: AtomicU64::new(0),
-            sub_hist: std::array::from_fn(|_| AtomicU64::new(0)),
             fin_finishes: AtomicU64::new(0),
             fin_total_us: AtomicU64::new(0),
             fin_max_us: AtomicU64::new(0),
@@ -666,71 +658,17 @@ struct Globals {
     fog_line: [f32; 4],
     // x 1: the 3D pass on the frame's sRGB bytes (Camera::gamma); y 1: an arcade scene (Camera::sky_scene)
     gamma: [f32; 4],
-    // Eddy's grass: the first corner (x, z), a cell (x, z); corners a row, rows, the lattice's height (m), 1 when on
-    // (each corner's move is StageArrays::grass)
+    // Eddy's grass: the first corner (x, z), a cell (x, z); corners a row, rows, the lattice's height (m), 1 when on;
+    // each corner's move (m)
     grass_grid: [f32; 4],
     grass_info: [f32; 4],
+    grass: [[f32; 4]; GRASS],
     // OpenKumite's enhancements: x 1 soft shadows
     enhance: [f32; 4],
-    // Tekken 3's floor colours: the grid's centre (x, z), its tile, the PS1's line in pixels (0: off)
-    // (the colours are StageArrays::floor_shades)
+    // Tekken 3's floor colours: the grid's centre (x, z), its tile, the PS1's line in pixels (0: off); the colours
+    // (Camera::floor_shades)
     floor_grid: [f32; 4],
-}
-
-/// Ledger 148: the two large vertex-only arrays split out of [`Globals`]
-/// (5,856 B -> Globals 736 B + StageArrays 5,120 B) into group 0 binding 1,
-/// mirroring ledger 141's bones split: a second large uniform block is the
-/// remaining Adreno 619 (#418) suspect after derivatives (ledger 147).
-/// Vertex visibility only: grass is read in `grass_move`, floor_shades in
-/// `static_vertex`, both vertex paths.
-#[repr(C)]
-#[derive(Clone, Copy, Pod, Zeroable)]
-struct StageArrays {
-    grass: [[f32; 4]; GRASS],
     floor_shades: [[f32; 4]; 31],
-}
-
-/// Ledger 155: one-shot sentinel over the StageArrays endpoints
-/// (grass first/last, floor_shades first/last scalar) through the
-/// production buffer + a separate diagnostic compute bind group.
-/// PASS kills gross endpoint offset/stride mismatch only; middle
-/// elements can still be wrong (escalate to a visual sentinel then).
-#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-const GLOBALS_SENTINEL_EXPECTED: [i32; 4] = [101, 211, 307, 401];
-#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-const GLOBALS_SENTINEL_POISON: i32 = -777;
-#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-const GLOBALS_SENTINEL_WGSL: &str = r#"
-struct StageArrays {
-    grass: array<vec4<f32>, 289>,
-    floor_shades: array<vec4<f32>, 31>,
-};
-@group(0) @binding(0) var<uniform> stage_arrays: StageArrays;
-@group(0) @binding(1) var<storage, read_write> sentinel_out: array<i32, 4>;
-@compute @workgroup_size(1)
-fn main() {
-    sentinel_out[0] = i32(stage_arrays.grass[0].x);
-    sentinel_out[1] = i32(stage_arrays.grass[288].x);
-    sentinel_out[2] = i32(stage_arrays.floor_shades[0].x);
-    sentinel_out[3] = i32(stage_arrays.floor_shades[30].w);
-}
-"#;
-
-#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-fn globals_sentinel_arrays() -> StageArrays {
-    let mut arrays = StageArrays { grass: [[0.0; 4]; GRASS], floor_shades: [[0.0; 4]; 31] };
-    arrays.grass[0][0] = GLOBALS_SENTINEL_EXPECTED[0] as f32;
-    arrays.grass[GRASS - 1][0] = GLOBALS_SENTINEL_EXPECTED[1] as f32;
-    arrays.floor_shades[0][0] = GLOBALS_SENTINEL_EXPECTED[2] as f32;
-    arrays.floor_shades[30][3] = GLOBALS_SENTINEL_EXPECTED[3] as f32;
-    arrays
-}
-
-/// A dispatched sentinel awaiting its async map (ledger 155).
-#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-struct GlobalsSentinelPending {
-    staging: wgpu::Buffer,
-    mapped: Arc<std::sync::Mutex<Option<bool>>>,
 }
 
 /// Eddy's grass lattice's corners at most (17 x 17).
@@ -895,16 +833,6 @@ impl Default for RenderSettings {
 /// The 3D scene's own target when the render scale is not 1 or it is anti-aliased: colour (with a non-sRGB view for
 /// the HUD drawn under the fighters), depth, and the bind group the final pass samples it through.
 /// The glow's targets at half the scene's size: its picture and the blur's (and their bind groups), the depth.
-/// Ledger 149: the glow's post pipelines (blurs x/y, adds frame/gamma),
-/// made lazily on the first glow frame with [`Renderer::glow_pipes`] —
-/// strict skip: with glow never wanted, no glow pipeline is created at
-/// all (Manus count on public main: 63 off / 96 on; this tree's larger
-/// `Pipes` sets make it 207 off / 310 on — see ledger149 notes).
-struct GlowPipelines {
-    blur: [wgpu::RenderPipeline; 2],
-    add: [wgpu::RenderPipeline; 2],
-}
-
 struct Glow {
     size: [u32; 2],
     views: [wgpu::TextureView; 2],
@@ -931,9 +859,9 @@ pub struct SkinnedModel {
     /// `layers[0]`, additive ones to `layers[1]`, then ordinary ones.
     blend_from: u32,
     layers: [u32; 2],
-    /// The skinning matrices (ledger 164): one read-only storage buffer of
-    /// `MAX_BONES` matrices, group 2 binding 0 (a uniform array on wasm/WebGL2).
-    bones: wgpu::Buffer,
+    /// The skinning matrices, split lo/hi (ledger 141, `BONES_SPLIT`): two uniform
+    /// buffers, group 2 bindings 0 and 2, each under 6 KB for the Adreno 619.
+    bones: [wgpu::Buffer; 2],
     bones_group: wgpu::BindGroup,
     texture: Arc<Texture>,
     /// The shadow mesh (vertices, indices, count), on the same bones.
@@ -948,7 +876,7 @@ pub struct SkinnedModel {
     /// Round 31: the exact bone bytes last sent (or queued) for this model,
     /// for the unchanged skip. `None` until the first write, which is always
     /// direct. Disjoint from `set_fill`'s last bone: updates write at most
-    /// `MAX_BONES - 1` matrices (all but the last).
+    /// `MAX_BONES - 1` matrices (all of lo, all but the last of hi).
     last_bones: std::sync::Mutex<Option<Vec<u8>>>,
     /// Drawn with the stage, before the overlay's under part (Tekken Tag's arenas' people farther than the HUD's
     /// depth, 1 m behind the farther fighter, 0x3C0098: the HUD covers them).
@@ -1956,13 +1884,6 @@ fn strip_cell_culled(m: &StaticMesh, cull: &cell_cull::PreparedFrameCull) -> boo
     cull.off(m.bounds, m.cell_span)
 }
 
-/// Ledger 144: whether the main-pass loose-mesh cell cull applies to a mesh.
-/// Pure filter decision (order preservation: culling only removes draws, never
-/// reorders); sky, late/first, batched and non-main blends are untouched.
-fn loose_cull_applies(is_statics: bool, blend: u8, late: bool, first: bool, batched: bool) -> bool {
-    is_statics && matches!(blend, 0 | 4 | 5) && !late && !first && !batched
-}
-
 /// (Round 54, ChatGPT strips-pass job.) Find a strip batch beginning at `strip_index`
 /// using the batches' strictly increasing start indices (`strip_batch::build` flushes
 /// disjoint runs in ascending strip order). `cursor` advances past batches the strip
@@ -2177,15 +2098,25 @@ impl StaticMesh {
 }
 
 /// Tekken Tag's fighters with swaying nodes skin on up to 160 (Law's sleeves: nodes 134-147; Lei's coat: 159), and
-/// the last one is the model's light 2. Ledger 164: the shader holds them in one read-only
-/// storage buffer (`bones`, group 2 binding 0) instead of uniform arrays — ledger 141's
-/// 81+80 uniform split did not fix the Adreno 619's exploding skinned geometry (upstream
-/// issue #418, still present on ledger 143 with Tekken 3 joints <19, so the hi half was
-/// never indexed), leaving dynamic uniform-array indexing in the vertex shader as the
-/// suspect form on its 2022 Vulkan driver. Wasm/WebGL2 has no vertex storage buffers, so
-/// there the same buffer is a uniform array (10,304 bytes, inside WebGL2's 16 KB block
-/// limit) and the shader declaration is rewritten to match (`Renderer::new`).
+/// the last one is the model's light 2. Ledger 141: the shader holds them as two uniform arrays
+/// (`bones_lo`/`bones_hi`, group 2 bindings 0 and 2) instead of one 161-entry, 10,304-byte
+/// array — each half is under 6 KB, for the Adreno 619's suspected large-uniform-block bug
+/// (upstream issue #418: skinned geometry exploding while stage/HUD stayed intact). Still
+/// within WebGL2's 16 KB per block, and one extra vertex uniform block is well inside its
+/// limits, so the WebGL path is unchanged in kind.
 pub const MAX_BONES: usize = 161;
+/// Bones in the lo half (binding 0); the hi half (binding 2) holds the rest. 81 x 64 =
+/// 5,184 bytes and 80 x 64 = 5,120 bytes, both under the suspected ~6 KB threshold.
+const BONES_SPLIT: usize = 81;
+const BONES_HI: usize = MAX_BONES - BONES_SPLIT;
+const _: () = assert!(BONES_SPLIT * 64 < 6 * 1024 && BONES_HI * 64 < 6 * 1024, "each bones half under 6 KB");
+
+/// Split one model's bone bytes (matrices in joint order) at the lo/hi boundary: the
+/// first chunk lands in `bones[0]`, the second in `bones[1]`, each at offset 0. Either
+/// chunk is empty when the model has no bones in that half.
+fn bone_chunks(bytes: &[u8]) -> (&[u8], &[u8]) {
+    bytes.split_at(bytes.len().min(BONES_SPLIT * 64))
+}
 
 /// The scratch pool's buffers are rewritten in place via `queue.write_buffer` when a slot is
 /// reused (round 19): without COPY_DST wgpu validation fails — "Usage flags
@@ -2196,9 +2127,6 @@ pub const MAX_BONES: usize = 161;
 const SCRATCH_USAGE: wgpu::BufferUsages = wgpu::BufferUsages::VERTEX.union(wgpu::BufferUsages::COPY_DST);
 
 /// The final pass: the scene's target stretched over the window (a full-screen triangle).
-/// Ledger 157: explicit LOD 0 everywhere (scene/glow targets are mip_level_count 1,
-/// so identical output) — no implicit-LOD derivatives in the post passes either,
-/// closing the ledger147 BLIT/glow caveat always-on, not just under the toggle.
 const BLIT_WGSL: &str = "
 @group(0) @binding(0) var tex: texture_2d<f32>;
 @group(0) @binding(1) var samp: sampler;
@@ -2210,21 +2138,21 @@ struct Out { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
     o.uv = uv;
     return o;
 }
-@fragment fn fs(i: Out) -> @location(0) vec4<f32> { return textureSampleLevel(tex, samp, i.uv, 0.0); }
+@fragment fn fs(i: Out) -> @location(0) vec4<f32> { return textureSample(tex, samp, i.uv); }
 // the glow (OpenKumite's): the added light past a quarter (not a floor's faint gloss) blurred along x, then y (9 taps
 // 1.5 texels apart, gaussian), then added to the scene
 fn blur(uv: vec2<f32>, dir: vec2<f32>, cut: f32) -> vec4<f32> {
     let px = 1.5 * dir / vec2<f32>(textureDimensions(tex));
     let w = array(0.227, 0.194, 0.121, 0.054, 0.016);
-    var c = max(textureSampleLevel(tex, samp, uv, 0.0) - cut, vec4(0.0)) * w[0];
+    var c = max(textureSample(tex, samp, uv) - cut, vec4(0.0)) * w[0];
     for (var k = 1; k < 5; k++) {
-        c += (max(textureSampleLevel(tex, samp, uv + px * f32(k), 0.0) - cut, vec4(0.0)) + max(textureSampleLevel(tex, samp, uv - px * f32(k), 0.0) - cut, vec4(0.0))) * w[k];
+        c += (max(textureSample(tex, samp, uv + px * f32(k)) - cut, vec4(0.0)) + max(textureSample(tex, samp, uv - px * f32(k)) - cut, vec4(0.0))) * w[k];
     }
     return c;
 }
 @fragment fn fs_blur_x(i: Out) -> @location(0) vec4<f32> { return blur(i.uv, vec2(1.0, 0.0), 0.25); }
 @fragment fn fs_blur_y(i: Out) -> @location(0) vec4<f32> { return blur(i.uv, vec2(0.0, 1.0), 0.0); }
-@fragment fn fs_glow(i: Out) -> @location(0) vec4<f32> { return vec4(textureSampleLevel(tex, samp, i.uv, 0.0).rgb * 0.8, 0.0); }
+@fragment fn fs_glow(i: Out) -> @location(0) vec4<f32> { return vec4(textureSample(tex, samp, i.uv).rgb * 0.8, 0.0); }
 ";
 /// The glow's picture (its half-resolution targets).
 const GLOW: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
@@ -2258,47 +2186,17 @@ fn visible_shadow(shadow: Option<Shadow>) -> Option<Shadow> {
     shadow.filter(|s| s.toward.y > 0.01 && s.alpha.is_none_or(|alpha| alpha > 0.0))
 }
 
-/// The group-0 globals layout's entries (ledgers 148/159): `g` (binding 0,
-/// vertex+fragment) and `stage_arrays` (binding 1, VERTEX only — grass and
-/// floor_shades are read only on vertex paths), built once and shared as
-/// `bones_bind_group_layout_entries` is, so the reflection test can assert
-/// the layout visibility matches the stages that actually reach each
-/// binding instead of a device finding out. Binding 1 keeps its
-/// min_binding_size; binding 0 keeps None (layout unchanged from ledger 148).
-fn globals_bind_group_layout_entries() -> [wgpu::BindGroupLayoutEntry; 2] {
-    [
-        wgpu::BindGroupLayoutEntry {
-            binding: 0,
-            visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-            ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
-            count: None,
-        },
-        wgpu::BindGroupLayoutEntry {
-            binding: 1,
-            visibility: wgpu::ShaderStages::VERTEX,
-            ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: std::num::NonZeroU64::new(std::mem::size_of::<StageArrays>() as u64) },
-            count: None,
-        },
-    ]
-}
-
-/// The group-2 bones layout's entry (ledger 164): the shader's `bones` storage
-/// buffer (group 2 binding 0, `shader.wgsl`), built once and shared as
+/// The group-2 bones layout's entries (ledger 141): the shader's `bones_lo`/`bones_hi`
+/// uniforms (group 2 bindings 0 and 2, `shader.wgsl`), built once and shared as
 /// `spin_bind_group_layout_entries` is, so the WGSL test can assert the layout matches the
-/// shader's binding table instead of a device finding out. On wasm it is a uniform
-/// buffer instead (WebGL2 has no vertex storage buffers; the shader declaration is
-/// rewritten to `var<uniform>` there).
-fn bones_bind_group_layout_entries() -> [wgpu::BindGroupLayoutEntry; 1] {
-    [wgpu::BindGroupLayoutEntry {
-        binding: 0,
+/// shader's binding table instead of a device finding out.
+fn bones_bind_group_layout_entries() -> [wgpu::BindGroupLayoutEntry; 2] {
+    [0, 2].map(|binding| wgpu::BindGroupLayoutEntry {
+        binding,
         visibility: wgpu::ShaderStages::VERTEX,
-        ty: wgpu::BindingType::Buffer {
-            ty: if cfg!(target_arch = "wasm32") { wgpu::BufferBindingType::Uniform } else { wgpu::BufferBindingType::Storage { read_only: true } },
-            has_dynamic_offset: false,
-            min_binding_size: std::num::NonZeroU64::new((MAX_BONES * 64) as u64),
-        },
+        ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
         count: None,
-    }]
+    })
 }
 
 /// The group-2 spin layout's entries (round 11): the shader's `spin` uniform (group 2 binding 1,
@@ -2318,61 +2216,6 @@ fn spin_bind_group_layout_entries() -> [wgpu::BindGroupLayoutEntry; 1] {
 /// Mipmapped textures' levels: the texels and three halvings (more would blend an atlas's parts together).
 const MIPS: u32 = 4;
 
-/// Ledger 146: levels generated for a texture under the mipmaps setting or
-/// the texture_mips toggle (1 = no chain). Capped by MIPS and by size.
-fn mip_levels_for(width: u32, height: u32, generate: bool) -> u32 {
-    if generate {
-        MIPS.min(32 - width.max(height).leading_zeros())
-    } else {
-        1
-    }
-}
-
-/// Ledger 146 fix: `texture_filtered`'s full chain (down to 1x1, as the
-/// extra levels always had), but only when generating — the mipmaps
-/// setting or the texture_mips toggle. Off means level 0 alone, so the
-/// A/B control generates no mips on any upload path.
-fn filtered_mip_levels(width: u32, height: u32, generate: bool) -> u32 {
-    if generate {
-        32 - width.max(height).leading_zeros()
-    } else {
-        1
-    }
-}
-
-/// Ledger 146 counters: extra texel bytes of levels 1..levels (each
-/// halved, at least 1), shared by both upload paths.
-fn mip_extra_bytes(width: u32, height: u32, levels: u32) -> u64 {
-    let (mut w, mut h, mut extra) = (width, height, 0u64);
-    for _ in 1..levels {
-        w = (w / 2).max(1);
-        h = (h / 2).max(1);
-        extra += u64::from(w) * u64::from(h) * 4;
-    }
-    extra
-}
-
-#[cfg(test)]
-mod mip_levels_tests {
-    use super::{filtered_mip_levels, mip_extra_bytes, mip_levels_for};
-    #[test]
-    fn chain_only_when_generating() {
-        assert_eq!(mip_levels_for(256, 256, false), 1);
-        assert_eq!(mip_levels_for(256, 256, true), 4);
-        assert_eq!(mip_levels_for(2, 2, true), 2);
-        assert_eq!(mip_levels_for(1, 1, true), 1);
-        assert_eq!(mip_levels_for(1024, 8, true), 4);
-        // texture_filtered: full chain when generating, none when off
-        assert_eq!(filtered_mip_levels(256, 256, false), 1);
-        assert_eq!(filtered_mip_levels(256, 256, true), 9);
-        assert_eq!(filtered_mip_levels(1024, 8, true), 11);
-        assert_eq!(filtered_mip_levels(1, 1, true), 1);
-        assert_eq!(mip_extra_bytes(256, 256, 1), 0);
-        assert_eq!(mip_extra_bytes(256, 256, 4), (128 * 128 + 64 * 64 + 32 * 32) * 4);
-        assert_eq!(mip_extra_bytes(3, 5, 3), 12); // 1x2 + 1x1 texels
-    }
-}
-
 pub struct Renderer {
     /// What the window surfaces are made with (Android makes its window again after the background).
     instance: wgpu::Instance,
@@ -2389,8 +2232,6 @@ pub struct Renderer {
     frame_format: wgpu::TextureFormat,
     depth: wgpu::TextureView,
     globals: wgpu::Buffer,
-    /// Ledger 148: StageArrays uniform (group 0 binding 1).
-    stage_arrays: wgpu::Buffer,
     globals_group: wgpu::BindGroup,
     texture_layout: wgpu::BindGroupLayout,
     bones_layout: wgpu::BindGroupLayout,
@@ -2409,26 +2250,16 @@ pub struct Renderer {
     sampler_aniso: [wgpu::Sampler; 2],
     /// Linear, and trilinear 16x anisotropic, both clamped both ways: Tekken Tag's pictures the GS clamps.
     sampler_clamped: [wgpu::Sampler; 2],
-    /// Ledger 146 texture_mips: trilinear, anisotropy 1, LOD clamped to the
-    /// generated chain; addressing (repeat/clamp, repeat/repeat, clamp/clamp)
-    /// matching the aniso/clamped filtered groups it replaces.
-    sampler_mip: [wgpu::Sampler; 3],
     /// The scene's upscale (nearest: a lower resolution shows its pixels) and downscale (linear) to the window.
     blit_nearest: wgpu::Sampler,
     blit_linear: wgpu::Sampler,
     blit_pipeline: wgpu::RenderPipeline,
-    /// The glow ([`RenderSettings::glow`]): its post pipelines (ledger 149:
-    /// made when first wanted, never eagerly), the 3D pass's pipelines for
-    /// its picture (made when first wanted), its targets.
-    glow_pipelines: Option<GlowPipelines>,
-    /// Makes [`Renderer::glow_pipelines`] on the first glow frame.
-    make_glow_pipelines: Box<dyn Fn() -> GlowPipelines>,
+    /// The glow ([`RenderSettings::glow`]): its blurs (x, y), its adding into the scene (the frame's format, its
+    /// plain one), the 3D pass's pipelines for its picture (made when first wanted), its targets.
+    glow_blur: [wgpu::RenderPipeline; 2],
+    glow_add: [wgpu::RenderPipeline; 2],
     glow_pipes: Option<Pipes>,
     glow: Option<Glow>,
-    /// Ledger 160: set once `set_settings` has run — the first call applies
-    /// saved settings at startup and must not prewarm glow (strict skip);
-    /// a later glow false->true menu toggle prewarms off the gameplay frame.
-    settings_applied: bool,
     settings: RenderSettings,
     /// Diagnostics for a device bisect run (round 12): passes to skip ([`diag::PassToggles`]) and
     /// per-phase timings ([`diag::FrameProfiler`]). Default: nothing skipped, no profiler — the
@@ -2468,40 +2299,6 @@ pub struct Renderer {
     /// counts what it drops.
     last_would_cull: (u32, u32),
     submit_split: SubmitSplit,
-    /// Ledger 150 frame-gap median rings + previous frame end (present_probe only).
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    gap_probe: diag::FrameGapProbe,
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    last_frame_end: Option<std::time::Instant>,
-    /// Ledger 152 OKM1 emit state (okm1_probe + profiler only):
-    /// frame counter, pending records awaiting GPU merge keyed by
-    /// gpu_timing frame id. Bounded pending (8). Epoch + app sim
-    /// interval are shared via diag (ledger 153).
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    okm1_frame: u64,
-    /// Ledger 163: pending keyed by (session gen, gpu serial).
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    okm1_pending: Vec<(u64, u64, diag::Okm1Record)>,
-    /// Ledger 163: latched session gen + armed state; a change at
-    /// frame start resets prev_t1/pending (stale counted).
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    okm1_gen: u64,
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    okm1_armed: bool,
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    okm1_counters: diag::Okm1Counters,
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    okm1_counters_logged: diag::Okm1Counters,
-    /// Ledger 152 P0: previous frame's t1; the OKM1 envelope is the
-    /// full frame period [prev_t1, t1), not the render call alone
-    /// (GPU main anchored at pres_s otherwise starts before t0 and
-    /// the parser residual goes invalid-negative).
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    okm1_prev_t1: Option<i64>,
-    /// Ledger 155 globals sentinel: pending readback + one-shot latch.
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    globals_sentinel_pending: Option<GlobalsSentinelPending>,
-    globals_sentinel_done: bool,
     prep_visible_split: PrepVisibleSplit,
     strip_cull_split: StripCullSplit,
     shadow_scissor_split: ShadowScissorSplit,
@@ -2516,12 +2313,7 @@ pub struct Renderer {
     /// blending and modulation happen on them as on the PS2's GS ([`Camera::gamma`]).
     pipes: [Pipes; 2],
     /// Makes [`Renderer::pipes`] for a format and a sample count.
-    make_pipes: Box<dyn Fn(wgpu::TextureFormat, u32, bool) -> Pipes>,
-    /// Ledger 158: the adreno_deriv_safe value the live pipes/glow_pipes
-    /// were built with. Frame start asserts it equals the toggle snapshot;
-    /// set_toggles builds replacements first and swaps only on success, so
-    /// a failed build reverts to the old pipes and the old flag together.
-    pipes_deriv_safe: bool,
+    make_pipes: Box<dyn Fn(wgpu::TextureFormat, u32) -> Pipes>,
     /// The sample counts the scene can be drawn with (1, and 2 or 4 where the GPU has them).
     msaa_ok: Vec<u32>,
     /// Smooth motion ([`Renderer::set_motion`]): the game's step and the share of the next gone; the camera's step,
@@ -3072,9 +2864,7 @@ impl Renderer {
             .context("no GPU adapter")?;
         let info = adapter.get_info();
         log::info!("GPU: {info:?}");
-        // (custom driver proof: which mode was requested vs the adapter/
-        // driver string actually loaded above — a log decides custom vs
-        // vendor, same rule as the PanVK tests)
+        // (custom driver proof: requested mode vs adapter/driver actually loaded)
         if let Ok(mode) = std::env::var("OPENKUMITE_DRIVER_MODE") {
             log::info!(
                 "custom driver: mode={mode} loaded adapter={:?} driver={:?} driver_info={:?} backend={:?}",
@@ -3155,19 +2945,19 @@ impl Renderer {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        // Ledger 148: StageArrays (grass + floor_shades, 5,120 B) in its own
-        // vertex-only uniform at group 0 binding 1; Globals drops to 736 B.
-        let stage_arrays = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("stage arrays"),
-            size: std::mem::size_of::<StageArrays>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
+        let globals_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("globals"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
+                count: None,
+            }],
         });
-        let globals_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("globals"), entries: &globals_bind_group_layout_entries() });
         let globals_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("globals"),
             layout: &globals_layout,
-            entries: &[wgpu::BindGroupEntry { binding: 0, resource: globals.as_entire_binding() }, wgpu::BindGroupEntry { binding: 1, resource: stage_arrays.as_entire_binding() }],
+            entries: &[wgpu::BindGroupEntry { binding: 0, resource: globals.as_entire_binding() }],
         });
         let texture_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("texture"),
@@ -3249,22 +3039,6 @@ impl Renderer {
                 ..Default::default()
             })
         });
-        let sampler_mip =
-            [(wgpu::AddressMode::Repeat, wgpu::AddressMode::ClampToEdge), (wgpu::AddressMode::Repeat, wgpu::AddressMode::Repeat), (wgpu::AddressMode::ClampToEdge, wgpu::AddressMode::ClampToEdge)]
-                .map(|(address_mode_u, address_mode_v)| {
-                    device.create_sampler(&wgpu::SamplerDescriptor {
-                        label: Some("mip trilinear"),
-                        address_mode_u,
-                        address_mode_v,
-                        mag_filter: wgpu::FilterMode::Linear,
-                        min_filter: wgpu::FilterMode::Linear,
-                        mipmap_filter: wgpu::MipmapFilterMode::Linear,
-                        lod_min_clamp: 0.0,
-                        lod_max_clamp: (MIPS - 1) as f32,
-                        anisotropy_clamp: 1,
-                        ..Default::default()
-                    })
-                });
         let blit_nearest = device.create_sampler(&wgpu::SamplerDescriptor { label: Some("blit nearest"), ..Default::default() });
         let blit_linear =
             device.create_sampler(&wgpu::SamplerDescriptor { label: Some("blit linear"), mag_filter: wgpu::FilterMode::Linear, min_filter: wgpu::FilterMode::Linear, ..Default::default() });
@@ -3318,14 +3092,10 @@ impl Renderer {
                 &post_counts,
             )
         };
-        // Ledger 149: no eager glow pipelines — `post` moves into the lazy
-        // glow factory below (after `gamma` is known).
+        let glow_blur = ["fs_blur_x", "fs_blur_y"].map(|fs| post(fs, GLOW, None));
         // shortcut: WebGL 2 (GLSL ES 3.0) has no noperspective, so there Tekken 3's floor shade is interpolated with
         // perspective; the w trick (shade * w and w, divided per pixel) would match it, if WebGL ever needs it exact
         let source = include_str!("shader.wgsl");
-        // Ledger 164: wasm/WebGL2 has no vertex storage buffers — the bones declaration
-        // becomes a uniform array there (the layout entry and buffer usage follow suit).
-        let source = if cfg!(target_arch = "wasm32") { source.replace("var<storage, read> bones", "var<uniform> bones") } else { source.to_string() };
         let source = if cfg!(target_arch = "wasm32") && info.backend == wgpu::Backend::Gl { source.replace("@interpolate(linear) ", "").into() } else { source.into() };
         let shader = create_shader_module_counted(&device, "openkumite", source, &shader_module_counts);
         let layout = |groups: &[Option<&wgpu::BindGroupLayout>]| device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: None, bind_group_layouts: groups, immediate_size: 0 });
@@ -3415,7 +3185,7 @@ impl Renderer {
             .to_vec();
         // the 3D pass's pipelines for a colour target format and a sample count (kept: anti-aliasing changes it)
         let (dev, reload_layout, blit_shader, pipe_counts) = (device.clone(), blit_layout.clone(), blit_shader.clone(), pipeline_counts.clone());
-        let make_pipes = move |format: wgpu::TextureFormat, samples: u32, deriv_safe: bool| -> Pipes {
+        let make_pipes = move |format: wgpu::TextureFormat, samples: u32| -> Pipes {
             let device = &dev;
             let skin_vb = [wgpu::VertexBufferLayout { array_stride: std::mem::size_of::<SkinVertex>() as u64, step_mode: wgpu::VertexStepMode::Vertex, attributes: &skin_attrs }];
             let static_vb = [wgpu::VertexBufferLayout { array_stride: std::mem::size_of::<StaticVertex>() as u64, step_mode: wgpu::VertexStepMode::Vertex, attributes: &static_attrs }];
@@ -3432,11 +3202,6 @@ impl Renderer {
                 // anti-aliased, the cut-outs' edges as coverage (the alpha itself not written); not the backdrops'
                 // (fs_unlit: their half-transparent texels' edges would show as lines)
                 let coverage = samples > 1 && matches!(fs, "fs_lit" | "fs_static" | "fs_lit_slim");
-                // Ledger 147/158: override constants are always passed
-                // explicitly (0.0/1.0), never left to the WGSL defaults,
-                // so a pipeline's derivative behaviour is in its cache
-                // key and cannot drift if a default ever changes.
-                let constants: [(&str, f64); 2] = [("coverage", f64::from(coverage)), ("adreno_deriv_safe", f64::from(deriv_safe))];
                 create_render_pipeline_counted(
                     device,
                     &wgpu::RenderPipelineDescriptor {
@@ -3455,7 +3220,7 @@ impl Renderer {
                         fragment: Some(wgpu::FragmentState {
                             module: &shader,
                             entry_point: Some(fs),
-                            compilation_options: wgpu::PipelineCompilationOptions { constants: &constants, ..Default::default() },
+                            compilation_options: wgpu::PipelineCompilationOptions { constants: if coverage { &[("coverage", 1.0)] } else { &[] }, ..Default::default() },
                             targets: &[Some(wgpu::ColorTargetState { format, blend, write_mask: if coverage { wgpu::ColorWrites::COLOR } else { wgpu::ColorWrites::ALL } })],
                         }),
                         multiview_mask: None,
@@ -3737,19 +3502,10 @@ impl Renderer {
         let gamma = if plain == config.format || config.view_formats.contains(&plain) { plain } else { frame_format };
         // (round 21: the pipeline compile is a constant-cost ANR candidate — a large WGSL module
         // across dozens of pipelines is slow on a Mali driver — so it runs inside a named phase)
-        let pipes = watchdog::scope("make-pipes", || [make_pipes(frame_format, 1, false), make_pipes(gamma, 1, false)]);
+        let pipes = watchdog::scope("make-pipes", || [make_pipes(frame_format, 1), make_pipes(gamma, 1)]);
         let add = wgpu::BlendComponent { src_factor: wgpu::BlendFactor::One, dst_factor: wgpu::BlendFactor::One, operation: wgpu::BlendOperation::Add };
         let keep = wgpu::BlendComponent { src_factor: wgpu::BlendFactor::Zero, dst_factor: wgpu::BlendFactor::One, operation: wgpu::BlendOperation::Add };
-        // Ledger 149: the glow post pipelines compile on the first glow
-        // frame (in `glow_target`), not at startup — strict skip when glow
-        // is off / never eligible.
-        let make_glow_pipelines = move || {
-            // Ledger 160: when gamma == frame_format the two add pipelines
-            // would be descriptor-identical — compile one, clone the handle.
-            let add0 = post("fs_glow", frame_format, Some(wgpu::BlendState { color: add, alpha: keep }));
-            let add1 = if gamma == frame_format { add0.clone() } else { post("fs_glow", gamma, Some(wgpu::BlendState { color: add, alpha: keep })) };
-            GlowPipelines { blur: ["fs_blur_x", "fs_blur_y"].map(|fs| post(fs, GLOW, None)), add: [add0, add1] }
-        };
+        let glow_add = [frame_format, gamma].map(|f| post("fs_glow", f, Some(wgpu::BlendState { color: add, alpha: keep })));
         // the anti-aliasing the scene's formats can have (and resolve)
         let samples_ok = |n: u32| {
             let ok = |f: wgpu::TextureFormat, resolve: bool| {
@@ -3769,7 +3525,6 @@ impl Renderer {
             frame_format,
             depth,
             globals,
-            stage_arrays,
             globals_group,
             texture_layout,
             bones_layout,
@@ -3781,15 +3536,13 @@ impl Renderer {
             sampler_tiled,
             sampler_aniso,
             sampler_clamped,
-            sampler_mip,
             blit_nearest,
             blit_linear,
             blit_pipeline,
-            glow_pipelines: None,
-            make_glow_pipelines: Box::new(make_glow_pipelines),
+            glow_blur,
+            glow_add,
             glow_pipes: None,
             glow: None,
-            settings_applied: false,
             settings: RenderSettings::default(),
             toggles: Default::default(),
             strip_batches: Default::default(),
@@ -3804,17 +3557,6 @@ impl Renderer {
             last_calls: diag::CallBreakdown::default(),
             last_would_cull: (0, 0),
             submit_split: SubmitSplit::default(),
-            gap_probe: diag::FrameGapProbe::default(),
-            last_frame_end: None,
-            okm1_frame: 0,
-            okm1_pending: Vec::new(),
-            okm1_gen: 0,
-            okm1_armed: false,
-            okm1_counters: diag::Okm1Counters::default(),
-            okm1_counters_logged: diag::Okm1Counters::default(),
-            okm1_prev_t1: None,
-            globals_sentinel_pending: None,
-            globals_sentinel_done: false,
             prep_visible_split: PrepVisibleSplit::default(),
             strip_cull_split: StripCullSplit::default(),
             shadow_scissor_split: ShadowScissorSplit::default(),
@@ -3823,7 +3565,6 @@ impl Renderer {
             scene: None,
             pipes,
             make_pipes: Box::new(make_pipes),
-            pipes_deriv_safe: false,
             msaa_ok,
             motion: (0, 1.0),
             motion_camera: None,
@@ -3905,11 +3646,7 @@ impl Renderer {
         let msaa = self.msaa_ok.iter().copied().filter(|&n| n <= s.msaa).max().unwrap_or(1);
         let s = RenderSettings { scale: s.scale.clamp(0.1, 4.0), msaa, ..s };
         if s.msaa != self.settings.msaa {
-            // Ledger 158: build-then-swap with the frame flag snapshot.
-            let deriv_safe = self.toggles.adreno_deriv_safe;
-            let pipes = [(self.make_pipes)(self.frame_format, msaa, deriv_safe), (self.make_pipes)(self.overlay_format(), msaa, deriv_safe)];
-            self.pipes = pipes;
-            self.pipes_deriv_safe = deriv_safe;
+            self.pipes = [(self.make_pipes)(self.frame_format, msaa), (self.make_pipes)(self.overlay_format(), msaa)];
         }
         if s.soft_shadows != self.settings.soft_shadows {
             let side = shadow_side(self.device_type, s.soft_shadows);
@@ -3925,12 +3662,6 @@ impl Renderer {
         if (s.scale - self.settings.scale).abs() > 1e-6 {
             log::info!("render-scale: scale={} window={}x{}", s.scale, self.config.width, self.config.height);
         }
-        // Ledger 160: prewarm glow on a post-startup enable (menu toggle);
-        // the first call applies saved settings — strict skip at startup.
-        if self.settings_applied && s.glow && !self.settings.glow {
-            self.ensure_glow_pipelines();
-        }
-        self.settings_applied = true;
         self.settings = s;
         self.log_evidence_settings("set_settings");
         self.observe_render_scale("set_settings");
@@ -3984,39 +3715,7 @@ impl Renderer {
             }
         }
         let probe_was = self.toggles.render_scale_probe;
-        // Ledger 147/158: derivative-safe shaders are an override
-        // constant, so flipping the toggle rebuilds every 3D pipeline
-        // set once. Build-then-swap: replacements are built into locals
-        // with the new flag snapshot first; only then are pipes,
-        // glow_pipes and pipes_deriv_safe swapped together. A panic /
-        // device error mid-build therefore reverts cleanly — old pipes,
-        // old glow pipes and the old flag stay live and consistent, and
-        // self.toggles (assigned below) still holds the old value, so a
-        // later set_toggles retries the flip. BLIT/glow post pipelines
-        // are deliberately NOT rebuilt: BLIT_WGSL declares no override
-        // and samples explicit LOD 0 (ledger 157, asserted in tests).
-        if self.toggles.adreno_deriv_safe != toggles.adreno_deriv_safe {
-            let deriv_safe = toggles.adreno_deriv_safe;
-            let pipes = [(self.make_pipes)(self.frame_format, self.settings.msaa, deriv_safe), (self.make_pipes)(self.overlay_format(), self.settings.msaa, deriv_safe)];
-            let glow_pipes = self.glow_pipes.as_ref().map(|_| (self.make_pipes)(GLOW, 1, deriv_safe));
-            self.pipes = pipes;
-            if glow_pipes.is_some() {
-                self.glow_pipes = glow_pipes;
-            }
-            self.pipes_deriv_safe = deriv_safe;
-            log::info!("adreno_deriv_safe={} (pipelines rebuilt)", deriv_safe);
-        }
-        if toggles.globals_sentinel && !self.toggles.globals_sentinel {
-            self.globals_sentinel_done = false;
-        }
         self.toggles = toggles;
-        // Ledger 156: prove the applied state in the log. Requested
-        // words are logged by the app; this is the effective
-        // snapshot the renderer will actually draw with, including
-        // explicit off states (config X vs no config).
-        log::info!("{}", self.toggles.effective_line());
-        self.arm_egui_submit_probe();
-        self.arm_okm1_probe();
         // Ledger 110: mirror the cpu-poll probe into a live profiler
         // (set_profiler does the same for the toggles-first order the
         // app uses at startup).
@@ -4117,30 +3816,12 @@ impl Renderer {
         self.mega_strip_batches.borrow_mut().clear();
     }
 
-    /// Ledger 162: the one arm writer for the egui submit probe.
-    /// `set_toggles` and `set_profiler` both funnel here so the arm
-    /// condition can never diverge by call order: non-wasm only
-    /// (the app paint path has no `Instant` on wasm), `submit_probe`
-    /// toggle on, and a profiler present to drain/report. The diag
-    /// setter edge-triggers a counter reset on arming.
-    /// Ledger 163: the one arm writer for OKM1 (same funnel rule
-    /// as egui, ledger 162): non-wasm + toggle + profiler.
-    fn arm_okm1_probe(&self) {
-        diag::set_okm1_probe(!cfg!(target_arch = "wasm32") && self.toggles.okm1_probe && self.profiler.is_some());
-    }
-
-    fn arm_egui_submit_probe(&self) {
-        diag::set_egui_submit_probe(!cfg!(target_arch = "wasm32") && self.toggles.submit_probe && self.profiler.is_some());
-    }
-
     /// Per-phase timings for a device bisect run, reported every `every` frames
     /// ([`diag::FrameProfiler`]).
     pub fn set_profiler(&mut self, every: u32) {
         let mut profiler = diag::FrameProfiler::new(every);
         profiler.set_poll_probe(self.toggles.cpu_poll_probe);
         self.profiler = Some(profiler);
-        self.arm_egui_submit_probe();
-        self.arm_okm1_probe();
         self.shadow_picture_probe = ShadowPictureProbe::default();
     }
 
@@ -4220,24 +3901,11 @@ impl Renderer {
     }
 
     /// The glow's pipelines and targets, made or remade for its size.
-    /// Ledger 160: compile the glow pipelines once (post + 3D pipes).
-    /// Called from `glow_target` on the first glow frame, and prewarmed
-    /// from `set_settings` on a post-startup glow enable so the ~103
-    /// compiles land in the menu, not mid-gameplay.
-    fn ensure_glow_pipelines(&mut self) {
-        if self.glow_pipelines.is_none() {
-            // Ledger 149: blur/add pipelines compile here, first glow frame.
-            self.glow_pipelines = Some(watchdog::scope("make-glow-post", || (self.make_glow_pipelines)()));
-        }
+    fn glow_target(&mut self, size: [u32; 2]) {
         if self.glow_pipes.is_none() {
             // (round 21: the glow's pipelines compile on the first glow frame — a named phase)
-            let deriv_safe = self.toggles.adreno_deriv_safe;
-            self.glow_pipes = Some(watchdog::scope("make-pipes-glow", || (self.make_pipes)(GLOW, 1, deriv_safe)));
+            self.glow_pipes = Some(watchdog::scope("make-pipes-glow", || (self.make_pipes)(GLOW, 1)));
         }
-    }
-
-    fn glow_target(&mut self, size: [u32; 2]) {
-        self.ensure_glow_pipelines();
         if self.glow.as_ref().is_some_and(|g| g.size == size) {
             return;
         }
@@ -4338,30 +4006,30 @@ impl Renderer {
 
     /// Upload an RGBA8 texture (sRGB colours, alpha 0 = transparent texel).
     pub fn texture(&self, width: u32, height: u32, rgba: &[u8]) -> Arc<Texture> {
-        self.upload(width, height, rgba, [&self.sampler, &self.sampler_smooth, &self.sampler_aniso[0]], 0)
+        self.upload(width, height, rgba, [&self.sampler, &self.sampler_smooth, &self.sampler_aniso[0]])
     }
 
     /// Upload an RGBA8 texture whose texels are filtered (linear, no mipmaps) whatever the setting, but the enhanced
     /// look's: as the PS2 draws Tekken Tag's fighters.
     pub fn texture_smooth(&self, width: u32, height: u32, rgba: &[u8]) -> Arc<Texture> {
-        self.upload(width, height, rgba, [&self.sampler_smooth, &self.sampler_smooth, &self.sampler_aniso[0]], 0)
+        self.upload(width, height, rgba, [&self.sampler_smooth, &self.sampler_smooth, &self.sampler_aniso[0]])
     }
 
     /// Upload an RGBA8 texture that tiles both ways, its texels filtered (linear, no mipmaps) whatever the setting, but
     /// the enhanced look's: as the PS2 draws Tekken Tag's arenas.
     pub fn texture_smooth_tiled(&self, width: u32, height: u32, rgba: &[u8]) -> Arc<Texture> {
-        self.upload(width, height, rgba, [&self.sampler_tiled[1], &self.sampler_tiled[1], &self.sampler_aniso[1]], 1)
+        self.upload(width, height, rgba, [&self.sampler_tiled[1], &self.sampler_tiled[1], &self.sampler_aniso[1]])
     }
 
     /// Upload an RGBA8 texture clamped both ways, its texels filtered (linear, no mipmaps) whatever the setting, but
     /// the enhanced look's: Tekken Tag's arena pictures the GS clamps (CLAMP REGION_CLAMP).
     pub fn texture_smooth_clamped(&self, width: u32, height: u32, rgba: &[u8]) -> Arc<Texture> {
-        self.upload(width, height, rgba, [&self.sampler_clamped[0], &self.sampler_clamped[0], &self.sampler_clamped[1]], 2)
+        self.upload(width, height, rgba, [&self.sampler_clamped[0], &self.sampler_clamped[0], &self.sampler_clamped[1]])
     }
 
     /// Upload an RGBA8 texture that tiles both ways, its texels sharp (or smooth by the setting).
     pub fn texture_tiled(&self, width: u32, height: u32, rgba: &[u8]) -> Arc<Texture> {
-        self.upload(width, height, rgba, [&self.sampler_tiled[0], &self.sampler_tiled[1], &self.sampler_aniso[1]], 1)
+        self.upload(width, height, rgba, [&self.sampler_tiled[0], &self.sampler_tiled[1], &self.sampler_aniso[1]])
     }
 
     /// The renderer's own `encoder.finish()` calls go through here
@@ -4408,7 +4076,6 @@ impl Renderer {
             }
             c.sub_total_us.fetch_add(us, Relaxed);
             c.sub_max_us.fetch_max(us, Relaxed);
-            c.sub_hist[diag::submit_hist_bucket(us)].fetch_add(1, Relaxed);
         }
     }
 
@@ -4434,13 +4101,10 @@ impl Renderer {
         }
     }
 
-    fn upload(&self, width: u32, height: u32, rgba: &[u8], [sharp, smooth, filtered]: [&wgpu::Sampler; 3], mip_variant: usize) -> Arc<Texture> {
+    fn upload(&self, width: u32, height: u32, rgba: &[u8], [sharp, smooth, filtered]: [&wgpu::Sampler; 3]) -> Arc<Texture> {
         let size = wgpu::Extent3d { width, height, depth_or_array_layers: 1 };
         // (the levels by the setting when it is made; one for a texel)
-        // ledger 146: texture_mips generates the chain whatever the setting
-        let levels = mip_levels_for(width, height, self.settings.mipmaps || self.toggles.texture_mips);
-        // ledger 146: sample the chain trilinear/aniso-1, not 16x aniso
-        let filtered = if self.toggles.texture_mips { &self.sampler_mip[mip_variant] } else { filtered };
+        let levels = if self.settings.mipmaps { MIPS.min(32 - width.max(height).leading_zeros()) } else { 1 };
         let tex = self.device.create_texture(&wgpu::TextureDescriptor {
             label: None,
             size,
@@ -4471,9 +4135,6 @@ impl Renderer {
         if self.toggles.evidence_probe {
             self.evidence.borrow_mut().record_texture(width, height, rgba, levels);
         }
-        if levels > 1 {
-            self.count_mip_gen(width, height, levels);
-        }
         let texels = (levels > 1).then(|| std::sync::Mutex::new(rgba.to_vec()));
         let texture = Texture { bind_group, bind_group_smooth, bind_group_filtered, bind_group_plain, bind_group_plain_smooth, bind_group_plain_filtered, texture: tex, texels };
         self.write_mips(&texture, rgba);
@@ -4496,26 +4157,12 @@ impl Renderer {
         }
     }
 
-    /// Ledger 146 counters, both upload paths: one texture, its levels,
-    /// the extra levels' texel bytes.
-    fn count_mip_gen(&self, width: u32, height: u32, levels: u32) {
-        self.counts.mip_gen_textures.fetch_add(1, Relaxed);
-        self.counts.mip_gen_levels.fetch_add(u64::from(levels), Relaxed);
-        self.counts.mip_gen_bytes.fetch_add(mip_extra_bytes(width, height, levels), Relaxed);
-    }
-
-    /// Upload an RGBA8 texture for linear filtering, tiling both ways, with
-    /// mipmaps (box-filtered on the CPU) only under the mipmaps setting or
-    /// the ledger-146 texture_mips toggle — off, level 0 alone, so the A/B
-    /// control generates no mips here either. Transparent texels keep their
-    /// alpha; the mip levels average the opaque texels' colours so cut-outs
-    /// do not darken at their edges.
+    /// Upload an RGBA8 texture for linear filtering with mipmaps (box-filtered on the CPU), tiling both ways.
+    /// Transparent texels keep their alpha; the mip levels average the opaque texels' colours so cut-outs do not
+    /// darken at their edges.
     pub fn texture_filtered(&self, width: u32, height: u32, rgba: &[u8]) -> Arc<Texture> {
-        let generate = self.settings.mipmaps || self.toggles.texture_mips;
-        let target = filtered_mip_levels(width, height, generate);
         let mut levels = vec![(width, height, rgba.to_vec())];
-        while (levels.len() as u32) < target {
-            let Some((w, h, px)) = levels.last() else { break };
+        while let Some((w, h, px)) = levels.last().filter(|l| l.0 > 1 || l.1 > 1) {
             let (nw, nh) = ((w / 2).max(1), (h / 2).max(1));
             let mut out = vec![0u8; (nw * nh * 4) as usize];
             for y in 0..nh {
@@ -4562,9 +4209,6 @@ impl Renderer {
         }
         if self.toggles.evidence_probe {
             self.evidence.borrow_mut().record_texture(width, height, rgba, levels.len() as u32);
-        }
-        if levels.len() > 1 {
-            self.count_mip_gen(width, height, levels.len() as u32);
         }
         let view = tex.create_view(&Default::default());
         let bind_group = self.bind(&view, &self.sampler_filtered);
@@ -4641,16 +4285,18 @@ impl Renderer {
         }
         let vbuf = self.buffer(bytemuck::cast_slice(vertices), wgpu::BufferUsages::VERTEX);
         let ibuf = self.buffer(bytemuck::cast_slice(indices), wgpu::BufferUsages::INDEX);
-        let bones = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("bones"),
-            size: (MAX_BONES * 64) as u64,
-            usage: (if cfg!(target_arch = "wasm32") { wgpu::BufferUsages::UNIFORM } else { wgpu::BufferUsages::STORAGE }) | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
+        let bones = [("bones lo", BONES_SPLIT), ("bones hi", BONES_HI)].map(|(label, count)| {
+            self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size: (count * 64) as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
         });
         let bones_group = self.create_bind_group_counted(&wgpu::BindGroupDescriptor {
             label: Some("bones"),
             layout: &self.bones_layout,
-            entries: &[wgpu::BindGroupEntry { binding: 0, resource: bones.as_entire_binding() }],
+            entries: &[wgpu::BindGroupEntry { binding: 0, resource: bones[0].as_entire_binding() }, wgpu::BindGroupEntry { binding: 2, resource: bones[1].as_entire_binding() }],
         });
         let count = indices.len() as u32;
         let blend_from = (blend_from as u32).min(count);
@@ -4705,15 +4351,19 @@ impl Renderer {
         if changed {
             model.shadow_revision.fetch_add(1, Relaxed);
         }
-        // Bone 160 is the buffer's last entry.
-        self.queue.write_buffer(&model.bones, ((MAX_BONES - 1) * 64) as u64, &bytes);
+        // Bone 160 is the hi half's last entry (index `BONES_HI - 1` there).
+        self.queue.write_buffer(&model.bones[1], ((MAX_BONES - 1 - BONES_SPLIT) * 64) as u64, &bytes);
     }
 
-    /// One model's bone bytes straight to its buffer at offset 0 (ledger 164's
-    /// single storage buffer). Empty bytes write nothing.
+    /// One model's bone bytes straight to its two buffers (ledger 141's split): lo
+    /// chunk to `bones[0]`, hi chunk to `bones[1]`, each at offset 0, in that order.
+    /// An empty chunk writes nothing.
     fn write_bones_direct(&self, model: &SkinnedModel, bytes: &[u8]) {
-        if !bytes.is_empty() {
-            self.queue.write_buffer(&model.bones, 0, bytes);
+        let (lo, hi) = bone_chunks(bytes);
+        for (buffer, chunk) in model.bones.iter().zip([lo, hi]) {
+            if !chunk.is_empty() {
+                self.queue.write_buffer(buffer, 0, chunk);
+            }
         }
     }
 
@@ -4830,9 +4480,11 @@ impl Renderer {
         c.probe_max_us.fetch_max(us, Relaxed);
     }
 
-    /// Queue bone `bytes` for `model`'s buffer to be copied in when the
-    /// frame's encoder is made, as `queue_anim` does for animation writes: one
-    /// staging copy (ledger 164). False: the caller writes it now.
+    /// Queue bone `bytes` for `model`'s two buffers to be copied in when the
+    /// frame's encoder is made, as `queue_anim` does for animation writes: the
+    /// lo and hi chunks are two staging copies (ledger 141), queued together
+    /// under the one lock so a flush never lands one half without the other.
+    /// False: the caller writes it now.
     fn queue_bones(&self, model: &SkinnedModel, bytes: &[u8], background: bool) -> bool {
         // Round 52 split: principals direct by default (`no_bone_per_mesh`
         // queues them); background people queued by default
@@ -4842,7 +4494,9 @@ impl Renderer {
             return false;
         }
         let Ok(mut q) = self.bone_anim.lock() else { return false };
-        q.push(model.bones.clone(), 0, bytes);
+        let (lo, hi) = bone_chunks(bytes);
+        q.push(model.bones[0].clone(), 0, lo);
+        q.push(model.bones[1].clone(), 0, hi);
         if q.pending_bytes() > Self::ANIM_BLOB_CAP {
             // Flush oldest first, or a lost frame's copies would replay in a
             // later encoder over these newer bytes.
@@ -5104,9 +4758,6 @@ impl Renderer {
             texture_rects: c.texture_rects.swap(0, Relaxed),
             mip_rebuilds: c.mip_rebuilds.swap(0, Relaxed),
             mip_levels: c.mip_levels.swap(0, Relaxed),
-            mip_gen_textures: c.mip_gen_textures.swap(0, Relaxed),
-            mip_gen_levels: c.mip_gen_levels.swap(0, Relaxed),
-            mip_gen_bytes: c.mip_gen_bytes.swap(0, Relaxed),
             spin_skipped: c.spin_skipped.swap(0, Relaxed),
             bone_skipped: c.bone_skipped.swap(0, Relaxed),
             bone_queued: c.bone_queued.swap(0, Relaxed),
@@ -5129,18 +4780,12 @@ impl Renderer {
                 total_us: c.tex_total_us.swap(0, Relaxed),
                 max_us: c.tex_max_us.swap(0, Relaxed),
             },
-            submit_probe: {
-                let mut sc = diag::SubmitCounters {
-                    submits: c.sub_submits.swap(0, Relaxed),
-                    command_buffers: c.sub_buffers.swap(0, Relaxed),
-                    empty_submits: c.sub_empty.swap(0, Relaxed),
-                    total_us: c.sub_total_us.swap(0, Relaxed),
-                    max_us: c.sub_max_us.swap(0, Relaxed),
-                    hist: std::array::from_fn(|i| c.sub_hist[i].swap(0, Relaxed)),
-                    ..Default::default()
-                };
-                diag::take_egui_submit(&mut sc);
-                sc
+            submit_probe: diag::SubmitCounters {
+                submits: c.sub_submits.swap(0, Relaxed),
+                command_buffers: c.sub_buffers.swap(0, Relaxed),
+                empty_submits: c.sub_empty.swap(0, Relaxed),
+                total_us: c.sub_total_us.swap(0, Relaxed),
+                max_us: c.sub_max_us.swap(0, Relaxed),
             },
             finish_probe: diag::FinishCounters { finishes: c.fin_finishes.swap(0, Relaxed), total_us: c.fin_total_us.swap(0, Relaxed), max_us: c.fin_max_us.swap(0, Relaxed) },
             present_probe: diag::PresentAcquireCounters {
@@ -5438,8 +5083,7 @@ impl Renderer {
         overlay: Option<&mut dyn Overlay>,
     ) -> Result<RenderStats> {
         let out = self.render_with_mesh_lists(cam, MeshList::refs(sky), MeshList::refs(statics), strips, batched, models, particles, lines, overlay);
-        // (custom driver crash marker: the first successful frame proves the
-        // driver survived startup — clear it once; custom_driver.rs)
+        // (custom driver crash marker: first successful frame clears it once)
         if out.is_ok() {
             static CLEARED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
             if !CLEARED.swap(true, std::sync::atomic::Ordering::Relaxed) {
@@ -5584,87 +5228,6 @@ impl Renderer {
         let mut shadow_scissor_probe: Option<(bool, bool, f64)> = None;
         // (a device bisect run: the passes to skip, read once; the profiler, inert unless enabled)
         let tog = self.toggles;
-        // Ledger 158: frame-start flag snapshot must match the flag the
-        // live pipelines were built with (build-then-swap in set_toggles).
-        debug_assert_eq!(tog.adreno_deriv_safe, self.pipes_deriv_safe, "pipes built for a different adreno_deriv_safe than the frame snapshot");
-        // Ledger 152: OKM1 per-frame timeline (opt-in + profiler).
-        #[cfg(not(target_arch = "wasm32"))]
-        let okm_on = tog.okm1_probe && self.profiler.is_some();
-        #[cfg(target_arch = "wasm32")]
-        #[allow(unused_variables)]
-        let okm_on = false;
-        #[cfg(not(target_arch = "wasm32"))]
-        let okm_sim = if okm_on { diag::take_okm1_sim() } else { (-1, -1) };
-        // Ledger 154: input interval + draw-prep start (app-side).
-        #[cfg(not(target_arch = "wasm32"))]
-        let (okm_inp, okm_prep_s) = if okm_on { (diag::take_okm1_input(), diag::take_okm1_prep_start()) } else { ((-1, -1), -1) };
-        #[cfg(target_arch = "wasm32")]
-        #[allow(unused_variables)]
-        let okm_sim: (i64, i64) = (-1, -1);
-        #[cfg(target_arch = "wasm32")]
-        #[allow(unused_variables)]
-        let (okm_inp, okm_prep_s): ((i64, i64), i64) = ((-1, -1), -1);
-        // Ledger 163: latch gate + session gen once per frame. An
-        // arm/disarm edge since last frame invalidates prev_t1 and
-        // pending; their completions are stale, counted not merged.
-        #[cfg(not(target_arch = "wasm32"))]
-        let okm_gen = diag::okm1_gen();
-        #[cfg(target_arch = "wasm32")]
-        let okm_gen = self.okm1_gen;
-        if okm_gen != self.okm1_gen || okm_on != self.okm1_armed {
-            self.okm1_counters.stale_completions += self.okm1_pending.len() as u64;
-            self.okm1_pending.clear();
-            self.okm1_prev_t1 = None;
-            self.okm1_gen = okm_gen;
-            self.okm1_armed = okm_on;
-        }
-        if let Some(ts) = self.gpu_timestamps.as_ref() {
-            self.okm1_counters.dropped_done += ts.take_okm1_dropped_done();
-        }
-        #[allow(unused_variables)]
-        let okm_t0 = if okm_on {
-            // Merge GPU durations that landed since last frame,
-            // keyed by (gen, serial); unmatched = stale, counted.
-            if let Some(ts) = self.gpu_timestamps.as_ref() {
-                for (gid, gm, go) in ts.drain_okm1() {
-                    if let Some(pos) = self.okm1_pending.iter().position(|(gen, id, _)| *gen == okm_gen && *id == gid) {
-                        let (_, _, mut rec) = self.okm1_pending.remove(pos);
-                        rec.merge_gpu(gm, go);
-                        self.okm1_counters.merged += 1;
-                        log::info!("{}", rec.line());
-                    } else {
-                        self.okm1_counters.stale_completions += 1;
-                    }
-                }
-            }
-            self.okm1_prev_t1
-        } else {
-            // Keep the merge queue from growing when probe is off;
-            // drained completions are stale, counted.
-            if let Some(ts) = self.gpu_timestamps.as_ref() {
-                self.okm1_counters.stale_completions += ts.drain_okm1().len() as u64;
-            }
-            None
-        };
-        #[cfg(target_arch = "wasm32")]
-        #[allow(unused_variables)]
-        let okm_t0: Option<i64> = None;
-        #[allow(unused_mut, unused_assignments, unused_variables)]
-        let (mut okm_sub_s, mut okm_sub_e, mut okm_fw_s, mut okm_fw_e, mut okm_gpu_id) = (-1i64, -1i64, -1i64, -1i64, None::<u64>);
-        // Ledger 161: partition stamps (present_probe + profiler
-        // only; None otherwise, zero cost off).
-        #[cfg(not(target_arch = "wasm32"))]
-        let gap_on = tog.present_probe && self.profiler.is_some();
-        #[cfg(target_arch = "wasm32")]
-        #[allow(unused_variables)]
-        let gap_on = false;
-        #[cfg(not(target_arch = "wasm32"))]
-        let (gap_prev_end, gap_entry) = if gap_on { (self.last_frame_end, Some(std::time::Instant::now())) } else { (None, None) };
-        #[cfg(target_arch = "wasm32")]
-        #[allow(unused_variables)]
-        let (gap_prev_end, gap_entry): (Option<std::time::Instant>, Option<std::time::Instant>) = (None, None);
-        #[allow(unused_mut, unused_assignments, unused_variables)]
-        let (mut gap_acq, mut gap_pres): ((Option<std::time::Instant>, Option<std::time::Instant>), (Option<std::time::Instant>, Option<std::time::Instant>)) = ((None, None), (None, None));
         diag::mark(&mut self.profiler, "prep");
         // (the transient vertex buffers start over each frame)
         if let Ok(mut scratch) = self.scratch.lock() {
@@ -5871,13 +5434,10 @@ impl Renderer {
             gamma: [f32::from(u8::from(gamma)), f32::from(u8::from(cam.sky_scene)), f32::from(u8::from(plain_gamma)), 0.0],
             grass_grid: cam.grass.map_or([0.0; 4], |l| [l.first[0], l.first[1], l.cell[0], l.cell[1]]),
             grass_info: cam.grass.map_or([0.0; 4], |l| [l.row as f32, l.rows as f32, l.size, 1.0]),
+            grass: cam.grass.map_or([[0.0; 4]; GRASS], |l| l.moves),
             fog_line: cam.fog.map_or([0.0; 4], |(_, l)| [l[0], l[1], 0.0, 1.0]),
             enhance: [f32::from(u8::from(self.settings.soft_shadows)), 0.0, 0.0, 0.0],
             floor_grid: cam.floor_shades.map_or([0.0; 4], |f| [f.centre[0], f.centre[1], f.tile, (self.config.height as f32 * self.settings.scale).round().max(1.0) / 480.0]),
-        };
-        // Ledger 148: uploaded beside Globals every frame (zero-filled when absent, as before).
-        let arrays = StageArrays {
-            grass: cam.grass.map_or([[0.0; 4]; GRASS], |l| l.moves),
             floor_shades: std::array::from_fn(|i| std::array::from_fn(|k| cam.floor_shades.and_then(|f| f.shades.get(4 * i + k).copied()).map_or(0.0, f32::from))),
         };
         // The shadow-picture shaders read only these six global floats and the ordered first four
@@ -5908,7 +5468,6 @@ impl Renderer {
             self.last_would_cull_batches = batched.map_or((0, 0), |bs| bs.count_off(&frame_cull, |b| b == 0 || b == 4));
         }
         self.queue.write_buffer(&self.globals, 0, bytemuck::bytes_of(&g));
-        self.queue.write_buffer(&self.stage_arrays, 0, bytemuck::bytes_of(&arrays));
 
         diag::mark(&mut self.profiler, "surface");
         // (round 27, Manus Job 4: the offscreen A/B path skips the surface entirely, so the
@@ -5919,15 +5478,7 @@ impl Renderer {
             match &self.surface {
                 Some(surface) => {
                     let t_acquire = self.profiler.is_some().then(std::time::Instant::now);
-                    #[cfg(not(target_arch = "wasm32"))]
-                    if gap_on {
-                        gap_acq.0 = t_acquire;
-                    }
                     let tex = surface.get_current_texture();
-                    #[cfg(not(target_arch = "wasm32"))]
-                    if gap_on {
-                        gap_acq.1 = Some(std::time::Instant::now());
-                    }
                     if let Some(t) = t_acquire {
                         let us = nanos_to_us(t.elapsed());
                         let (occ, other) = match &tex {
@@ -5961,7 +5512,7 @@ impl Renderer {
         // the 3D (and the HUD under the fighters) into the scene's target at the render scale, or the frame
         let overlay_format = self.overlay_format();
         // (the texture filter: 0 sharp, 1 smooth, 2 filtered; +3 plain views, ledger 90)
-        let smooth = frame_texture_filter(if self.settings.mipmaps || tog.texture_mips { 2 } else { usize::from(self.settings.smooth_textures) }, plain_gamma);
+        let smooth = frame_texture_filter(if self.settings.mipmaps { 2 } else { usize::from(self.settings.smooth_textures) }, plain_gamma);
         let scene = self.scene_target(if gamma { overlay_format } else { self.frame_format }).map(|t| {
             let ov = wgpu::TextureViewDescriptor { format: Some(overlay_format), ..Default::default() };
             (t.colour.create_view(&Default::default()), t.colour.create_view(&ov), t.depth.clone(), t.size)
@@ -6085,10 +5636,6 @@ impl Renderer {
                 None => self.offscreen.as_ref().context("no render target")?.create_view(&desc),
             })
         };
-        #[cfg(not(target_arch = "wasm32"))]
-        if okm_on {
-            okm_sub_s = diag::okm1_now_us();
-        }
         let mut enc = self.device.create_command_encoder(&Default::default());
         let timestamp_slot = if self.profiler.is_some() { self.gpu_timestamps.as_mut().and_then(gpu_timing::GpuTimestamps::reserve) } else { None };
         let timestamp_queries = timestamp_slot.and_then(|slot| self.gpu_timestamps.as_ref().map(|timestamps| timestamps.query_set(slot).clone()));
@@ -6354,11 +5901,6 @@ impl Renderer {
                 let is_statics = slim_statics || std::ptr::eq(pipeline, &pipes.static_pipeline);
                 let ordered = if is_statics && !tog.statics { batched.and_then(|bs| bs.ordered()) } else { None };
                 let batch_cull = (!(tog.no_cull || tog.no_cell_cull)).then_some(&frame_cull);
-                // Ledger 144: loose statics share the batches' conservative FrameCull
-                // (wrap/reach/plain/UNBOUNDED modelled); off with no_cull/no_cell_cull.
-                let loose_cull = (tog.loose_cell_cull && batch_cull.is_some()).then(|| frame_cull.prepare());
-                // Ledger 145: member trim shares the prepared cull; off with no_cull/no_cell_cull.
-                let batch_trim = (tog.batch_trim && batch_cull.is_some()).then(|| frame_cull.prepare());
                 for (blend, pipeline) in [(0, pipeline), (5, pipeline), (4, full)] {
                     draw_state.pipeline(&mut pass, pipeline);
                     // (ledger 103, DeepSeek, opt-in: group 2 goes through the
@@ -6389,12 +5931,9 @@ impl Renderer {
                                         draw_state.group(&mut pass, 1, b.texture.group(smooth));
                                         draw_state.vertex0(&mut pass, &b.vbuf, 0..b.vbuf.size());
                                         draw_state.index(&mut pass, &b.ibuf, 0..b.ibuf.size(), b.format);
-                                        let (draws, tris, saved) = b.draw_ranges(&mut pass, batch_trim.as_ref());
-                                        stats.draw_calls += draws;
-                                        calls.main_batches += draws;
-                                        calls.batch_tris_submitted = calls.batch_tris_submitted.saturating_add(tris);
-                                        calls.batch_tris_saved = calls.batch_tris_saved.saturating_add(saved);
-                                        calls.batch_trim_extra_draws = calls.batch_trim_extra_draws.saturating_add(draws.saturating_sub(1));
+                                        pass.draw_indexed(0..b.count, 0, 0..1);
+                                        stats.draw_calls += 1;
+                                        calls.main_batches += 1;
                                     }
                                     static_batch::DrawItem::Loose(i) => {
                                         let hint = stage_visibility_hint(visible, true, *i);
@@ -6405,23 +5944,12 @@ impl Renderer {
                                         if m.blend != blend || m.late || m.first || (hint != Some(true) && !visible[*i]) {
                                             continue;
                                         }
-                                        let count_loose = loose_cull_applies(true, blend, m.late, m.first, m.batched);
-                                        if count_loose && loose_cull.as_ref().is_some_and(|c| c.off(m.bounds, m.cell_span)) {
-                                            calls.loose_culled += 1;
-                                            calls.loose_tris_saved = calls.loose_tris_saved.saturating_add(m.count / 3);
-                                            continue;
-                                        }
                                         let group = if blend == 5 {
                                             let Some(group) = previous_group else { continue };
                                             group
                                         } else {
                                             m.texture.group(smooth)
                                         };
-                                        // Count submitted only once the draw is certain
-                                        // (blend 5 without a previous group draws nothing).
-                                        if count_loose {
-                                            calls.loose_tris_submitted = calls.loose_tris_submitted.saturating_add(m.count / 3);
-                                        }
                                         draw_state.group(&mut pass, 1, group);
                                         draw_state.vertex0(&mut pass, &m.vbuf, 0..m.vbuf.size());
                                         draw_state.index(&mut pass, &m.ibuf, 0..m.ibuf.size(), wgpu::IndexFormat::Uint32);
@@ -6445,12 +5973,9 @@ impl Renderer {
                             // (round 20: the layout split — the static pipeline's layout is the
                             // two-group one now, so no group-2 binding is passed. Round 27: the
                             // batches are culled by the frame's cell cull, unless `no_cull`.)
-                            let c = bs.draw(&mut pass, blend, batch_cull, batch_trim.as_ref(), None, |t| t.group(smooth));
+                            let c = bs.draw(&mut pass, blend, batch_cull, None, |t| t.group(smooth));
                             stats.draw_calls += c.drawn;
                             calls.main_batches += c.drawn;
-                            calls.batch_tris_submitted = calls.batch_tris_submitted.saturating_add(c.tris);
-                            calls.batch_tris_saved = calls.batch_tris_saved.saturating_add(c.tris_saved);
-                            calls.batch_trim_extra_draws = calls.batch_trim_extra_draws.saturating_add(c.extra_draws);
                             if c.drawn != 0 {
                                 draw_state.forget_bindings();
                             }
@@ -6465,21 +5990,12 @@ impl Renderer {
                         if m.blend != blend || m.late || m.first || (m.batched && batched.is_some()) || (tog.statics && is_statics) || (is_statics && hint != Some(true) && !visible[i]) {
                             continue;
                         }
-                        let count_loose = loose_cull_applies(is_statics, blend, m.late, m.first, m.batched && batched.is_some());
-                        if count_loose && loose_cull.as_ref().is_some_and(|c| c.off(m.bounds, m.cell_span)) {
-                            calls.loose_culled += 1;
-                            calls.loose_tris_saved = calls.loose_tris_saved.saturating_add(m.count / 3);
-                            continue;
-                        }
                         let group = if blend == 5 {
                             let Some(group) = previous_group else { continue };
                             group
                         } else {
                             m.texture.group(smooth)
                         };
-                        if count_loose {
-                            calls.loose_tris_submitted = calls.loose_tris_submitted.saturating_add(m.count / 3);
-                        }
                         draw_state.group(&mut pass, 1, group);
                         // (a sky mesh's turn: its own matrix, or the identity when it never moves)
                         if !is_statics {
@@ -7323,7 +6839,7 @@ impl Renderer {
         // the glow: the added lights drawn again into its picture at half size (behind the stage and the fighters,
         // drawn first), blurred, added to the scene
         diag::mark(&mut self.profiler, "glow");
-        if let (true, Some(gp), Some(gl), Some(post_pipes)) = (glows, self.glow_pipes.as_ref(), self.glow.as_ref(), self.glow_pipelines.as_ref()) {
+        if let (true, Some(gp), Some(gl)) = (glows, self.glow_pipes.as_ref(), self.glow.as_ref()) {
             // (round 14: the glow passes share one `target` closure, but their attachments
             // have different lifetimes — the depth pass's colour is cleared again before
             // anything reads it, and the colour pass's depth is never read after it — so
@@ -7522,7 +7038,7 @@ impl Renderer {
                     }
                 }
             }
-            for (k, pipeline) in post_pipes.blur.iter().enumerate() {
+            for (k, pipeline) in self.glow_blur.iter().enumerate() {
                 let timestamp_pass = if k == 0 { gpu_timing::Pass::GlowBlur0 } else { gpu_timing::Pass::GlowBlur1 };
                 let mut pass = target(&mut enc, "glow blur", &gl.views[1 - k], None, pass_ops::clear_color_store(wgpu::Color::BLACK), timestamp_pass);
                 pass.set_pipeline(pipeline);
@@ -7530,7 +7046,7 @@ impl Renderer {
                 pass.draw(0..3, 0..1);
             }
             let mut pass = target(&mut enc, "glow add", resolved.as_ref().unwrap_or(&view_tex), None, pass_ops::load_color_store(), gpu_timing::Pass::GlowAdd);
-            pass.set_pipeline(&post_pipes.add[usize::from(gamma)]);
+            pass.set_pipeline(&self.glow_add[usize::from(gamma)]);
             pass.set_bind_group(0, &gl.groups[0], &[]);
             pass.draw(0..3, 0..1);
         }
@@ -7594,7 +7110,7 @@ impl Renderer {
                 // Ledger 111: time the resolve+copy encode only when
                 // the probe + profiler are on (non-wasm); else plain.
                 #[cfg(not(target_arch = "wasm32"))]
-                let ts_t0 = ((self.toggles.timestamp_probe || self.toggles.present_probe) && self.profiler.is_some()).then(std::time::Instant::now);
+                let ts_t0 = (self.toggles.timestamp_probe && self.profiler.is_some()).then(std::time::Instant::now);
                 timestamps.encode_readback(slot, timestamp_mask, marker_mask, &mut enc);
                 #[cfg(not(target_arch = "wasm32"))]
                 if let Some(ts_t0) = ts_t0 {
@@ -7610,10 +7126,6 @@ impl Renderer {
             }
         }
         self.submit_counted([self.finish_counted(enc)]);
-        #[cfg(not(target_arch = "wasm32"))]
-        if okm_on {
-            okm_sub_e = diag::okm1_now_us();
-        }
         // Count only after queue.submit returned, but snapshot/flush the prior
         // timestamp window before map_submitted can advance its async Agg.
         // This is before key commit, so the old key is still available.
@@ -7670,30 +7182,14 @@ impl Renderer {
                 // Ledger 111: time map_async + the one nonblocking
                 // poll inside map_submitted, probe + profiler only.
                 #[cfg(not(target_arch = "wasm32"))]
-                let ts_t0 = ((self.toggles.timestamp_probe || self.toggles.present_probe || self.toggles.okm1_probe) && self.profiler.is_some()).then(std::time::Instant::now);
-                #[cfg(not(target_arch = "wasm32"))]
-                if okm_on {
-                    okm_fw_s = diag::okm1_now_us();
-                }
-                let gid = timestamps.map_submitted(slot, timestamp_mask, marker_mask, &self.device);
-                #[cfg(not(target_arch = "wasm32"))]
-                if okm_on {
-                    okm_gpu_id = Some(gid);
-                    okm_fw_e = diag::okm1_now_us();
-                }
-                #[cfg(target_arch = "wasm32")]
-                let _ = gid;
+                let ts_t0 = (self.toggles.timestamp_probe && self.profiler.is_some()).then(std::time::Instant::now);
+                timestamps.map_submitted(slot, timestamp_mask, marker_mask, &self.device);
                 #[cfg(not(target_arch = "wasm32"))]
                 if let Some(ts_t0) = ts_t0 {
                     let us = ts_t0.elapsed().as_micros() as u64;
                     let c = &self.counts;
-                    if self.toggles.timestamp_probe {
-                        c.ts_map_total_us.fetch_add(us, Relaxed);
-                        c.ts_map_max_us.fetch_max(us, Relaxed);
-                    }
-                    if self.toggles.present_probe {
-                        self.gap_probe.record(diag::FrameGapProbe::POLL, us);
-                    }
+                    c.ts_map_total_us.fetch_add(us, Relaxed);
+                    c.ts_map_max_us.fetch_max(us, Relaxed);
                 }
             }
         }
@@ -7724,77 +7220,9 @@ impl Renderer {
                 if self.toggles.present_probe {
                     self.counts.record_present_probe(false, present_us);
                 }
-                #[cfg(not(target_arch = "wasm32"))]
-                if gap_on {
-                    gap_pres = (Some(t2), Some(t_end));
-                }
             }
             if let Some(line) = self.submit_split.check_flush(t_end) {
                 log::info!("{line}");
-            }
-        }
-        // Ledger 152: emit base OKM1 line; GPU durations merge via
-        // a duplicate line when the timestamp map lands.
-        #[cfg(not(target_arch = "wasm32"))]
-        if okm_on && okm_t0.is_none() {
-            // First probed frame: no previous t1, envelope unknown;
-            // seed prev_t1 and emit nothing (no invalid residual).
-            self.okm1_prev_t1 = Some(diag::okm1_now_us());
-        }
-        #[cfg(not(target_arch = "wasm32"))]
-        if let (true, Some(t0)) = (okm_on, okm_t0) {
-            let now = diag::okm1_now_us();
-            if now <= t0 {
-                // Ledger 163: invalid dt is a discontinuity, never
-                // fabricated to t0+1; reseed and emit nothing.
-                self.okm1_counters.discontinuities += 1;
-                self.okm1_prev_t1 = Some(now);
-            } else {
-                let pres_s = if had_frame { t_present.map_or(-1, diag::okm1_us) } else { -1 };
-                // Ledger 153: sim only when it lies inside this frame's
-                // envelope; a stale/outside interval is absent, never
-                // misattributed to pool C.
-                let (sim_s, sim_e) = if okm_sim.0 >= t0 && okm_sim.1 <= now { okm_sim } else { (-1, -1) };
-                // Ledger 154: same envelope rule for input; prep closes
-                // at sub_s (encoder creation), absent if either end is
-                // missing/outside (never fabricated).
-                let (inp_s, inp_e) = if okm_inp.0 >= t0 && okm_inp.1 <= now { okm_inp } else { (-1, -1) };
-                let (prep_s, prep_e) = if okm_prep_s >= t0 && okm_sub_s >= okm_prep_s && okm_sub_s <= now { (okm_prep_s, okm_sub_s) } else { (-1, -1) };
-                let rec = diag::Okm1Record {
-                    f: self.okm1_frame,
-                    t0,
-                    // P0: acq_e absent; parser D=[t0,acq_e) would
-                    // misattribute the whole loop gap to acquire.
-                    acq_e: -1,
-                    sim_s,
-                    sim_e,
-                    sub_s: okm_sub_s,
-                    sub_e: okm_sub_e,
-                    pres_s,
-                    t1: now,
-                    fw_s: okm_fw_s,
-                    fw_e: okm_fw_e,
-                    gm: -1,
-                    gm_end: -1,
-                    go: -1,
-                    go_end: -1,
-                    inp_s,
-                    inp_e,
-                    prep_s,
-                    prep_e,
-                };
-                self.okm1_prev_t1 = Some(rec.t1);
-                self.okm1_frame = self.okm1_frame.wrapping_add(1);
-                log::info!("{}", rec.line());
-                if let Some(gid) = okm_gpu_id {
-                    diag::okm1_pending_push(&mut self.okm1_pending, 8, (self.okm1_gen, gid, rec), &mut self.okm1_counters);
-                }
-            }
-            // Ledger 163: emit counters when changed, throttled to
-            // every 120 probed frames (plus first change).
-            if self.okm1_counters != self.okm1_counters_logged && (self.okm1_frame.is_multiple_of(120) || self.okm1_counters_logged == diag::Okm1Counters::default()) {
-                log::info!("{}", self.okm1_counters.line(self.okm1_gen));
-                self.okm1_counters_logged = self.okm1_counters;
             }
         }
         // (round 28: the probe's second slot — after the submit+present block, before
@@ -7812,21 +7240,8 @@ impl Renderer {
                 log::info!("{line}");
             }
         }
-        #[cfg(not(target_arch = "wasm32"))]
-        if gap_on {
-            let end = std::time::Instant::now();
-            if let (Some(prev), Some(entry), (Some(acq_s), Some(acq_e)), (Some(pres_s), Some(pres_e))) = (gap_prev_end, gap_entry, gap_acq, gap_pres) {
-                let us = |a: std::time::Instant, b: std::time::Instant| b.duration_since(a).as_micros() as u64;
-                self.gap_probe.record_partition([us(prev, entry), us(entry, acq_s), us(acq_s, acq_e), us(acq_e, pres_s), us(pres_s, pres_e), us(pres_e, end)], us(prev, end));
-            }
-            self.last_frame_end = Some(end);
-        }
         if let Some(report) = diag::end_frame(&mut self.profiler) {
             log::info!("frame profile:\n{report}");
-            if let Some(line) = self.gap_probe.summary() {
-                log::info!("{line}");
-            }
-            self.gap_probe.reset();
             log::info!("{}", self.last_calls.summary(stats.draw_calls));
             log::info!(
                 "would cull {} of {} statics, {} of {} main-pass batches (cell cull; batches are culled in the main pass), floor-shadow batches kept {} of {}",
@@ -7841,138 +7256,7 @@ impl Renderer {
         if let Some((buf, padded)) = readback {
             self.captured = Some(self.read_back(&buf, padded));
         }
-        // Ledger 155: after submit+present, so the sentinel write +
-        // compute sit between frames and the next production write
-        // overwrites the endpoints before any draw reads them.
-        self.globals_sentinel_step(tog.globals_sentinel);
         Ok(stats)
-    }
-
-    /// Ledger 155: one-shot StageArrays endpoint sentinel (opt-in
-    /// `globals_sentinel`). Dispatches after a presented frame, then
-    /// polls the async map on later frames (never blocks) and logs
-    /// PASS/FAIL once. Production layout/pipelines untouched: the
-    /// production buffer is bound through a separate COMPUTE layout
-    /// (uniform, no dynamic offset, min size = StageArrays, exactly
-    /// as group 0 binding 1 declares it).
-    fn globals_sentinel_step(&mut self, on: bool) {
-        if !on || self.globals_sentinel_done {
-            return;
-        }
-        #[cfg(target_arch = "wasm32")]
-        {
-            // WebGL2 has no compute; never dispatch there.
-            log::info!("globals-sentinel: SKIP (wasm, no compute)");
-            self.globals_sentinel_done = true;
-        }
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            if let Some(pending) = self.globals_sentinel_pending.take() {
-                let _ = self.device.poll(wgpu::PollType::Poll);
-                let mapped = pending.mapped.lock().ok().and_then(|mut m| m.take());
-                match mapped {
-                    None => self.globals_sentinel_pending = Some(pending),
-                    Some(false) => {
-                        log::warn!("globals-sentinel: FAIL map error (expected {GLOBALS_SENTINEL_EXPECTED:?})");
-                        self.globals_sentinel_done = true;
-                    }
-                    Some(true) => {
-                        let got = {
-                            let slice = pending.staging.slice(..);
-                            slice.get_mapped_range().ok().map(|data| {
-                                let mut got = [GLOBALS_SENTINEL_POISON; 4];
-                                for (i, chunk) in data.as_chunks::<4>().0.iter().take(4).enumerate() {
-                                    got[i] = i32::from_le_bytes(*chunk);
-                                }
-                                got
-                            })
-                        };
-                        pending.staging.unmap();
-                        match got {
-                            Some(got) if got == GLOBALS_SENTINEL_EXPECTED => {
-                                log::info!("globals-sentinel: PASS grass.first/last + floor_shades.first/last = {got:?}");
-                            }
-                            other => {
-                                log::warn!("globals-sentinel: FAIL got {other:?} expected {GLOBALS_SENTINEL_EXPECTED:?} (poison {GLOBALS_SENTINEL_POISON} = dispatch never wrote)");
-                            }
-                        }
-                        self.globals_sentinel_done = true;
-                    }
-                }
-                return;
-            }
-            let layout = self.device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some("globals sentinel"),
-                entries: &[
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 0,
-                        visibility: wgpu::ShaderStages::COMPUTE,
-                        ty: wgpu::BindingType::Buffer {
-                            ty: wgpu::BufferBindingType::Uniform,
-                            has_dynamic_offset: false,
-                            min_binding_size: std::num::NonZeroU64::new(std::mem::size_of::<StageArrays>() as u64),
-                        },
-                        count: None,
-                    },
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 1,
-                        visibility: wgpu::ShaderStages::COMPUTE,
-                        ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: false }, has_dynamic_offset: false, min_binding_size: None },
-                        count: None,
-                    },
-                ],
-            });
-            let output = self.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("globals sentinel out"),
-                size: 16,
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
-            let staging = self.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("globals sentinel staging"),
-                size: 16,
-                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
-            let group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("globals sentinel"),
-                layout: &layout,
-                entries: &[wgpu::BindGroupEntry { binding: 0, resource: self.stage_arrays.as_entire_binding() }, wgpu::BindGroupEntry { binding: 1, resource: output.as_entire_binding() }],
-            });
-            let module = self.device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("globals sentinel"), source: wgpu::ShaderSource::Wgsl(GLOBALS_SENTINEL_WGSL.into()) });
-            let pipeline_layout = self.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("globals sentinel"), bind_group_layouts: &[Some(&layout)], immediate_size: 0 });
-            let pipeline = self.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some("globals sentinel"),
-                layout: Some(&pipeline_layout),
-                module: &module,
-                entry_point: Some("main"),
-                compilation_options: Default::default(),
-                cache: None,
-            });
-            // Poison first, then sentinel endpoints into the production
-            // buffer; both writes flush ahead of the compute submit, and
-            // the next frame's production write lands after it.
-            self.queue.write_buffer(&output, 0, bytemuck::bytes_of(&[GLOBALS_SENTINEL_POISON; 4]));
-            self.queue.write_buffer(&self.stage_arrays, 0, bytemuck::bytes_of(&globals_sentinel_arrays()));
-            let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("globals sentinel") });
-            {
-                let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("globals sentinel"), timestamp_writes: None });
-                pass.set_pipeline(&pipeline);
-                pass.set_bind_group(0, &group, &[]);
-                pass.dispatch_workgroups(1, 1, 1);
-            }
-            enc.copy_buffer_to_buffer(&output, 0, &staging, 0, 16);
-            self.submit_counted([self.finish_counted(enc)]);
-            let mapped = Arc::new(std::sync::Mutex::new(None));
-            let callback = Arc::clone(&mapped);
-            staging.slice(..).map_async(wgpu::MapMode::Read, move |result| {
-                if let Ok(mut slot) = callback.lock() {
-                    *slot = Some(result.is_ok());
-                }
-            });
-            self.globals_sentinel_pending = Some(GlobalsSentinelPending { staging, mapped });
-            log::info!("globals-sentinel: dispatched (expected {GLOBALS_SENTINEL_EXPECTED:?})");
-        }
     }
 
     /// Queue a copy of `tex` into a mappable buffer (rows padded to 256 bytes).
@@ -8153,8 +7437,8 @@ fn fill_early_flags<'a>(stack: &'a mut [bool; EARLY_STACK_CAP], overflow: &'a mu
 #[cfg(test)]
 mod stage_submit_tests {
     use super::{
-        loose_cull_applies, nanos_to_us, shadow_picture_key_change_reasons, stage_visibility_hint, AlternateShadows, PrepVisiblePath, PrepVisibleSplit, ShadowPictureDrawCounts, ShadowPictureKey,
-        ShadowPictureProbe, ShadowScissorSplit, StripCullSplit, StripDrawProbeSample, SubmitSplit,
+        nanos_to_us, shadow_picture_key_change_reasons, stage_visibility_hint, AlternateShadows, PrepVisiblePath, PrepVisibleSplit, ShadowPictureDrawCounts, ShadowPictureKey, ShadowPictureProbe,
+        ShadowScissorSplit, StripCullSplit, StripDrawProbeSample, SubmitSplit,
     };
     use std::time::Duration;
 
@@ -8165,15 +7449,6 @@ mod stage_submit_tests {
         assert_eq!(stage_visibility_hint(&visible, true, 1), Some(true));
         assert_eq!(stage_visibility_hint(&[false], false, 0), None);
         assert_eq!(stage_visibility_hint(&[], true, 0), None);
-        // Ledger 144: loose cull is a pure filter on main statics only.
-        assert!(loose_cull_applies(true, 0, false, false, false));
-        assert!(loose_cull_applies(true, 4, false, false, false));
-        assert!(loose_cull_applies(true, 5, false, false, false));
-        assert!(!loose_cull_applies(false, 0, false, false, false));
-        assert!(!loose_cull_applies(true, 2, false, false, false));
-        assert!(!loose_cull_applies(true, 0, true, false, false));
-        assert!(!loose_cull_applies(true, 0, false, true, false));
-        assert!(!loose_cull_applies(true, 0, false, false, true));
     }
 
     #[test]
@@ -9039,8 +8314,8 @@ mod tests {
     fn the_shader_parses_and_validates() {
         let module = naga::front::wgsl::parse_str(include_str!("shader.wgsl")).expect("shader.wgsl parses");
         naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all()).validate(&module).expect("shader.wgsl validates");
-        // The spin channel (round 2): group 2 binding 1 must be a mat4x4<f32> uniform, beside the
-        // bones storage buffer at binding 0 — a wrong binding number would otherwise only fail on a device.
+        // The spin channel (round 2): group 2 binding 1 must be a mat4x4<f32> uniform, between the
+        // bones halves at bindings 0 and 2 — a wrong binding number would otherwise only fail on a device.
         let spin = module.global_variables.iter().find_map(|(_, v)| v.binding.as_ref().filter(|b| b.group == 2 && b.binding == 1).map(|_| v.ty));
         let spin = spin.expect("group 2 binding 1 (spin) exists");
         assert!(
@@ -9051,24 +8326,28 @@ mod tests {
             "spin is a mat4x4<f32>"
         );
         assert!(module.entry_points.iter().any(|e| e.name == "vs_sky"), "vs_sky exists");
-        // The bones channel (ledger 164): group 2 binding 0 must be a read-only storage
-        // array of 161 mat4x4<f32> — the skinned meshes' bone count. A mismatch with the
-        // Rust side would only fail on a device.
-        let bones = module.global_variables.iter().find(|(_, v)| v.binding.as_ref().is_some_and(|b| b.group == 2 && b.binding == 0)).expect("group 2 binding 0 (bones) exists").1;
-        assert!(
-            matches!(bones.space, naga::AddressSpace::Storage { access } if access.contains(naga::StorageAccess::LOAD) && !access.contains(naga::StorageAccess::STORE)),
-            "bones is read-only storage"
-        );
-        let naga::TypeInner::Array { base, size, stride: _ } = &module.types[bones.ty].inner else { panic!("bones is an array") };
-        assert!(matches!(size, naga::ArraySize::Constant(c) if c.get() as usize == super::MAX_BONES), "bones has MAX_BONES entries");
-        assert!(
-            matches!(
-                &module.types[*base].inner,
-                naga::TypeInner::Matrix { columns: naga::VectorSize::Quad, rows: naga::VectorSize::Quad, scalar: naga::Scalar { kind: naga::ScalarKind::Float, width: 4 } }
-            ),
-            "bones are mat4x4<f32>"
-        );
-        assert!(!module.global_variables.iter().any(|(_, v)| v.binding.as_ref().is_some_and(|b| b.group == 2 && b.binding == 2)), "no binding 2 (ledger 141's hi half is gone)");
+        // The bones channels (round 11, split ledger 141): group 2 bindings 0 and 2 must be
+        // arrays of 81 and 80 mat4x4<f32> uniforms — 161 in all, the skinned meshes' bone
+        // count, each half under 6 KB for the Adreno 619. A mismatch with the Rust side
+        // would only fail on a device.
+        let mut total = 0;
+        for (binding, want) in [(0, super::BONES_SPLIT), (2, super::BONES_HI)] {
+            let bones = module.global_variables.iter().find_map(|(_, v)| v.binding.as_ref().filter(|b| b.group == 2 && b.binding == binding).map(|_| v.ty));
+            let bones = bones.unwrap_or_else(|| panic!("group 2 binding {binding} (bones) exists"));
+            let naga::TypeInner::Array { base, size, stride: _ } = &module.types[bones].inner else { panic!("bones binding {binding} is an array") };
+            assert!(matches!(size, naga::ArraySize::Constant(c) if c.get() as usize == want), "bones binding {binding} has {want} entries");
+            assert!(want * 64 < 6 * 1024, "bones binding {binding} is under 6 KB");
+            total += want;
+            assert!(
+                matches!(
+                    &module.types[*base].inner,
+                    naga::TypeInner::Matrix { columns: naga::VectorSize::Quad, rows: naga::VectorSize::Quad, scalar: naga::Scalar { kind: naga::ScalarKind::Float, width: 4 } }
+                ),
+                "bones binding {binding} are mat4x4<f32>"
+            );
+        }
+        assert_eq!(total, 161, "the halves hold every bone");
+        assert_eq!(total, super::MAX_BONES, "and match the Rust side");
         // The full binding table (round 11): every global with a binding, so any shader edit
         // that adds, removes or moves a binding fails here until the table — and the Rust
         // layout — is updated with it.
@@ -9081,7 +8360,6 @@ mod tests {
                     naga::TypeInner::Struct { .. } => "uniform struct",
                     naga::TypeInner::Image { .. } => "texture",
                     naga::TypeInner::Sampler { .. } => "sampler",
-                    naga::TypeInner::Array { .. } if matches!(v.space, naga::AddressSpace::Storage { .. }) => "storage array",
                     naga::TypeInner::Array { .. } => "uniform array",
                     naga::TypeInner::Matrix { .. } => "uniform matrix",
                     _ => "other",
@@ -9092,21 +8370,18 @@ mod tests {
         table.sort();
         assert_eq!(
             table,
-            vec![(0, 0, "uniform struct"), (0, 1, "uniform struct"), (1, 0, "texture"), (1, 1, "sampler"), (2, 0, "storage array"), (2, 1, "uniform matrix")],
+            vec![(0, 0, "uniform struct"), (1, 0, "texture"), (1, 1, "sampler"), (2, 0, "uniform array"), (2, 1, "uniform matrix"), (2, 2, "uniform array")],
             "the shader's binding table"
         );
-        // The Rust side's group-2 bones layout (ledger 164): binding 0 only, the same
-        // entry the renderer builds — read-only storage natively, uniform on wasm.
+        // The Rust side's group-2 bones layout (ledger 141): bindings 0 and 2, the same
+        // entries the renderer builds.
         let entries = bones_bind_group_layout_entries();
-        assert_eq!(entries.len(), 1, "one bones entry");
-        assert_eq!(entries[0].binding, 0, "bones is binding 0");
-        assert_eq!(entries[0].visibility, wgpu::ShaderStages::VERTEX, "bones are vertex-visible");
-        let want_ty = if cfg!(target_arch = "wasm32") { wgpu::BufferBindingType::Uniform } else { wgpu::BufferBindingType::Storage { read_only: true } };
-        assert!(
-            matches!(entries[0].ty, wgpu::BindingType::Buffer { ty, has_dynamic_offset: false, min_binding_size: Some(n) } if ty == want_ty && n.get() == (super::MAX_BONES * 64) as u64),
-            "bones buffer type and size"
-        );
-        assert!(entries[0].count.is_none(), "bones have no count");
+        assert_eq!(entries.iter().map(|e| e.binding).collect::<Vec<_>>(), vec![0, 2], "bones are bindings 0 and 2");
+        for entry in &entries {
+            assert_eq!(entry.visibility, wgpu::ShaderStages::VERTEX, "bones are vertex-visible");
+            assert!(matches!(entry.ty, wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None }), "bones are uniform buffers");
+            assert!(entry.count.is_none(), "bones have no count");
+        }
         // The Rust side's group-2 spin layout (round 11): the same entries the renderer builds,
         // so a layout edit without a shader edit — or the reverse — fails here.
         let entries = spin_bind_group_layout_entries();
@@ -9164,236 +8439,6 @@ mod tests {
             assert!(!body.contains("dpdx(") && !body.contains("dpdy("), "{entry} has no derivatives");
             assert!(!body.contains("static_vertex(pos"), "{entry} does not drag in static_vertex");
         }
-    }
-
-    /// Ledger 147: adreno_deriv_safe override gates every derivative /
-    /// implicit-LOD use in lit/static paths (texel, cut, lit, lit_ttt_fast).
-    #[test]
-    fn adreno_deriv_safe_shader_shape() {
-        let src = include_str!("shader.wgsl");
-        assert!(src.contains("override adreno_deriv_safe: bool = false;"));
-        assert!(src.contains("if (adreno_deriv_safe) { t = textureSampleLevel(tex, samp, uv, 0.0); }"));
-        assert!(src.contains("if (coverage && !adreno_deriv_safe)"));
-        // Both lit paths: derivative flat normal only in the else branch.
-        assert_eq!(src.matches("if (adreno_deriv_safe) {\n        let nn = i.normal;").count(), 2);
-        assert_eq!(src.matches("dpdx(i.world)").count(), 2);
-        let module = naga::front::wgsl::parse_str(src).expect("shader.wgsl parses");
-        naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all()).validate(&module).expect("shader.wgsl validates");
-    }
-
-    /// Ledger 158: explicit override constants, build-then-swap revert,
-    /// and BLIT/glow post pipelines excluded from the toggle rebuild.
-    #[test]
-    fn deriv_safe_build_then_swap_and_blit_excluded() {
-        // BLIT/glow post shader has no override to flip (ledger 157 LOD 0),
-        // so set_toggles must not rebuild blit/glow-post pipelines.
-        assert!(!BLIT_WGSL.contains("override"), "BLIT_WGSL declares no override");
-        assert!(!BLIT_WGSL.contains("adreno_deriv_safe"));
-        let src = include_str!("lib.rs");
-        // Overrides always explicit, never defaulted.
-        assert!(src.contains("[("), "constants array present");
-        assert!(src.contains("f64::from(deriv_safe)"), "adreno_deriv_safe passed explicitly");
-        assert!(src.contains("f64::from(coverage)"), "coverage passed explicitly");
-        assert!(!src.contains(concat!("deriv_safe_pipes", ".load")), "no shared atomic flag read per pipeline");
-        assert!(!src.contains(concat!("self.deriv_safe", ".store")), "flag not stored before build");
-        // Build-then-swap: locals built before any assignment to self.
-        let flip = src.split("if self.toggles.adreno_deriv_safe != toggles.adreno_deriv_safe {").nth(1).expect("flip block");
-        let build = flip.find("let pipes =").expect("build locals");
-        let swap = flip.find("self.pipes = pipes;").expect("swap");
-        assert!(build < swap, "build before swap");
-        assert!(!flip[..flip.find("log::info!").unwrap()].contains("blit_pipeline"), "blit not rebuilt on flip");
-        assert!(!flip[..flip.find("log::info!").unwrap()].contains("glow_pipelines"), "glow post not rebuilt on flip");
-        assert!(flip.contains("self.glow_pipes = glow_pipes;"), "glow 3D pipes rebuilt on flip");
-    }
-
-    /// Ledger 157: BLIT/glow post passes sample explicit LOD 0 only —
-    /// no implicit-LOD textureSample( (derivatives) in BLIT_WGSL.
-    #[test]
-    fn blit_wgsl_explicit_lod_only() {
-        assert!(!BLIT_WGSL.contains("textureSample("), "no implicit-LOD sample in post passes");
-        assert_eq!(BLIT_WGSL.matches("textureSampleLevel(").count(), 5);
-        let module = naga::front::wgsl::parse_str(BLIT_WGSL).expect("BLIT_WGSL parses");
-        naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all()).validate(&module).expect("BLIT_WGSL validates");
-    }
-
-    /// Ledger 148: Globals split — 736 B Globals + 5,120 B StageArrays at
-    /// group 0 binding 1 (vertex-only arrays), shader reads stage_arrays.
-    #[test]
-    fn globals_split_stage_arrays() {
-        assert_eq!(std::mem::size_of::<Globals>(), 736);
-        assert_eq!(std::mem::size_of::<StageArrays>(), 5120);
-        assert_eq!(std::mem::offset_of!(StageArrays, floor_shades), 4624);
-        let src = include_str!("shader.wgsl");
-        assert!(src.contains("struct StageArrays {"));
-        assert!(src.contains("@group(0) @binding(1) var<uniform> stage_arrays: StageArrays;"));
-        assert!(src.contains("stage_arrays.grass[k]"));
-        assert!(src.contains("stage_arrays.floor_shades[n / 4u][n % 4u]"));
-        assert!(!src.contains("g.grass[") && !src.contains("g.floor_shades"));
-        let module = naga::front::wgsl::parse_str(src).expect("shader.wgsl parses");
-        naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all()).validate(&module).expect("shader.wgsl validates");
-    }
-
-    /// Ledger 159: Globals/StageArrays reflection — the stages that
-    /// transitively reach each bound global (entry-point call graph over
-    /// the naga IR) must match the bind-group layout visibility, so a
-    /// fragment read of the vertex-only `stage_arrays` (binding 1) fails
-    /// here instead of as a device validation error. Struct spans/member
-    /// offsets reflected from WGSL must match the Rust mirrors.
-    #[test]
-    fn globals_reflection_vertex_only_and_layout() {
-        fn collect(module: &naga::Module, fun: &naga::Function, visited: &mut std::collections::HashSet<usize>, globals: &mut std::collections::HashSet<usize>) {
-            for (_, expr) in fun.expressions.iter() {
-                if let naga::Expression::GlobalVariable(h) = expr {
-                    globals.insert(h.index());
-                }
-            }
-            fn walk(module: &naga::Module, block: &naga::Block, visited: &mut std::collections::HashSet<usize>, globals: &mut std::collections::HashSet<usize>) {
-                for stmt in block.iter() {
-                    match stmt {
-                        naga::Statement::Block(b) => walk(module, b, visited, globals),
-                        naga::Statement::If { accept, reject, .. } => {
-                            walk(module, accept, visited, globals);
-                            walk(module, reject, visited, globals);
-                        }
-                        naga::Statement::Switch { cases, .. } => {
-                            for case in cases {
-                                walk(module, &case.body, visited, globals);
-                            }
-                        }
-                        naga::Statement::Loop { body, continuing, .. } => {
-                            walk(module, body, visited, globals);
-                            walk(module, continuing, visited, globals);
-                        }
-                        naga::Statement::Call { function, .. } if visited.insert(function.index()) => {
-                            collect(module, &module.functions[*function], visited, globals);
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            walk(module, &fun.body, visited, globals);
-        }
-        fn reflected_stages(src: &str) -> std::collections::BTreeMap<(u32, u32), wgpu::ShaderStages> {
-            let module = naga::front::wgsl::parse_str(src).expect("WGSL parses");
-            naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all()).validate(&module).expect("WGSL validates");
-            let mut stages: std::collections::BTreeMap<(u32, u32), wgpu::ShaderStages> = std::collections::BTreeMap::new();
-            for ep in &module.entry_points {
-                let stage = match ep.stage {
-                    naga::ShaderStage::Vertex => wgpu::ShaderStages::VERTEX,
-                    naga::ShaderStage::Fragment => wgpu::ShaderStages::FRAGMENT,
-                    naga::ShaderStage::Compute => wgpu::ShaderStages::COMPUTE,
-                    other => panic!("unexpected stage {other:?} in {}", ep.name),
-                };
-                let (mut visited, mut globals) = (std::collections::HashSet::new(), std::collections::HashSet::new());
-                collect(&module, &ep.function, &mut visited, &mut globals);
-                for (handle, var) in module.global_variables.iter() {
-                    if globals.contains(&handle.index()) {
-                        if let Some(b) = &var.binding {
-                            *stages.entry((b.group, b.binding)).or_insert_with(wgpu::ShaderStages::empty) |= stage;
-                        }
-                    }
-                }
-            }
-            stages
-        }
-
-        let src = include_str!("shader.wgsl");
-        let stages = reflected_stages(src);
-        // Every bound global, with exactly the stages reaching it:
-        // g vertex+fragment; stage_arrays/bones/spin vertex only;
-        // tex/samp fragment only. No compute in the main shader.
-        assert_eq!(
-            stages,
-            std::collections::BTreeMap::from([
-                ((0, 0), wgpu::ShaderStages::VERTEX_FRAGMENT),
-                ((0, 1), wgpu::ShaderStages::VERTEX),
-                ((1, 0), wgpu::ShaderStages::FRAGMENT),
-                ((1, 1), wgpu::ShaderStages::FRAGMENT),
-                ((2, 0), wgpu::ShaderStages::VERTEX),
-                ((2, 1), wgpu::ShaderStages::VERTEX),
-            ]),
-            "reflected stage visibility per binding"
-        );
-        // The group-0 layout the renderer builds matches that reflection.
-        let entries = globals_bind_group_layout_entries();
-        assert_eq!(entries.iter().map(|e| e.binding).collect::<Vec<_>>(), vec![0, 1]);
-        for entry in &entries {
-            assert_eq!(entry.visibility, stages[&(0, entry.binding)], "globals binding {} visibility == reflected stages", entry.binding);
-            assert!(entry.count.is_none());
-        }
-        assert!(matches!(entries[0].ty, wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None }));
-        assert!(matches!(
-            entries[1].ty,
-            wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: Some(n) } if n.get() == std::mem::size_of::<StageArrays>() as u64
-        ));
-        // Sentinel shader: its StageArrays is compute-only (its own layout).
-        assert_eq!(reflected_stages(GLOBALS_SENTINEL_WGSL)[&(0, 0)], wgpu::ShaderStages::COMPUTE);
-
-        // Reflected struct layout == Rust mirrors (span + member offsets).
-        let module = naga::front::wgsl::parse_str(src).expect("shader.wgsl parses");
-        let struct_of = |group: u32, binding: u32| {
-            let var = module.global_variables.iter().find(|(_, v)| v.binding.as_ref().is_some_and(|b| b.group == group && b.binding == binding)).map(|(_, v)| v).expect("bound global");
-            match &module.types[var.ty].inner {
-                naga::TypeInner::Struct { members, span } => (members.iter().map(|m| (m.name.clone().unwrap_or_default(), m.offset)).collect::<Vec<_>>(), *span),
-                other => panic!("binding {group}/{binding} is not a struct: {other:?}"),
-            }
-        };
-        let (members, span) = struct_of(0, 0);
-        assert_eq!(span as usize, std::mem::size_of::<Globals>(), "Globals WGSL span == Rust size");
-        assert_eq!(members.last().map(|(n, o)| (n.as_str(), *o as usize)), Some(("floor_grid", std::mem::offset_of!(Globals, floor_grid))));
-        let (members, span) = struct_of(0, 1);
-        assert_eq!(span as usize, std::mem::size_of::<StageArrays>(), "StageArrays WGSL span == Rust size");
-        assert_eq!(members, vec![("grass".to_string(), 0), ("floor_shades".to_string(), std::mem::offset_of!(StageArrays, floor_shades) as u32)], "StageArrays member offsets");
-    }
-
-    /// Ledger 155: globals sentinel endpoints, offsets, WGSL shape.
-    #[test]
-    fn globals_sentinel_endpoints_and_shader() {
-        assert!(!diag::PassToggles::default().globals_sentinel);
-        assert!(diag::PassToggles::parse("globals_sentinel").expect("known").globals_sentinel);
-        assert!(!diag::PassToggles::parse("globals_sentinel,no_globals_sentinel").expect("known").globals_sentinel);
-        assert!(diag::PassToggles::parse("globals_sentinel_typo").is_err());
-        let arrays = globals_sentinel_arrays();
-        assert_eq!(arrays.grass[0][0], 101.0);
-        assert_eq!(arrays.grass[GRASS - 1][0], 211.0);
-        assert_eq!(arrays.floor_shades[0][0], 307.0);
-        assert_eq!(arrays.floor_shades[30][3], 401.0);
-        // Endpoint byte offsets: grass last x, floor first, floor last w.
-        assert_eq!((GRASS - 1) * 16, 4608);
-        assert_eq!(std::mem::offset_of!(StageArrays, floor_shades), 4624);
-        assert_eq!(4624 + 30 * 16 + 12, 5116);
-        assert_eq!(GLOBALS_SENTINEL_EXPECTED, [101, 211, 307, 401]);
-        let module = naga::front::wgsl::parse_str(GLOBALS_SENTINEL_WGSL).expect("sentinel WGSL parses");
-        naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all()).validate(&module).expect("sentinel WGSL validates");
-        // Production layout untouched: sentinel binds via its own layout.
-        let src = include_str!("lib.rs");
-        assert!(src.contains("fn globals_sentinel_step(&mut self, on: bool)"));
-        assert!(src.contains("self.globals_sentinel_step(tog.globals_sentinel);"));
-    }
-
-    /// Ledger 149: glow blur/add pipelines are lazy (strict skip) — no
-    /// eager fields, factory stored, created in `glow_target` on the
-    /// first glow frame beside `glow_pipes`.
-    #[test]
-    fn glow_pipelines_lazy_strict_skip() {
-        let src = include_str!("lib.rs");
-        assert!(src.contains("glow_pipelines: Option<GlowPipelines>,"));
-        assert!(src.contains("make_glow_pipelines: Box<dyn Fn() -> GlowPipelines>,"));
-        assert!(src.contains("glow_pipelines: None,"));
-        // No eager blur/add fields or constructor creations remain.
-        assert!(!src.contains(concat!("glow_blur", ": [wgpu::RenderPipeline; 2]")));
-        assert!(!src.contains(concat!("let glow_blur", " =")));
-        assert!(!src.contains(concat!("let glow_add", " =")));
-        // Created only from glow_target, through the stored factory.
-        let call = concat!("(self.make_glow_pipelines)", "()");
-        assert_eq!(src.matches(call).count(), 1);
-        let ensure = src.find(concat!("fn ensure_glow_pipelines", "(&mut self)")).expect("ensure exists");
-        let create = src.find(call).expect("factory call exists");
-        assert!(ensure < create, "factory runs inside ensure_glow_pipelines");
-        // Ledger 160: prewarm only on post-startup enable; deduped add.
-        assert!(src.contains("if self.settings_applied && s.glow && !self.settings.glow"));
-        assert!(src.contains("fn ensure_glow_pipelines(&mut self)"));
-        assert!(src.contains("if gamma == frame_format { add0.clone() }"));
     }
 
     /// Ledger 97: vs_skinned_light_fast exists and never calls ttt_light.
@@ -9498,13 +8543,33 @@ mod tests {
 
     #[test]
     fn bone_updates_stay_disjoint_from_the_fill_bone() {
-        // Ledger 164's single buffer: update_bones writes at most MAX_BONES-1
-        // matrices from offset 0; set_fill writes the last entry. Never overlap.
+        // Ledger 141's split: 81 + 80 = 161, each half's buffer under 6 KB.
+        // update_bones writes at most MAX_BONES-1 matrices — all of lo, all but
+        // the last of hi; set_fill writes hi's last entry. Never overlap.
         assert_eq!(super::MAX_BONES, 161);
-        let update_end = (super::MAX_BONES - 1) * std::mem::size_of::<Mat4>();
-        let fill_at = (super::MAX_BONES - 1) * 64;
-        assert_eq!(update_end, fill_at, "update range ends exactly where the fill bone begins");
-        assert_eq!(fill_at + 64, super::MAX_BONES * 64, "the fill bone is the buffer's last entry");
+        assert_eq!(super::BONES_SPLIT, 81);
+        assert_eq!(super::BONES_HI, 80);
+        assert_eq!(super::BONES_SPLIT + super::BONES_HI, super::MAX_BONES);
+        let hi_update_end = (super::MAX_BONES - 1 - super::BONES_SPLIT) * std::mem::size_of::<Mat4>();
+        let fill_at = (super::MAX_BONES - 1 - super::BONES_SPLIT) * 64;
+        assert_eq!(hi_update_end, fill_at, "hi update range ends exactly where the fill bone begins");
+        assert_eq!(fill_at + 64, super::BONES_HI * 64, "the fill bone is hi's last entry");
+    }
+
+    #[test]
+    fn bone_chunks_split_at_the_lo_hi_boundary() {
+        // 160 pose matrices (the most update_bones sends): 81 lo + 79 hi, the
+        // boundary byte-exact; shorter writes stay wholly in lo.
+        let bytes: Vec<u8> = (0..160 * 64).map(|i| (i / 64) as u8).collect();
+        let (lo, hi) = super::bone_chunks(&bytes);
+        assert_eq!((lo.len(), hi.len()), (81 * 64, 79 * 64));
+        assert_eq!((lo[80 * 64], hi[0], hi[78 * 64]), (80, 81, 159), "bone 81 starts hi");
+        let (lo, hi) = super::bone_chunks(&bytes[..81 * 64]);
+        assert_eq!((lo.len(), hi.len()), (81 * 64, 0), "exactly lo-full sends no hi chunk");
+        let (lo, hi) = super::bone_chunks(&bytes[..64]);
+        assert_eq!((lo.len(), hi.len()), (64, 0), "one bone stays in lo");
+        let (lo, hi) = super::bone_chunks(&[]);
+        assert!(lo.is_empty() && hi.is_empty(), "no bones, no chunks");
     }
 
     #[test]
