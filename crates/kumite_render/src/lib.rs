@@ -2850,7 +2850,9 @@ impl Renderer {
 
     /// The same, waiting for the GPU without blocking (a browser cannot block).
     pub async fn new_async(target: impl Into<wgpu::SurfaceTarget<'static>>, width: u32, height: u32) -> Result<Self> {
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+        let mut desc = wgpu::InstanceDescriptor::new_without_display_handle_from_env();
+        if std::env::var_os("OPENKUMITE_DRIVER_MODE").is_some() { desc.backends = wgpu::Backends::VULKAN; }
+        let instance = wgpu::Instance::new(desc);
         let surface = instance.create_surface(target)?;
         Self::init(instance, Some(surface), width, height).await
     }
@@ -2858,7 +2860,9 @@ impl Renderer {
     /// Create an offscreen renderer of a fixed size; read frames back with [`Renderer::capture`].
     #[cfg(not(target_arch = "wasm32"))]
     pub fn headless(width: u32, height: u32) -> Result<Self> {
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+        let mut desc = wgpu::InstanceDescriptor::new_without_display_handle_from_env();
+        if std::env::var_os("OPENKUMITE_DRIVER_MODE").is_some() { desc.backends = wgpu::Backends::VULKAN; }
+        let instance = wgpu::Instance::new(desc);
         pollster::block_on(Self::init(instance, None, width, height))
     }
 

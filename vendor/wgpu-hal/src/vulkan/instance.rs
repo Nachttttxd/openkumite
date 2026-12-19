@@ -286,9 +286,53 @@ unsafe fn load_adrenotools_entry() -> Result<ash::Entry, String> {
     if get_proc.is_null() {
         return Err(format!("dlsym vkGetInstanceProcAddr failed dlerror={}", dlerror_string()));
     }
-    write_stage("gipa: vkGetInstanceProcAddr dlsym OK, using custom entry");
-    log::info!("custom driver stage: vkGetInstanceProcAddr dlsym OK, using custom entry");
+    write_stage("gipa: vkGetInstanceProcAddr dlsym OK");
+    log::info!("custom driver stage: vkGetInstanceProcAddr dlsym OK");
+    // ICD-only detection (Mali PanVK/malisx2): the .so exports only
+    // vk_icdGetInstanceProcAddr/vk_icdNegotiateLoaderICDInterfaceVersion,
+    // no direct vkCreateInstance, unlike Turnip. The adrenotools handle is
+    // the system loader, so probe the imported .so directly too.
+    let c_lib = cstr(&lib_file)?;
+    let direct = libc::dlopen(c_lib.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL);
+    let (probe, probe_name) = if direct.is_null() {
+        log::info!("custom driver stage: icd-probe direct dlopen failed dlerror={} (probing loader handle)", dlerror_string());
+        (handle, "loader-handle")
+    } else { (direct, "direct") };
+    let icd_gipa = libc::dlsym(probe, c"vk_icdGetInstanceProcAddr".as_ptr());
+    let icd_neg = libc::dlsym(probe, c"vk_icdNegotiateLoaderICDInterfaceVersion".as_ptr());
+    let direct_create = libc::dlsym(probe, c"vkCreateInstance".as_ptr());
+    log::info!("custom driver stage: icd-probe via={probe_name} vk_icdGetInstanceProcAddr={} negotiate={} direct_vkCreateInstance={}",
+        !icd_gipa.is_null(), !icd_neg.is_null(), !direct_create.is_null());
     core::mem::forget(lib);
+    if !icd_gipa.is_null() && direct_create.is_null() {
+        // ICD-only driver: negotiate, then build Entry on vk_icdGetInstanceProcAddr.
+        if !icd_neg.is_null() {
+            type Negotiate = unsafe extern "C" fn(*mut u32) -> i32;
+            let negotiate: Negotiate = core::mem::transmute(icd_neg);
+            let mut version: u32 = 5;
+            let result = negotiate(&mut version);
+            write_stage(&format!("icd-negotiate: result={result} version={version}"));
+            log::info!("custom driver stage: icd-negotiate result={result} version={version}");
+            if result != 0 {
+                return Err(format!("vk_icdNegotiateLoaderICDInterfaceVersion failed result={result} version={version}"));
+            }
+        }
+        type IcdGipa = unsafe extern "C" fn(vk::Instance, *const core::ffi::c_char) -> vk::PFN_vkVoidFunction;
+        let icd: IcdGipa = core::mem::transmute(icd_gipa);
+        for name in [c"vkCreateInstance", c"vkEnumerateInstanceVersion", c"vkEnumerateInstanceExtensionProperties"] {
+            let f = icd(vk::Instance::null(), name.as_ptr());
+            log::info!("custom driver stage: icd-gipa {:?} = {}", name, f.is_some());
+            if name.to_bytes() == b"vkCreateInstance" && f.is_none() {
+                return Err("icd-gipa vkCreateInstance returned NULL".into());
+            }
+        }
+        write_stage("icd-gipa: OK, using ICD entry");
+        // ash Entry expects vkGetInstanceProcAddr; ICD variant has same signature.
+        let static_fn = ash::StaticFn { get_instance_proc_addr: core::mem::transmute(icd_gipa) };
+        return Ok(ash::Entry::from_static_fn(static_fn));
+    }
+    write_stage("gipa: direct driver, using loader entry");
+    log::info!("custom driver stage: direct driver, using loader entry");
     let static_fn = ash::StaticFn { get_instance_proc_addr: core::mem::transmute(get_proc) };
     Ok(ash::Entry::from_static_fn(static_fn))
 }
@@ -701,6 +745,10 @@ impl super::Instance {
         })?;
         let version = {
             profiling::scope!("vkEnumerateInstanceVersion");
+            #[cfg(target_os = "android")]
+            if std::env::var_os("OPENKUMITE_DRIVER_MODE").is_some() {
+                log::info!("custom driver stage: instance-create calling vkEnumerateInstanceVersion via entry");
+            }
             unsafe { entry.try_enumerate_instance_version() }
         };
         let instance_api_version = match version {
