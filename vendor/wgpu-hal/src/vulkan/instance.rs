@@ -421,7 +421,7 @@ impl super::Instance {
 
         if flags.contains(wgt::InstanceFlags::DEBUG) {
             // VK_EXT_debug_utils
-            extensions.push(ext::debug_utils::NAME);
+            if std::env::var_os("OPENKUMITE_DRIVER_MODE").is_none() { extensions.push(ext::debug_utils::NAME); } // PPSSPP lesson: debug_utils crashes some custom drivers
         }
 
         // VK_EXT_swapchain_colorspace
